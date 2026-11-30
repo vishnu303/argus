@@ -6,14 +6,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/tools"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 var toolsCmd = &cobra.Command{
 	Use:   "tools",
 	Short: "Manage and check external tools",
-	Long:  "List, check, and manage the external security tools used by Chaathan.",
+	Long:  "List, check, and manage the external security tools used by Argus.",
 }
 
 var toolsListCmd = &cobra.Command{
@@ -58,7 +58,7 @@ func runToolsList(_ *cobra.Command, _ []string) {
 	allTools := tools.GetAllTools()
 
 	// Header box
-	logger.Box("Chaathan Tool Suite", []string{
+	logger.Box("Argus Tool Suite", []string{
 		fmt.Sprintf("%s%d tools · %d required%s", logger.Dim, len(allTools), tools.CountRequired(), logger.Reset),
 	})
 
@@ -103,7 +103,7 @@ func runToolsList(_ *cobra.Command, _ []string) {
 
 	// Footer
 	logger.Print("  %s%s%s\n", logger.Dim, strings.Repeat("━", 50), logger.Reset)
-	logger.Print("  %s▸ Run 'chaathan tools check' to see installation status%s\n\n", logger.Dim, logger.Reset)
+	logger.Print("  %s▸ Run 'argus tools check' to see installation status%s\n\n", logger.Dim, logger.Reset)
 }
 
 // ── Tools Check ──────────────────────────────────────────────────────────────
@@ -171,11 +171,8 @@ func runToolsCheck(_ *cobra.Command, _ []string) {
 
 		for _, r := range g.results {
 			if r.found {
-				// Shorten path for display
-				shortPath := r.path
-				if len(shortPath) > 35 {
-					shortPath = "…" + shortPath[len(shortPath)-34:]
-				}
+				// Shorten path for display without slicing inside multi-byte UTF-8 runes.
+				shortPath := truncateLeft(r.path, 35)
 				logger.Print("  %s│%s  %s✓%s %-22s %s%s%s\n",
 					logger.Dim, logger.Reset,
 					logger.BrightGreen, logger.Reset,
@@ -243,11 +240,19 @@ func runToolsCheck(_ *cobra.Command, _ []string) {
 	// Status message
 	if missingRequired > 0 {
 		logger.Print("\n  %s✗%s %s%d required tool(s) missing!%s\n", logger.BrightRed, logger.Reset, logger.Red, missingRequired, logger.Reset)
-		logger.Print("  %s▸ Run: %schaathan setup%s\n\n", logger.Dim, logger.Reset+logger.BrightCyan, logger.Reset)
+		logger.Print("  %s▸ Run: %sargus setup%s\n\n", logger.Dim, logger.Reset+logger.BrightCyan, logger.Reset)
 	} else if missing > 0 {
 		logger.Print("\n  %s⚠%s %s%d optional tool(s) missing.%s\n", logger.BrightYellow, logger.Reset, logger.Yellow, missing, logger.Reset)
-		logger.Print("  %s▸ Run '%schaathan setup%s%s' to install all.%s\n\n", logger.Dim, logger.Reset+logger.BrightCyan, logger.Reset, logger.Dim, logger.Reset)
+		logger.Print("  %s▸ Run '%sargus setup%s%s' to install all.%s\n\n", logger.Dim, logger.Reset+logger.BrightCyan, logger.Reset, logger.Dim, logger.Reset)
 	} else {
 		logger.Print("\n  %s✓%s %sAll tools installed! You're good to go.%s\n\n", logger.BrightGreen, logger.Reset, logger.BrightGreen, logger.Reset)
 	}
+}
+
+func truncateLeft(s string, maxRunes int) string {
+	runes := []rune(s)
+	if maxRunes <= 1 || len(runes) <= maxRunes {
+		return s
+	}
+	return "…" + string(runes[len(runes)-(maxRunes-1):])
 }

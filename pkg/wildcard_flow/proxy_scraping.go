@@ -17,10 +17,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/proxy_scraping"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/proxy_scraping"
+	"github.com/vishnu303/argus/utils"
 )
 
 // stepProxyScraping scrapes free proxies, validates them, and starts a mubeng rotating proxy server.
@@ -44,10 +45,10 @@ func stepProxyScraping(c *Ctx) flowkit.StepResult {
 
 	// ── Resume check ────────────────────────────────────────
 	if skipped, cancelled := c.resumeOrSkip(stepName, "Proxy Scraping + Rotation (mubeng)"); skipped {
-		if c.AutoProxy && c.Proxy == "" {
+		if !cancelled && c.AutoProxy && c.Proxy == "" {
 			c.restoreProxyRotatorOnResume()
 		}
-		return flowkit.StepResult{Cancelled: cancelled}
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	c.runProxyScrapingAndRotation()
@@ -104,19 +105,30 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 
 	logger.ToolStart("Proxy Scraping")
 
-	var result *proxy_scraping.HarvestResult
-	var harvestErr error
+	type harvestOutcome struct {
+		res *proxy_scraping.HarvestResult
+		err error
+	}
+	outcomeCh := make(chan harvestOutcome, 1)
 	var harvestSkipped bool
 
 	err := runWithSkip(c, "mubeng proxy check", func(sCtx context.Context) error {
 		res, hErr := proxy_scraping.RunHarvest(sCtx, harvestCfg)
-		result = res
-		harvestErr = hErr
+		outcomeCh <- harvestOutcome{res: res, err: hErr}
 		return hErr
 	})
 
 	if err == ErrToolSkipped {
 		harvestSkipped = true
+	}
+
+	var result *proxy_scraping.HarvestResult
+	var harvestErr error
+	select {
+	case out := <-outcomeCh:
+		result = out.res
+		harvestErr = out.err
+	default:
 	}
 
 	if harvestErr != nil && !harvestSkipped {
@@ -157,16 +169,24 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 	}
 
 	c.Rotator = rotator
-	c.Proxy = rotator.ProxyURL
-	if c.Cfg != nil {
-		c.Cfg.General.Proxy = rotator.ProxyURL
-	}
-	if c.Tb != nil && c.Cfg != nil {
-		c.Tb.WithGeneral(&c.Cfg.General)
-	}
+	c.applyRotatorProxy(rotator.ProxyURL)
 
 	logger.Success("Rotating proxy active: %s (%d proxies in pool, method: %s, rotate every: %d req)",
 		rotator.ProxyURL, result.TotalValid, rotateMethod, rotateEvery)
+}
+
+func (c *Ctx) applyRotatorProxy(proxyURL string) {
+	c.Proxy = proxyURL
+	var generalCfg config.GeneralConfig
+	if c.Cfg != nil {
+		c.Cfg.General.Proxy = proxyURL
+		generalCfg = c.Cfg.General
+	} else {
+		generalCfg = config.GeneralConfig{Proxy: proxyURL}
+	}
+	if c.Tb != nil {
+		c.Tb.WithGeneral(&generalCfg)
+	}
 }
 
 func (c *Ctx) restoreProxyRotatorOnResume() {
@@ -210,13 +230,7 @@ func (c *Ctx) restoreProxyRotatorOnResume() {
 	}
 
 	c.Rotator = rotator
-	c.Proxy = rotator.ProxyURL
-	if c.Cfg != nil {
-		c.Cfg.General.Proxy = rotator.ProxyURL
-	}
-	if c.Tb != nil && c.Cfg != nil {
-		c.Tb.WithGeneral(&c.Cfg.General)
-	}
+	c.applyRotatorProxy(rotator.ProxyURL)
 
 	logger.Success("Rotating proxy restarted for resumed scan: %s (%d proxies in pool)", rotator.ProxyURL, lines)
 }

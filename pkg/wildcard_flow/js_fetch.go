@@ -21,27 +21,31 @@ import (
 	"strings"
 )
 
+func applyJSRequestHeaders(c *Ctx, req *http.Request) {
+	ua := localUserAgents[rand.N(len(localUserAgents))]
+	if c != nil && c.Tb != nil {
+		if c.Tb.General != nil && c.Tb.General.UserAgent != "" {
+			ua = c.Tb.General.UserAgent
+		}
+		if c.Tb.CustomCookie != "" {
+			req.Header.Set("Cookie", c.Tb.CustomCookie)
+		}
+		for _, h := range c.Tb.CustomHeaders {
+			parts := strings.SplitN(h, ":", 2)
+			if len(parts) == 2 {
+				req.Header.Set(strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
+			}
+		}
+	}
+	req.Header.Set("User-Agent", ua)
+}
+
 func fetchJSFile(c *Ctx, fetchCtx context.Context, client *http.Client, jsURL string, maxBytes int64) []byte {
 	req, err := http.NewRequestWithContext(fetchCtx, "GET", jsURL, nil)
 	if err != nil {
 		return nil
 	}
-
-	ua := localUserAgents[rand.N(len(localUserAgents))]
-	if c.Tb.General != nil && c.Tb.General.UserAgent != "" {
-		ua = c.Tb.General.UserAgent
-	}
-	req.Header.Set("User-Agent", ua)
-
-	if c.Tb.CustomCookie != "" {
-		req.Header.Set("Cookie", c.Tb.CustomCookie)
-	}
-	for _, h := range c.Tb.CustomHeaders {
-		parts := strings.SplitN(h, ":", 2)
-		if len(parts) == 2 {
-			req.Header.Set(strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
-		}
-	}
+	applyJSRequestHeaders(c, req)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -90,7 +94,14 @@ func sourceMapCandidates(jsURL string, body []byte) []string {
 			}
 		}
 	}
-	if fallback := jsURL + ".map"; !seen[fallback] {
+	fallback := jsURL + ".map"
+	if parsed, err := url.Parse(jsURL); err == nil && parsed.Path != "" {
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		parsed.Path += ".map"
+		fallback = parsed.String()
+	}
+	if !seen[fallback] {
 		candidates = append(candidates, fallback)
 	}
 	return candidates
@@ -98,14 +109,18 @@ func sourceMapCandidates(jsURL string, body []byte) []string {
 
 // fetchSourceMap attempts to fetch the source map for a given JS URL,
 // preferring the sourceMappingURL directive from the JS body and falling
-// back to the conventional .map suffix.
-func fetchSourceMap(fetchCtx context.Context, client *http.Client, jsURL string, body []byte, maxBytes int64) []byte {
+// back to the conventional .map suffix. Only HTTP(S) URLs permitted by allowHost
+// are fetched so directives cannot steer requests off-scope or to non-HTTP schemes.
+func fetchSourceMap(c *Ctx, fetchCtx context.Context, client *http.Client, jsURL string, body []byte, maxBytes int64, allowHost func(string) bool) []byte {
 	for _, mapURL := range sourceMapCandidates(jsURL, body) {
+		if parsed, err := url.Parse(mapURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || (allowHost != nil && !allowHost(parsed.Hostname())) {
+			continue
+		}
 		req, err := http.NewRequestWithContext(fetchCtx, "GET", mapURL, nil)
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+		applyJSRequestHeaders(c, req)
 
 		resp, err := client.Do(req)
 		if err != nil {

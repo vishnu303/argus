@@ -1,13 +1,15 @@
 package report_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/report"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/report"
 )
 
 func TestReportGenerationAndExport(t *testing.T) {
@@ -178,5 +180,105 @@ func TestReportEmptySlices(t *testing.T) {
 		if !strings.Contains(contentStr, arr) {
 			t.Errorf("expected JSON to contain empty array %q, got: %s", arr, contentStr)
 		}
+	}
+}
+
+func TestExportMarkdown_EscapesTripleBackticks(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "test_md_fence.db")
+	if err := database.Initialize(dbFile); err != nil {
+		t.Fatalf("database.Initialize: %v", err)
+	}
+	defer func() {
+		database.Close()
+		os.Remove(dbFile)
+	}()
+
+	scan, err := database.CreateScan("fence.example.com", "wildcard", t.TempDir(), "{}")
+	if err != nil {
+		t.Fatalf("CreateScan: %v", err)
+	}
+	if err := database.AddVulnerability(scan.ID, database.VulnRecord{
+		Host:       "app.fence.example.com",
+		URL:        "https://app.fence.example.com/xss",
+		TemplateID: "xss-1",
+		Name:       "Fence XSS",
+		Severity:   "high",
+		Evidence:   "Payload:\n```html\n<script>alert(1)</script>\n```",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "report.md")
+	if _, err := report.ExportScan(context.Background(), scan.ID, report.FormatMarkdown, outPath); err != nil {
+		t.Fatalf("ExportScan markdown: %v", err)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "````\nPayload:\n```html") {
+		t.Errorf("expected 4-backtick outer fence escaping triple backticks in markdown:\n%s", string(data))
+	}
+}
+
+func TestPhase4_ReportNilGuardsAndFormatParity(t *testing.T) {
+	// 1. Nil Scan/Stats must not panic in QuickSummary or Export.
+	partial := &report.Report{}
+	if qs := partial.QuickSummary(); !strings.Contains(qs, "Target:") {
+		t.Errorf("unexpected QuickSummary on nil fields: %q", qs)
+	}
+	if err := partial.Export(report.FormatText, filepath.Join(t.TempDir(), "nil_safe.txt")); err != nil {
+		t.Fatalf("Export text with nil Scan/Stats failed: %v", err)
+	}
+
+	// 2. HTML omits empty tables, includes URLs/Endpoints when non-empty, and toText prints >5 TopTargets.
+	var top []database.URLROI
+	for i := range 7 {
+		top = append(top, database.URLROI{
+			URL:     fmt.Sprintf("https://app.example.com/item%d", i+1),
+			Score:   100 - i,
+			Reasons: []string{"signal"},
+		})
+	}
+	full := &report.Report{
+		Scan: &database.Scan{ID: 1, Target: "example.com", Type: "wildcard", Status: "completed"},
+		Stats: &database.ScanStats{
+			Vulnerabilities: map[string]int{"unknown": 2, "high": 1},
+		},
+		TopTargets: top,
+		URLs:       []database.URL{{URL: "https://app.example.com/item1", StatusCode: 200, Title: "Item 1"}},
+		Endpoints:  []database.Endpoint{{URL: "https://app.example.com/api", Method: "POST", Source: "katana"}},
+	}
+
+	htmlOut := filepath.Join(t.TempDir(), "r.html")
+	if err := full.Export(report.FormatHTML, htmlOut); err != nil {
+		t.Fatalf("Export HTML: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(htmlOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlStr := string(htmlBytes)
+	if strings.Contains(htmlStr, "<thead><tr><th>Domain</th>") || strings.Contains(htmlStr, "<thead><tr><th>Host</th>") {
+		t.Errorf("expected empty subdomains/ports HTML table headers omitted, got:\n%s", htmlStr)
+	}
+	if !strings.Contains(htmlStr, "https://app.example.com/item1") || !strings.Contains(htmlStr, "https://app.example.com/api") {
+		t.Errorf("expected URLs and Endpoints sections in HTML report")
+	}
+
+	txtOut := filepath.Join(t.TempDir(), "r.txt")
+	if err := full.Export(report.FormatText, txtOut); err != nil {
+		t.Fatalf("Export Text: %v", err)
+	}
+	txtBytes, err := os.ReadFile(txtOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txtStr := string(txtBytes)
+	if !strings.Contains(txtStr, "https://app.example.com/item7") {
+		t.Errorf("expected toText to render all 7 TopTargets, got:\n%s", txtStr)
+	}
+	if !strings.Contains(txtStr, "UNKNOWN: 2") {
+		t.Errorf("expected UNKNOWN severity in text report, got:\n%s", txtStr)
 	}
 }

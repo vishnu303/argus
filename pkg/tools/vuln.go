@@ -3,9 +3,10 @@ package tools
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 // RunNucleiSmartCVE runs tech-targeted CVE scanning using Nuclei's -as (automatic scan).
@@ -18,6 +19,8 @@ func (t *ToolBox) RunNucleiSmartCVE(ctx context.Context, targetsFile string, out
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
 		Mode:        "smart-cve",
+		Severity:    t.nucleiSeverity(),
+		ExcludeTags: t.nucleiExcludeTags(),
 		Concurrency: t.nucleiConcurrency(),
 		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
 		DisableOOB:  t.nucleiDisableOOB(),
@@ -35,6 +38,8 @@ func (t *ToolBox) RunNucleiMisconfig(ctx context.Context, targetsFile string, ou
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
 		Mode:        "misconfig",
+		Severity:    t.nucleiSeverity(),
+		ExcludeTags: t.nucleiExcludeTags(),
 		Concurrency: t.nucleiConcurrency(),
 		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
 		DisableOOB:  t.nucleiDisableOOB(),
@@ -60,11 +65,26 @@ func (t *ToolBox) RunNucleiDAST(ctx context.Context, urlsFile string, outputFile
 	}
 	return s.Scan(ctx, urlsFile, outputFile, ScanOptions{
 		Mode:           "dast",
+		Severity:       t.nucleiSeverity(),
+		ExcludeTags:    filterExcludeTagsForDAST(t.nucleiExcludeTags()),
 		Concurrency:    concurrency,
 		RateLimit:      rateLimit,
 		DASTAggression: t.dastAggression(),
 		MaxTimeout:     t.nucleiDASTMaxTimeout(),
 	})
+}
+
+// filterExcludeTagsForDAST removes "fuzz" from generic exclude_tags when running
+// Nuclei in -dast mode so fuzz-tagged DAST templates are not suppressed.
+func filterExcludeTagsForDAST(tags []string) []string {
+	var out []string
+	for _, tag := range tags {
+		if strings.EqualFold(strings.TrimSpace(tag), "fuzz") {
+			continue
+		}
+		out = append(out, tag)
+	}
+	return out
 }
 
 // --- Cloud & Org ---
@@ -77,6 +97,8 @@ func (t *ToolBox) RunNucleiTakeovers(ctx context.Context, targetsFile string, ou
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
 		Mode:        "takeover",
+		Severity:    t.nucleiSeverity(),
+		ExcludeTags: t.nucleiExcludeTags(),
 		Concurrency: t.nucleiConcurrency(),
 		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
 		DisableOOB:  t.nucleiDisableOOB(),
@@ -126,12 +148,18 @@ func (t *ToolBox) RunNucleiWAF(ctx context.Context, inputFile string, outputFile
 		"-max-host-error", "3", // bail out of unresponsive hosts quickly
 		"-tags", "waf",
 		"-jsonl",
+		"-duc",
 		"-o", outputFile,
+	}
+	if t.nucleiDisableOOB() {
+		args = append(args, "-no-interactsh")
 	}
 
 	args = t.appendCommon(args, appendOptions{
-		uaHeader:  true,
-		proxyFlag: "-proxy",
+		uaHeader:    true,
+		customHFlag: "-H",
+		cookieFlag:  "-H",
+		proxyFlag:   "-proxy",
 	})
 	// NoRetry: nuclei appends to existing -o files; a retry would duplicate
 	// JSONL findings and inflate notification/stats counts.

@@ -165,16 +165,22 @@ func UpsertHostMetadataBatch(scanID int64, items []HostMetadata) (int, error) {
 	count := 0
 	for _, meta := range items {
 		meta.Host = strings.ToLower(strings.TrimSpace(meta.Host))
-		if _, execErr := stmt.Exec(
+		if meta.Host == "" {
+			continue
+		}
+		res, execErr := stmt.Exec(
 			scanID, meta.Host, meta.BaseURL, meta.HeadersJSON,
 			meta.HasCSP, meta.HasCacheHeaders, meta.LoginSurface, meta.ResponseBytes,
 			meta.SSLExpired, meta.SSLSelfSigned, meta.SSLMismatch, meta.WeakTLS,
 			meta.HasJSSecrets, meta.CORSWildcard, meta.HasInsecureCookies,
 			meta.HasSessionCookie, meta.HasDangerousMethods,
-		); execErr != nil {
-			continue
+		)
+		if execErr != nil {
+			return 0, execErr
 		}
-		count++
+		if ra, raErr := res.RowsAffected(); raErr == nil {
+			count += int(ra)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err

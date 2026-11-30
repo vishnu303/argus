@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/update"
+	"github.com/vishnu303/argus/pkg/update"
 )
 
 func TestIsNewer(t *testing.T) {
@@ -42,6 +42,12 @@ func TestIsNewer(t *testing.T) {
 		{"dev", "v1.0.0", false},
 		{"dev-dirty", "v1.0.0", false},
 		{"", "v1.0.0", false},
+
+		// Build metadata (+build) must be stripped and ignored in version comparison
+		{"v1.0.0+linux", "v1.0.0", false},
+		{"v1.0.0", "v1.0.0+20261130", false},
+		{"v1.0.0+build.1", "v1.0.1+build.2", true},
+		{"1.2.3+dirty", "v1.2.3", false},
 	}
 
 	for _, tt := range tests {
@@ -86,7 +92,7 @@ func TestCheckForUpdates(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		respData := map[string]string{
 			"tag_name": "v2.0.0",
-			"html_url": "https://github.com/vishnu303/chaathan/releases/tag/v2.0.0",
+			"html_url": "https://github.com/vishnu303/argus/releases/tag/v2.0.0",
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-RateLimit-Remaining", "60")
@@ -108,7 +114,7 @@ func TestCheckForUpdates(t *testing.T) {
 	if info.LatestVersion != "v2.0.0" {
 		t.Errorf("expected version 'v2.0.0', got %q", info.LatestVersion)
 	}
-	if info.URL != "https://github.com/vishnu303/chaathan/releases/tag/v2.0.0" {
+	if info.URL != "https://github.com/vishnu303/argus/releases/tag/v2.0.0" {
 		t.Errorf("expected URL match, got %q", info.URL)
 	}
 	if !info.IsNewer {

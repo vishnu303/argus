@@ -1,13 +1,19 @@
 package wildcard_flow_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 func TestRankJSURLs(t *testing.T) {
@@ -169,5 +175,107 @@ func TestJSAnalysisConfigDefaults(t *testing.T) {
 	}
 	if js.SkipValidation != false {
 		t.Error("expected default SkipValidation false")
+	}
+}
+
+type step16FakeRunner struct {
+	jsonLines string
+	err       error
+}
+
+func (f *step16FakeRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	for i, a := range args {
+		if a == "-o" && i+1 < len(args) {
+			_ = os.WriteFile(args[i+1], []byte(f.jsonLines), 0644)
+		}
+	}
+	return "", nil
+}
+
+func TestStep16URLConsolidation_JSONMetadataAndFallback(t *testing.T) {
+	paths.ResetForTest()
+	tempDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tempDir)
+	_ = paths.Init()
+
+	if err := database.Initialize(filepath.Join(tempDir, "step16.db")); err != nil {
+		t.Fatalf("database.Initialize: %v", err)
+	}
+	defer database.Close()
+
+	scanRec, err := database.CreateScan("example.com", "wildcard", tempDir, "{}")
+	if err != nil {
+		t.Fatalf("CreateScan: %v", err)
+	}
+	files := wildcard_flow.NewFiles(tempDir)
+	if err := os.MkdirAll(filepath.Dir(files.AllURLsRaw), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rawInput := "https://app.example.com/admin\nhttps://fallback.example.com/raw\n"
+	if err := os.WriteFile(files.AllURLsRaw, []byte(rawInput), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verified httpx JSONL stores real status codes/titles and filters off-scope URLs from AllURLsLive.
+	fakeJSON := `{"url":"https://app.example.com/admin","status_code":200,"title":"Admin Panel","content_type":"text/html","tech":["Go"]}` + "\n" +
+		`{"url":"https://evil.org/phish","status_code":200,"title":"Off Scope"}` + "\n"
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		ScanID:    scanRec.ID,
+		StartTime: time.Now().Add(-time.Minute),
+		F:         files,
+		Tb:        tools.New(&step16FakeRunner{jsonLines: fakeJSON}),
+	}
+
+	skipped, fallback := wildcard_flow.LiveCheckConsolidatedURLs(c)
+	if skipped || fallback {
+		t.Fatalf("expected clean live check, got skipped=%v fallback=%v", skipped, fallback)
+	}
+	plainBytes, err := os.ReadFile(files.AllURLsLive)
+	if err != nil {
+		t.Fatalf("read AllURLsLive: %v", err)
+	}
+	if strings.TrimSpace(string(plainBytes)) != "https://app.example.com/admin" {
+		t.Fatalf("expected only scoped live URL in AllURLsLive, got %q", string(plainBytes))
+	}
+	wildcard_flow.PersistLiveURLs(c, skipped, fallback)
+
+	liveRows, total, err := database.QueryURLsPage(scanRec.ID, true, "", 50, 0)
+	if err != nil || total != 1 || liveRows[0].StatusCode != 200 || liveRows[0].Title != "Admin Panel" {
+		t.Fatalf("expected verified status=200 URL in --live query, got total=%d rows=%+v err=%v", total, liveRows, err)
+	}
+
+	// 2. Fallback path copies raw URLs at status_code=0, so --live still excludes unverified fallback URLs.
+	_ = os.Remove(files.AllURLsLive)
+	_ = os.Remove(files.AllURLsLiveJSON)
+	scanFallback, err := database.CreateScan("example.com", "wildcard", tempDir, "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFallback := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		ScanID:    scanFallback.ID,
+		StartTime: time.Now().Add(-time.Minute),
+		F:         files,
+		Tb:        tools.New(&step16FakeRunner{err: os.ErrNotExist}),
+	}
+	skipped, fallback = wildcard_flow.LiveCheckConsolidatedURLs(cFallback)
+	if !fallback || skipped {
+		t.Fatalf("expected fallback=true skipped=false, got fallback=%v skipped=%v", fallback, skipped)
+	}
+	wildcard_flow.PersistLiveURLs(cFallback, skipped, fallback)
+
+	allFallback, totalAll, err := database.QueryURLsPage(scanFallback.ID, false, "", 50, 0)
+	if err != nil || totalAll != 2 || allFallback[0].StatusCode != 0 {
+		t.Fatalf("expected 2 fallback URLs at status_code=0, got total=%d rows=%+v err=%v", totalAll, allFallback, err)
+	}
+	_, totalLiveFallback, err := database.QueryURLsPage(scanFallback.ID, true, "", 50, 0)
+	if err != nil || totalLiveFallback != 0 {
+		t.Fatalf("expected 0 URLs in --live query for unverified fallback, got total=%d err=%v", totalLiveFallback, err)
 	}
 }

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/runner"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 // ToolBox wraps the runner and provides methods to invoke external recon tools.
@@ -100,11 +100,16 @@ func (t *ToolBox) appendCustomHeaders(args []string, flagName string) []string {
 }
 
 // appendCustomCookies appends custom cookies using the requested tool flag.
+// When flagName is a header flag ("-H" or "--header"), it formats the cookie as
+// a "Cookie: <val>" header so tools without a dedicated cookie flag work seamlessly.
 func (t *ToolBox) appendCustomCookies(args []string, flagName string) []string {
-	if t.CustomCookie != "" {
-		args = append(args, flagName, t.CustomCookie)
+	if t.CustomCookie == "" {
+		return args
 	}
-	return args
+	if flagName == "-H" || flagName == "--header" {
+		return append(args, flagName, "Cookie: "+t.CustomCookie)
+	}
+	return append(args, flagName, t.CustomCookie)
 }
 
 // WithGeneral attaches general config to the ToolBox (WAF evasion, etc.).
@@ -168,11 +173,12 @@ func (t *ToolBox) getUA() string {
 }
 
 type appendOptions struct {
-	uaHeader    bool
-	tlsOpSec    bool
-	customHFlag string // e.g. "-H"
-	cookieFlag  string // e.g. "-cookie" or "-b"
-	proxyFlag   string // e.g. "-http-proxy" or "-proxy" or "-x"
+	uaHeader      bool
+	tlsOpSec      bool
+	tlsOpSecValue string // optional profile/JA3 value for string flags (e.g. "chrome" on httpx)
+	customHFlag   string // e.g. "-H"
+	cookieFlag    string // e.g. "-H", "--cookie", or "-b"
+	proxyFlag     string // e.g. "-http-proxy", "-proxy", or "-x"
 }
 
 // appendCommon consolidates repetitive appends for User-Agent, TLS opsec,
@@ -182,7 +188,7 @@ func (t *ToolBox) appendCommon(args []string, opts appendOptions) []string {
 		args = t.appendUAHeader(args)
 	}
 	if opts.tlsOpSec {
-		args = t.appendTLSOpSec(args)
+		args = t.appendTLSOpSec(args, opts.tlsOpSecValue)
 	}
 	if opts.customHFlag != "" {
 		args = t.appendCustomHeaders(args, opts.customHFlag)
@@ -205,10 +211,14 @@ func (t *ToolBox) appendUAHeader(args []string) []string {
 	return append(args, "-H", "User-Agent: "+t.getUA())
 }
 
-// appendTLSOpSec appends the "-tls-impersonate" flag to the arguments
-// to enable browser-like JA3/JA4 TLS fingerprint spoofing for supported tools.
-func (t *ToolBox) appendTLSOpSec(args []string) []string {
-	return append(args, "-tls-impersonate")
+// appendTLSOpSec appends "-tls-impersonate" (with optional profile value for
+// tools like httpx v1.12+ where -tls-impersonate expects a string argument).
+func (t *ToolBox) appendTLSOpSec(args []string, profile string) []string {
+	args = append(args, "-tls-impersonate")
+	if profile != "" {
+		args = append(args, profile)
+	}
+	return args
 }
 
 // appendDalfoxUA appends --user-agent "..." for dalfox.
@@ -291,7 +301,15 @@ func (t *ToolBox) effectiveRate(perToolRate int) int {
 
 const (
 	githubSubdomainsMaxTimeout = 15 * time.Minute
+	httpxDefaultProcessTimeout = 60 * time.Minute
 )
+
+func (t *ToolBox) httpxProcessTimeout() time.Duration {
+	if fp := t.httpxFingerprintTimeout(); fp*6 > httpxDefaultProcessTimeout {
+		return fp * 6
+	}
+	return httpxDefaultProcessTimeout
+}
 
 func (t *ToolBox) subfinderThreads() int {
 	if val := t.config().Subfinder.Threads; val > 0 {
@@ -479,6 +497,20 @@ func (t *ToolBox) nucleiDisableOOB() bool {
 		return *val
 	}
 	return true
+}
+
+func (t *ToolBox) nucleiSeverity() []string {
+	if sev := t.config().Nuclei.Severity; len(sev) > 0 {
+		return sev
+	}
+	return nil
+}
+
+func (t *ToolBox) nucleiExcludeTags() []string {
+	if etags := t.config().Nuclei.ExcludeTags; len(etags) > 0 {
+		return etags
+	}
+	return nil
 }
 
 func (t *ToolBox) nucleiMaxTimeout() time.Duration {

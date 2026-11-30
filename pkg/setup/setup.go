@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // RunConfig holds the configuration options passed from the CLI layer.
@@ -23,6 +23,24 @@ type SetupContext struct {
 	Context context.Context
 	Config  RunConfig
 	Logger  *SetupLogger
+}
+
+// setupCtx returns c.Context if available, falling back to context.Background().
+func setupCtx(c *SetupContext) context.Context {
+	if c != nil && c.Context != nil {
+		return c.Context
+	}
+	return context.Background()
+}
+
+// startSectionTracker creates a progress tracker and starts the spinner unless
+// verbose output is enabled (which streams live tool output to stdout).
+func startSectionTracker(c *SetupContext, total int) *progress.Tracker {
+	tracker := progress.NewTracker(total)
+	if c == nil || !c.IsVerbose() {
+		tracker.RunSpinner()
+	}
+	return tracker
 }
 
 // IsVerbose returns true when verbose logging is enabled.
@@ -59,13 +77,13 @@ func (c *SetupContext) RunCommandInDir(dir string, displayName string, name stri
 	return cmd.Run()
 }
 
-// Run executes the complete chaathan setup workflow. Returns an error if any installer fails.
+// Run executes the complete argus setup workflow. Returns an error if any installer fails.
 func Run(ctx context.Context, cfg RunConfig) error {
 	start := time.Now()
 
-	title := "Chaathan Setup"
+	title := "Argus Setup"
 	if cfg.ForceUpdate {
-		title = "Chaathan Setup (update mode — reinstalling all tools)"
+		title = "Argus Setup (update mode — reinstalling all tools)"
 	}
 	progress.Header(title)
 
@@ -81,7 +99,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		Logger:  logger,
 	}
 
-	installPrerequisites(setupCtx)
+	installPrerequisites(ctx, setupCtx)
 
 	ensureSystemGoOnPath()
 	if ok, _ := checkGoVersion(); !ok {

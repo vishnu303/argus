@@ -11,7 +11,6 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"fmt"
@@ -24,12 +23,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/notify"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/notify"
+	"github.com/vishnu303/argus/utils"
 )
 
 // stepJSDeepAnalysis is the unified JavaScript analysis step. It fetches JS
@@ -37,19 +36,21 @@ import (
 // map harvesting, and subdomain extraction in a single pass.
 // Returns true if the scan should be cancelled.
 func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
-	if skipped, cancelled := c.resumeOrSkip("js_deep_analysis", "Step 13: JavaScript Deep Analysis"); skipped {
+	if skipped, cancelled := c.resumeOrSkip("js_deep_analysis", "Step 14: JavaScript Deep Analysis"); skipped {
 		return flowkit.StepResult{Cancelled: cancelled}
-	}
-
-	if c.SkipJS {
-		logger.StepHeader("Step 13: Skipping JavaScript Deep Analysis (--skip-js)")
-		c.markStepCompleteIfNoFailure("js_deep_analysis")
-		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	writeEmptyFile(c.F.JSEndpointsOut)
 	writeEmptyFile(c.F.JSSecretsOut)
 	writeEmptyFile(c.F.JSSubdomainsOut)
+	writeEmptyFile(c.F.JSURLsFile)
+	writeEmptyFile(c.F.JSMetadataOut)
+
+	if c.SkipJS {
+		logger.Skip("Skipping JavaScript Deep Analysis (--skip-js)")
+		c.markStepCompleteIfNoFailure("js_deep_analysis")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
 
 	// ── 14.1 Collect JS URLs ──────────────────────────────────
 	jsLimit := jsURLLimit(c)
@@ -139,7 +140,8 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 	}
 
 	// ── 14.4 Secret Validation ────────────────────────────────
-	validateJSSecrets(c, client, cfg, agg.secretFindings)
+	secretClient := newJSSecretValidationClient(c)
+	validateJSSecrets(c, secretClient, cfg, agg.secretFindings)
 
 	// ── 14.5 Output Routing ───────────────────────────────────
 	endpoints, subdomains := writeJSOutputFiles(c, agg.endpoints, agg.secretFindings, agg.subdomains)
@@ -205,11 +207,13 @@ func gatherJSURLs(c *Ctx) []string {
 		if err != nil {
 			continue
 		}
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		scanner := utils.NewLargeScanner(f)
 		for scanner.Scan() {
 			u := extractPrimaryURL(scanner.Text())
 			if u == "" || seen[u] || !isUsefulJSURL(u) {
+				continue
+			}
+			if parsed, err := url.Parse(u); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !c.hostInScope(parsed.Hostname()) {
 				continue
 			}
 			seen[u] = true
@@ -235,7 +239,8 @@ func writeStringLinesFile(path string, lines []string) {
 	}
 }
 
-// newJSHTTPClient builds the proxy-aware HTTP client used to fetch JS files.
+// newJSHTTPClient builds the proxy-aware, scope-checked HTTP client used to
+// fetch JS files and source maps from scan targets.
 func newJSHTTPClient(c *Ctx) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig:     utils.ModernBrowserTLSConfig(),
@@ -243,6 +248,39 @@ func newJSHTTPClient(c *Ctx) *http.Client {
 		MaxIdleConnsPerHost: 10,
 	}
 	if c.Proxy != "" {
+		if proxyURL, err := url.Parse(c.Proxy); err == nil {
+			transport.Proxy = http.ProxyURL(proxyURL)
+		}
+	}
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return http.ErrUseLastResponse
+			}
+			if !c.hostInScope(req.URL.Hostname()) {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+}
+
+// newJSSecretValidationClient builds a strict-TLS HTTP client for verifying
+// discovered third-party credentials (AWS, GitHub, Stripe, Google, Slack).
+// Untrusted auto-scraped proxies are never used so live secrets cannot be
+// intercepted by third-party proxy operators.
+func newJSSecretValidationClient(c *Ctx) *http.Client {
+	transport := &http.Transport{
+		TLSClientConfig:     utils.VerifiedTLSConfig(),
+		MaxIdleConns:        20,
+		MaxIdleConnsPerHost: 5,
+	}
+	if !c.AutoProxy && c.Proxy != "" {
 		if proxyURL, err := url.Parse(c.Proxy); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
@@ -325,7 +363,7 @@ func (agg *jsAnalysisAgg) analyzeJSFile(c *Ctx, fetchCtx context.Context, client
 	// [D] Source map harvesting
 	var mapSecrets []secretFinding
 	var mapEndpoints []string
-	mapBody := fetchSourceMap(fetchCtx, client, jsURL, body, mapMaxBytes)
+	mapBody := fetchSourceMap(c, fetchCtx, client, jsURL, body, mapMaxBytes, c.hostInScope)
 	if mapBody != nil {
 		agg.mu.Lock()
 		agg.mapsFetched++
@@ -416,12 +454,12 @@ func writeJSOutputFiles(c *Ctx, endpoints []string, secretFindings []secretFindi
 
 // filterJSSubdomainsToScope drops subdomains outside the configured scope.
 func filterJSSubdomainsToScope(c *Ctx, subdomains []string) []string {
-	if c.ScopeFilter == nil {
+	if c.ScopeFilter == nil && c.Domain == "" {
 		return subdomains
 	}
 	filtered := make([]string, 0, len(subdomains))
 	for _, s := range subdomains {
-		if c.ScopeFilter.IsInScope(s) && !c.ScopeFilter.IsOutOfScope(s) {
+		if c.hostInScope(s) {
 			filtered = append(filtered, s)
 		}
 	}
@@ -437,7 +475,7 @@ func appendSubsToConsolidated(c *Ctx, subdomains []string) {
 	}
 	existing := make(map[string]bool)
 	if f, err := os.Open(c.F.ConsolidatedSubs); err == nil {
-		scanner := bufio.NewScanner(f)
+		scanner := utils.NewLargeScanner(f)
 		for scanner.Scan() {
 			if line := strings.ToLower(strings.TrimSpace(scanner.Text())); line != "" {
 				existing[line] = true
@@ -470,7 +508,14 @@ func persistJSPartialFindingsToDB(c *Ctx, secretFindings []secretFinding) {
 		return
 	}
 	if utils.FileExists(c.F.JSEndpointsOut) {
-		if count, _ := ingest.ParseEndpointsFile(c.ScanID, c.F.JSEndpointsOut, "jsluice"); count > 0 {
+		epPath, epCleanup, fErr := c.filterEndpointsFileToScope(c.F.JSEndpointsOut)
+		if fErr != nil {
+			epPath = c.F.JSEndpointsOut
+			epCleanup = func() {}
+		}
+		count, _ := ingest.ParseEndpointsFile(c.ScanID, epPath, "jsluice")
+		epCleanup()
+		if count > 0 {
 			logger.Result(count, "API endpoints extracted from JavaScript (partial)")
 		}
 	}
@@ -502,7 +547,13 @@ func persistJSFindingsToDB(c *Ctx, endpoints []string, secretFindings []secretFi
 		return
 	}
 	if len(endpoints) > 0 {
-		count, _ := ingest.ParseEndpointsFile(c.ScanID, c.F.JSEndpointsOut, "jsluice")
+		epPath, epCleanup, fErr := c.filterEndpointsFileToScope(c.F.JSEndpointsOut)
+		if fErr != nil {
+			epPath = c.F.JSEndpointsOut
+			epCleanup = func() {}
+		}
+		count, _ := ingest.ParseEndpointsFile(c.ScanID, epPath, "jsluice")
+		epCleanup()
 		logger.Result(count, "API endpoints extracted from JavaScript")
 	}
 	if len(secretFindings) > 0 {

@@ -6,9 +6,9 @@ package company_flow
 import (
 	"path/filepath"
 
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -28,7 +28,9 @@ func stepAmassIntel(c *Ctx) flowkit.StepResult {
 		if err := c.Tb.RunAmassIntel(c.GoCtx, c.Company, amassIntelOut); err != nil {
 			logger.ToolFail("Amass Intel", err.Error())
 			logger.Info("  This is common — amass intel requires WHOIS data access")
-			c.Failed++
+			if !c.cancelled() {
+				c.Failed++
+			}
 			return flowkit.StepResult{Cancelled: c.cancelled(), Err: err}
 		} else {
 			count, _ := utils.CountFileLines(amassIntelOut)

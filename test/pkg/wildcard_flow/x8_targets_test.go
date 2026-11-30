@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // TestCollectX8Targets_RankedCap verifies that when more than the cap

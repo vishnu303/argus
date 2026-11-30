@@ -47,10 +47,13 @@ func AddVulnerabilitiesBatch(scanID int64, items []Vulnerability) (int, error) {
 
 	count := 0
 	for _, v := range items {
-		if _, execErr := stmt.Exec(scanID, v.Host, NormalizeHostKey(v.Host), v.URL, v.TemplateID, v.Name, v.Severity, v.Description, v.Matcher, v.Evidence); execErr != nil {
-			continue
+		res, execErr := stmt.Exec(scanID, v.Host, NormalizeHostKey(v.Host), v.URL, v.TemplateID, v.Name, v.Severity, v.Description, v.Matcher, v.Evidence)
+		if execErr != nil {
+			return 0, execErr
 		}
-		count++
+		if ra, raErr := res.RowsAffected(); raErr == nil {
+			count += int(ra)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -66,13 +69,14 @@ func GetVulnerabilities(scanID int64) ([]Vulnerability, error) {
 	rows, err := DB.Query(
 		`SELECT id, scan_id, host, url, template_id, name, severity, description, matcher, evidence, created_at 
 		 FROM vulnerabilities WHERE scan_id = ? ORDER BY 
-		 CASE severity 
-			WHEN 'critical' THEN 1 
-			WHEN 'high' THEN 2 
-			WHEN 'medium' THEN 3 
-			WHEN 'low' THEN 4 
-			ELSE 5 
-		 END`,
+		 CASE LOWER(TRIM(severity))
+			WHEN 'critical' THEN 1
+			WHEN 'high' THEN 2
+			WHEN 'medium' THEN 3
+			WHEN 'low' THEN 4
+			WHEN 'info' THEN 5
+			ELSE 6
+		 END, id ASC`,
 		scanID,
 	)
 	if err != nil {
@@ -88,7 +92,7 @@ func GetVulnerabilitiesBySeverity(scanID int64, severity string) ([]Vulnerabilit
 	}
 	rows, err := DB.Query(
 		`SELECT id, scan_id, host, url, template_id, name, severity, description, matcher, evidence, created_at 
-		 FROM vulnerabilities WHERE scan_id = ? AND severity = ?`,
+		 FROM vulnerabilities WHERE scan_id = ? AND LOWER(TRIM(severity)) = LOWER(TRIM(?)) ORDER BY id ASC`,
 		scanID, severity,
 	)
 	if err != nil {
@@ -104,12 +108,15 @@ func scanVulnRows(rows *sql.Rows) ([]Vulnerability, error) {
 	var vulns []Vulnerability
 	for rows.Next() {
 		var v Vulnerability
-		var url, desc, matcher, evidence sql.NullString
-		if err := rows.Scan(&v.ID, &v.ScanID, &v.Host, &url, &v.TemplateID, &v.Name, &v.Severity, &desc, &matcher, &evidence, &v.CreatedAt); err != nil {
+		var url, templateID, desc, matcher, evidence sql.NullString
+		if err := rows.Scan(&v.ID, &v.ScanID, &v.Host, &url, &templateID, &v.Name, &v.Severity, &desc, &matcher, &evidence, &v.CreatedAt); err != nil {
 			return nil, err
 		}
 		if url.Valid {
 			v.URL = url.String
+		}
+		if templateID.Valid {
+			v.TemplateID = templateID.String
 		}
 		if desc.Valid {
 			v.Description = desc.String
@@ -133,7 +140,7 @@ func CountVulnerabilities(scanID int64) (map[string]int, error) {
 		return nil, ErrDBNotInitialized
 	}
 	rows, err := DB.Query(
-		`SELECT severity, COUNT(*) FROM vulnerabilities WHERE scan_id = ? GROUP BY severity`,
+		`SELECT CASE WHEN TRIM(severity) = '' THEN 'unknown' ELSE LOWER(TRIM(severity)) END, COUNT(*) FROM vulnerabilities WHERE scan_id = ? GROUP BY 1`,
 		scanID,
 	)
 	if err != nil {

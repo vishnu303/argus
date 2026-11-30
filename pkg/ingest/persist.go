@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 // writeLines writes a slice of strings to a file using buffered I/O.
@@ -98,14 +98,24 @@ func SyncSubdomainsWithConsolidated(scanID int64, consolidatedFilePath string) (
 
 // ParseHttpxOutput parses httpx JSON output and stores in database
 func ParseHttpxOutput(scanID int64, filePath string) (int, error) {
-	urlRecords, liveSubs, err := parseHttpxFile(filePath, getTargetDomain(scanID))
+	return persistHttpxFile(scanID, filePath, "httpx")
+}
+
+// ParseHttpxURLCheckOutput parses Step 16 httpx URL-check JSON output and stores
+// live URL metadata (status code, title, content type, technologies) in the database.
+func ParseHttpxURLCheckOutput(scanID int64, filePath string) (int, error) {
+	return persistHttpxFile(scanID, filePath, "httpx-url-check")
+}
+
+func persistHttpxFile(scanID int64, filePath, source string) (int, error) {
+	urlRecords, liveSubs, err := parseHttpxFileWithSource(filePath, getTargetDomain(scanID), source)
 	if err != nil {
 		return 0, err
 	}
 
 	count, err := database.AddURLsBatch(scanID, urlRecords)
 	if err != nil {
-		logger.FileDebug("parser: AddURLsBatch failed for httpx: %v", err)
+		logger.FileDebug("parser: AddURLsBatch failed for %s: %v", source, err)
 		return 0, err
 	}
 
@@ -121,7 +131,7 @@ func ParseHttpxOutput(scanID int64, filePath string) (int, error) {
 
 // ParseNucleiOutput parses nuclei JSON output and stores in database.
 func ParseNucleiOutput(scanID int64, filePath string) (int, error) {
-	vulns, err := parseNucleiFile(filePath)
+	vulns, err := parseNucleiFile(filePath, getTargetDomain(scanID))
 	if err != nil {
 		return 0, err
 	}
@@ -140,7 +150,7 @@ func ParseNucleiOutput(scanID int64, filePath string) (int, error) {
 // ParseNaabuOutput parses naabu output and stores in database.
 // Supports both JSON output format and standard host:port/ip:port format.
 func ParseNaabuOutput(scanID int64, filePath string) (int, error) {
-	ports, err := parseNaabuFile(filePath)
+	ports, err := parseNaabuFile(filePath, getTargetDomain(scanID))
 	if err != nil {
 		return 0, err
 	}
@@ -227,9 +237,11 @@ func ParseFfufOutput(scanID int64, filePath string) (int, error) {
 
 	if _, err := database.AddURLsBatch(scanID, urlRecords); err != nil {
 		logger.FileDebug("parser: AddURLsBatch failed for ffuf: %v", err)
+		return 0, err
 	}
 	if err := database.AddEndpoints(scanID, endpoints); err != nil {
 		logger.FileDebug("parser: AddEndpoints batch failed for ffuf: %v", err)
+		return 0, err
 	}
 
 	return len(urlRecords), nil
@@ -238,7 +250,11 @@ func ParseFfufOutput(scanID int64, filePath string) (int, error) {
 // ParseTlsxOutput parses tlsx JSON output.
 // Extracts SANs as new subdomains and flags expired/weak certs as vulnerabilities.
 func ParseTlsxOutput(scanID int64, filePath string, targetDomain string) (newSubs int, vulns int, err error) {
+	var firstErr error
 	res, err := parseTlsxFile(filePath, targetDomain)
+	if err != nil {
+		firstErr = err
+	}
 	if res != nil {
 		newSubs = len(res.SANs)
 		vulns = res.CertIssues
@@ -247,6 +263,9 @@ func ParseTlsxOutput(scanID int64, filePath string, targetDomain string) (newSub
 		if len(res.SANs) > 0 {
 			if dbErr := database.AddSubdomains(scanID, res.SANs, "tlsx-san"); dbErr != nil {
 				logger.FileDebug("parser: AddSubdomains batch failed for %d SANs: %v", len(res.SANs), dbErr)
+				if firstErr == nil {
+					firstErr = dbErr
+				}
 			}
 		}
 
@@ -254,16 +273,23 @@ func ParseTlsxOutput(scanID int64, filePath string, targetDomain string) (newSub
 		if len(res.Metadata) > 0 {
 			if _, dbErr := database.UpsertHostMetadataBatch(scanID, res.Metadata); dbErr != nil {
 				logger.FileDebug("parser: UpsertHostMetadataBatch failed for %d hosts: %v", len(res.Metadata), dbErr)
+				if firstErr == nil {
+					firstErr = dbErr
+				}
 			}
 		}
 	}
 
-	return newSubs, vulns, err
+	return newSubs, vulns, firstErr
 }
 
 // ParseUncoverOutput parses uncover JSON output and extracts subdomains/ports.
 func ParseUncoverOutput(scanID int64, filePath string, targetDomain string) (subs int, ports int, err error) {
+	var firstErr error
 	res, err := parseUncoverFile(filePath, targetDomain)
+	if err != nil {
+		firstErr = err
+	}
 	if res != nil {
 		subs = res.SubCount
 		ports = res.PortCount
@@ -272,6 +298,9 @@ func ParseUncoverOutput(scanID int64, filePath string, targetDomain string) (sub
 		for src, hosts := range res.SubsBySource {
 			if dbErr := database.AddSubdomains(scanID, hosts, src); dbErr != nil {
 				logger.FileDebug("parser: AddSubdomains batch failed for source %s (%d hosts): %v", src, len(hosts), dbErr)
+				if firstErr == nil {
+					firstErr = dbErr
+				}
 			}
 		}
 
@@ -279,16 +308,19 @@ func ParseUncoverOutput(scanID int64, filePath string, targetDomain string) (sub
 		if len(res.Ports) > 0 {
 			if dbErr := database.AddPorts(scanID, res.Ports); dbErr != nil {
 				logger.FileDebug("parser: AddPorts batch failed for uncover (%d ports): %v", len(res.Ports), dbErr)
+				if firstErr == nil {
+					firstErr = dbErr
+				}
 			}
 		}
 	}
 
-	return subs, ports, err
+	return subs, ports, firstErr
 }
 
 // ParseDalfoxOutput parses dalfox output for XSS findings.
 func ParseDalfoxOutput(scanID int64, filePath string) (int, error) {
-	vulns, err := parseDalfoxFile(filePath)
+	vulns, err := parseDalfoxFile(filePath, getTargetDomain(scanID))
 	if err != nil {
 		return 0, err
 	}

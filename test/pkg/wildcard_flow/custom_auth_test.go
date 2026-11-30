@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
-	"github.com/vishnu303/chaathan/pkg/tools"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 // MockRunner captures the run arguments for validation.
@@ -30,8 +30,11 @@ func TestCustomAuthPropagation(t *testing.T) {
 	// Test Httpx Custom Auth Integration
 	_ = tb.RunHttpx(ctx, "in.txt", "out.txt")
 	argsJoined := strings.Join(mr.LastArgs, " ")
-	if !strings.Contains(argsJoined, "-cookie PHPSESSID=test_cookie") {
-		t.Errorf("expected Httpx to receive custom cookie, got: %s", argsJoined)
+	if !strings.Contains(argsJoined, "-tls-impersonate chrome") {
+		t.Errorf("expected Httpx to pass -tls-impersonate chrome, got: %s", argsJoined)
+	}
+	if !strings.Contains(argsJoined, "-H Cookie: PHPSESSID=test_cookie") {
+		t.Errorf("expected Httpx to receive custom cookie as -H Cookie header, got: %s", argsJoined)
 	}
 	if !strings.Contains(argsJoined, "-H Authorization: Bearer test_token") {
 		t.Errorf("expected Httpx to receive custom token header, got: %s", argsJoined)

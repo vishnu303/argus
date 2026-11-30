@@ -3,14 +3,18 @@ package notify
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
-	"github.com/vishnu303/chaathan/pkg/config"
+	"github.com/vishnu303/argus/pkg/config"
 )
 
 var telegramEscaper = strings.NewReplacer(
@@ -132,7 +136,7 @@ func (n *Notifier) logf(format string, args ...any) {
 
 // ShouldNotify checks if a finding meets the minimum severity threshold
 func (n *Notifier) ShouldNotify(severity string) bool {
-	if !n.cfg.Enabled {
+	if n == nil || n.cfg == nil || !n.cfg.Enabled {
 		return false
 	}
 
@@ -151,6 +155,9 @@ func (n *Notifier) ShouldNotify(severity string) bool {
 
 // SendFinding sends a notification about a finding
 func (n *Notifier) SendFinding(finding Finding) error {
+	if n == nil || n.cfg == nil {
+		return nil
+	}
 	if finding.Timestamp.IsZero() {
 		finding.Timestamp = time.Now()
 	}
@@ -212,6 +219,9 @@ func (n *Notifier) SendFinding(finding Finding) error {
 
 // SendScanComplete sends a notification when a scan completes
 func (n *Notifier) SendScanComplete(scan ScanComplete) error {
+	if n == nil || n.cfg == nil {
+		return nil
+	}
 	if !n.cfg.Enabled {
 		n.logf("notify_scan_complete SKIPPED target=%s (notifications disabled)", scan.Target)
 		return nil
@@ -266,6 +276,9 @@ func (n *Notifier) SendScanComplete(scan ScanComplete) error {
 
 // SendStepComplete sends a notification when a workflow step completes
 func (n *Notifier) SendStepComplete(step StepComplete) error {
+	if n == nil || n.cfg == nil {
+		return nil
+	}
 	if step.Timestamp.IsZero() {
 		step.Timestamp = time.Now()
 	}
@@ -337,12 +350,14 @@ func (n *Notifier) sendDiscord(finding Finding) error {
 		"fields":      fields,
 		"timestamp":   finding.Timestamp.Format(time.RFC3339),
 		"footer": map[string]string{
-			"text": "Chaathan Security Scanner",
+			"text": "Argus Security Scanner",
 		},
 	}
 
 	if finding.URL != "" {
-		embed["url"] = finding.URL
+		if isValidHTTPURL(finding.URL) {
+			embed["url"] = strings.TrimSpace(finding.URL)
+		}
 		fields = append(fields,
 			map[string]any{"name": "URL", "value": finding.URL, "inline": false})
 	}
@@ -352,6 +367,7 @@ func (n *Notifier) sendDiscord(finding Finding) error {
 			map[string]any{"name": "Template", "value": finding.TemplateID, "inline": true})
 	}
 	embed["fields"] = fields
+	enforceDiscordEmbedLimits(embed)
 
 	payload := map[string]any{
 		"embeds": []map[string]any{embed},
@@ -378,9 +394,10 @@ func (n *Notifier) sendDiscordScanComplete(scan ScanComplete) error {
 		"color":       0x00FF00, // Green
 		"fields":      fields,
 		"footer": map[string]string{
-			"text": "Chaathan Security Scanner",
+			"text": "Argus Security Scanner",
 		},
 	}
+	enforceDiscordEmbedLimits(embed)
 
 	payload := map[string]any{
 		"embeds": []map[string]any{embed},
@@ -417,9 +434,10 @@ func (n *Notifier) sendDiscordStepComplete(step StepComplete) error {
 		"fields":      fields,
 		"timestamp":   step.Timestamp.Format(time.RFC3339),
 		"footer": map[string]string{
-			"text": "Chaathan Security Scanner",
+			"text": "Argus Security Scanner",
 		},
 	}
+	enforceDiscordEmbedLimits(embed)
 
 	payload := map[string]any{
 		"embeds": []map[string]any{embed},
@@ -440,12 +458,12 @@ func (n *Notifier) sendSlack(finding Finding) error {
 			{"title": "Target", "value": finding.Target, "short": true},
 			{"title": "Type", "value": finding.Type, "short": true},
 		},
-		"footer": "Chaathan Security Scanner",
+		"footer": "Argus Security Scanner",
 		"ts":     finding.Timestamp.Unix(),
 	}
 
-	if finding.URL != "" {
-		attachment["title_link"] = finding.URL
+	if isValidHTTPURL(finding.URL) {
+		attachment["title_link"] = strings.TrimSpace(finding.URL)
 	}
 
 	payload := map[string]any{
@@ -472,7 +490,7 @@ func (n *Notifier) sendSlackScanComplete(scan ScanComplete) error {
 		"title":  "Scan Completed",
 		"text":   fmt.Sprintf("Scan #%d for `%s` has completed", scan.ScanID, scan.Target),
 		"fields": fields,
-		"footer": "Chaathan Security Scanner",
+		"footer": "Argus Security Scanner",
 	}
 
 	payload := map[string]any{
@@ -508,7 +526,7 @@ func (n *Notifier) sendSlackStepComplete(step StepComplete) error {
 		"title":  title,
 		"text":   formatStepLabel(step),
 		"fields": fields,
-		"footer": "Chaathan Security Scanner",
+		"footer": "Argus Security Scanner",
 		"ts":     step.Timestamp.Unix(),
 	}
 
@@ -532,7 +550,7 @@ func (n *Notifier) sendTelegram(finding Finding) error {
 			"🎯 *Target*    %s\n"+
 			"🔖 *Type*    %s",
 		header, EscapeMarkdown(sev),
-		sev, EscapeMarkdown(finding.Name),
+		EscapeMarkdown(sev), EscapeMarkdown(finding.Name),
 		EscapeMarkdown(finding.Target),
 		EscapeMarkdown(finding.Type),
 	)
@@ -549,7 +567,7 @@ func (n *Notifier) sendTelegram(finding Finding) error {
 		text += fmt.Sprintf("\n🗂 *Template*    %s", EscapeMarkdown(finding.TemplateID))
 	}
 
-	text += "\n━━━━━━━━━━━━━━━━━━━━\n_Chaathan Scanner_"
+	text += "\n━━━━━━━━━━━━━━━━━━━━\n_Argus Scanner_"
 
 	return n.sendTelegramMessage(text)
 }
@@ -574,7 +592,7 @@ func (n *Notifier) sendTelegramScanComplete(scan ScanComplete) error {
 	text += fmt.Sprintf(
 		"━━━━━━━━━━━━━━━━━━━━\n"+
 			"⏱ *Duration*    %s\n"+
-			"_Chaathan Scanner_",
+			"_Argus Scanner_",
 		EscapeMarkdown(FormatDuration(scan.Duration)),
 	)
 
@@ -615,13 +633,14 @@ func (n *Notifier) sendTelegramStepComplete(step StepComplete) error {
 		text += fmt.Sprintf("\n🏷 *Type*    %s", EscapeMarkdown(step.ScanType))
 	}
 
-	text += "\n━━━━━━━━━━━━━━━━━━━━\n_Chaathan Scanner_"
+	text += "\n━━━━━━━━━━━━━━━━━━━━\n_Argus Scanner_"
 
 	return n.sendTelegramMessage(text)
 }
 
 func (n *Notifier) sendTelegramMessage(text string) error {
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", n.cfg.TelegramBotToken)
+	text = truncateTelegramMarkdown(text, 4096)
 
 	payload := map[string]any{
 		"chat_id":    n.cfg.TelegramChatID,
@@ -629,7 +648,32 @@ func (n *Notifier) sendTelegramMessage(text string) error {
 		"parse_mode": "MarkdownV2",
 	}
 
-	return n.postJSON(url, payload)
+	return sanitizeErrorSecrets(n.postJSON(url, payload), n.cfg.TelegramBotToken)
+}
+
+var (
+	telegramBotURLRe = regexp.MustCompile(`/bot[^/\s"]+/`)
+	urlUserInfoRe    = regexp.MustCompile(`(https?|socks[45]?h?)://[^@/\s"]+@`)
+)
+
+func sanitizeErrorSecrets(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := telegramBotURLRe.ReplaceAllString(err.Error(), "/bot***/")
+	msg = urlUserInfoRe.ReplaceAllString(msg, "$1://***@")
+	for _, sec := range secrets {
+		if sec != "" {
+			msg = strings.ReplaceAll(msg, sec, "***")
+		}
+	}
+	if u, parseErr := neturl.Parse(msg); parseErr == nil && u.User != nil {
+		msg = u.Redacted()
+	}
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
 }
 
 // Generic webhook
@@ -662,6 +706,157 @@ func (n *Notifier) sendWebhookScanComplete(scan ScanComplete) error {
 
 // Helper functions
 
+func (n *Notifier) configuredSecrets(extra ...string) []string {
+	var out []string
+	if n != nil && n.cfg != nil {
+		for _, s := range []string{n.cfg.DiscordWebhook, n.cfg.SlackWebhook, n.cfg.TelegramBotToken, n.cfg.WebhookURL} {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	for _, s := range extra {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	return (scheme == "http" || scheme == "https") && u.Hostname() != ""
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
+}
+
+func enforceDiscordEmbedLimits(embed map[string]any) {
+	if embed == nil {
+		return
+	}
+	title, _ := embed["title"].(string)
+	title = truncateRunes(title, 256)
+	embed["title"] = title
+
+	desc, _ := embed["description"].(string)
+	desc = truncateRunes(desc, 4096)
+
+	var footerLen int
+	if footer, ok := embed["footer"].(map[string]string); ok {
+		if ft, ok := footer["text"]; ok {
+			ft = truncateRunes(ft, 2048)
+			footer["text"] = ft
+			footerLen = utf8.RuneCountInString(ft)
+		}
+	}
+
+	fields, _ := embed["fields"].([]map[string]any)
+	if len(fields) > 25 {
+		fields = fields[:25]
+	}
+	fieldsTotal := 0
+	for _, f := range fields {
+		name, _ := f["name"].(string)
+		val, _ := f["value"].(string)
+		name = truncateRunes(name, 256)
+		val = truncateRunes(val, 1024)
+		f["name"] = name
+		f["value"] = val
+		fieldsTotal += utf8.RuneCountInString(name) + utf8.RuneCountInString(val)
+	}
+
+	const maxEmbedTotal = 6000
+	total := utf8.RuneCountInString(title) + utf8.RuneCountInString(desc) + footerLen + fieldsTotal
+	if total > maxEmbedTotal && desc != "" {
+		descLen := utf8.RuneCountInString(desc)
+		excess := total - maxEmbedTotal
+		newDescLen := max(0, descLen-excess)
+		desc = truncateRunes(desc, newDescLen)
+		total = utf8.RuneCountInString(title) + utf8.RuneCountInString(desc) + footerLen + fieldsTotal
+	}
+	for i := len(fields) - 1; i >= 0 && total > maxEmbedTotal; i-- {
+		excess := total - maxEmbedTotal
+		val, _ := fields[i]["value"].(string)
+		name, _ := fields[i]["name"].(string)
+		valLen := utf8.RuneCountInString(val)
+		if valLen > excess && valLen > 0 {
+			fields[i]["value"] = truncateRunes(val, valLen-excess)
+			break
+		}
+		total -= utf8.RuneCountInString(name) + valLen
+		fields = fields[:i]
+	}
+	embed["description"] = desc
+	if len(fields) > 0 || embed["fields"] != nil {
+		embed["fields"] = fields
+	}
+}
+
+func truncateTelegramMarkdown(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	const escapedEllipsis = "\\.\\.\\."
+	// Reserve room for closing markers ('*' / '_') plus ellipsis.
+	limit := max(0, maxRunes-utf8.RuneCountInString(escapedEllipsis)-2)
+	// Avoid cutting through an escape sequence by ensuring even trailing backslashes.
+	backslashes := 0
+	for i := limit - 1; i >= 0 && runes[i] == '\\'; i-- {
+		backslashes++
+	}
+	if backslashes%2 == 1 && limit > 0 {
+		limit--
+	}
+	prefix := string(runes[:limit])
+
+	openBold, openItalic := false, false
+	escaped := false
+	for _, r := range runes[:limit] {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '*' {
+			openBold = !openBold
+		} else if r == '_' {
+			openItalic = !openItalic
+		}
+	}
+	var suffix strings.Builder
+	if openBold {
+		suffix.WriteByte('*')
+	}
+	if openItalic {
+		suffix.WriteByte('_')
+	}
+	suffix.WriteString(escapedEllipsis)
+	return prefix + suffix.String()
+}
+
 // postJSON sends a JSON payload with retry logic for transient failures.
 // Retries up to 2 times with exponential backoff (1s, 2s) for network errors
 // and 5xx server errors. Client errors (4xx) are not retried.
@@ -671,6 +866,7 @@ func (n *Notifier) postJSON(url string, payload any) error {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
+	secrets := n.configuredSecrets(url)
 	const maxRetries = 2
 	var lastErr error
 
@@ -692,13 +888,13 @@ func (n *Notifier) postJSON(url string, payload any) error {
 
 		req, err := http.NewRequest("POST", url, bytes.NewBuffer(data))
 		if err != nil {
-			return fmt.Errorf("failed to create request: %w", err)
+			return fmt.Errorf("failed to create request: %w", sanitizeErrorSecrets(err, secrets...))
 		}
 		req.Header.Set("Content-Type", "application/json")
 
 		resp, err := n.client.Do(req)
 		if err != nil {
-			lastErr = fmt.Errorf("request failed: %w", err)
+			lastErr = fmt.Errorf("request failed: %w", sanitizeErrorSecrets(err, secrets...))
 			continue // network error — retry
 		}
 
@@ -712,7 +908,7 @@ func (n *Notifier) postJSON(url string, payload any) error {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
 		if len(errBody) > 0 {
-			lastErr = fmt.Errorf("status %d: %s", resp.StatusCode, string(errBody))
+			lastErr = sanitizeErrorSecrets(fmt.Errorf("status %d: %s", resp.StatusCode, string(errBody)), secrets...)
 		} else {
 			lastErr = fmt.Errorf("received error status: %d", resp.StatusCode)
 		}

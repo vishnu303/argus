@@ -8,12 +8,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/tui"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/tui"
+	"github.com/vishnu303/argus/utils"
 )
 
 var showPlainStatus bool
@@ -21,7 +21,7 @@ var showPlainStatus bool
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show a quick status dashboard",
-	Long: `Displays an overview of Chaathan's status including:
+	Long: `Displays an overview of Argus's status including:
 - Recent scans and their status
 - Running scans with progress
 - Summary statistics
@@ -36,7 +36,7 @@ func init() {
 
 func runStatus(cmd *cobra.Command, args []string) {
 	if !showPlainStatus {
-		if err := tui.StartDashboard(); err != nil {
+		if err := tui.StartDashboardWithVersion(Version); err != nil {
 			if resumeSig, ok := err.(tui.ResumeSignal); ok {
 				resumeScanByID(resumeSig.ScanID)
 				return
@@ -54,7 +54,7 @@ func runStatus(cmd *cobra.Command, args []string) {
 	logger.Section("Recent Scans")
 	scans, err := database.GetRecentScans(10)
 	if err != nil || len(scans) == 0 {
-		logger.Info("No scans found yet. Run: chaathan scan -d example.com")
+		logger.Info("No scans found yet. Run: argus scan -d example.com")
 	} else {
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		logger.TableHeader(w, "ID", "TARGET", "TYPE", "STATUS", "AGE")
@@ -74,13 +74,13 @@ func runStatus(cmd *cobra.Command, args []string) {
 		w.Flush()
 	}
 
-	// ── Running Scans with Progress ──
+	// ── Resumable Scans with Progress ──
 	stateMgr := scan.NewManager(paths.StateDir())
 
 	states, _ := stateMgr.ListResumableScans()
 	if len(states) > 0 {
 		logger.Print("\n")
-		logger.Section("Running Scans")
+		logger.Section("Resumable Scans")
 		for _, state := range states {
 			completed := len(state.CompletedSteps)
 			total := state.TotalSteps
@@ -92,9 +92,9 @@ func runStatus(cmd *cobra.Command, args []string) {
 			logger.Info("Scan #%d — %s", state.ScanID, state.Target)
 			logger.Info("  Progress: %s %.0f%% (%d/%d steps)", logger.Bar(pct, utils.ProgressBarWidth), pct, completed, total)
 
-			// Show current step index
-			if state.CurrentStep < len(scan.WildcardSteps) {
-				logger.Info("  Current:  %s", scan.WildcardSteps[state.CurrentStep].Description)
+			// Show next step to run on resume
+			if nextStep := state.GetNextStep(); nextStep != nil {
+				logger.Info("  Next:     %s", nextStep.Description)
 			}
 		}
 	}
@@ -115,9 +115,9 @@ func runStatus(cmd *cobra.Command, args []string) {
 	// ── Usage Hints ──
 	logger.Print("\n")
 	logger.Info("Quick commands:")
-	logger.Info("  chaathan wildcard -d example.com    # Start a new scan")
-	logger.Info("  chaathan company -n \"Company Inc\"   # Company discovery")
-	logger.Info("  chaathan scans list                 # List all scans")
-	logger.Info("  chaathan query vulns <scan_id>      # View vulnerabilities")
-	logger.Info("  chaathan tools check                # Check installed tools")
+	logger.Info("  argus wildcard -d example.com    # Start a new scan")
+	logger.Info("  argus company -n \"Company Inc\"   # Company discovery")
+	logger.Info("  argus scans list                 # List all scans")
+	logger.Info("  argus query vulns <scan_id>      # View vulnerabilities")
+	logger.Info("  argus tools check                # Check installed tools")
 }

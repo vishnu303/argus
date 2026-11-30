@@ -46,8 +46,8 @@ type Step struct {
 //	Phase 0 (Proxy Setup):       proxy_scraping
 //	Phase 1 (Asset Discovery):   passive_enum, active_enum, github_recon, search_engine_recon
 //	Phase 2 (Validation):        dns_resolution, dns_bruteforce, port_scanning, http_probing, tls_analysis
-//	Phase 3 (Content Discovery): url_discovery, web_crawling, js_deep_analysis,
-//	                             dir_fuzzing, param_discovery, url_consolidation
+//	Phase 3 (Content Discovery): url_discovery, web_crawling, dir_fuzzing,
+//	                             js_deep_analysis, param_discovery, url_consolidation
 //	Phase 4 (Vuln Scanning):     takeover_detection, vuln_scanning, vuln_scanning_urls, xss_scanning
 //	Phase 5 (Fingerprinting):    tech_waf_fingerprinting
 var WildcardSteps = []Step{
@@ -68,8 +68,8 @@ var WildcardSteps = []Step{
 	// Phase 3 — Content Discovery
 	{Name: "url_discovery", Description: "Historical URL Discovery", Required: false, Tool: "waybackurls,gau"},
 	{Name: "web_crawling", Description: "Web Crawling", Required: false, Tool: "katana,gospider"},
-	{Name: "js_deep_analysis", Description: "JavaScript Deep Analysis (jsluice + secrets)", Required: false, Tool: "jsluice"},
 	{Name: "dir_fuzzing", Description: "Directory Fuzzing", Required: false, Tool: "ffuf"},
+	{Name: "js_deep_analysis", Description: "JavaScript Deep Analysis (jsluice + secrets)", Required: false, Tool: "jsluice"},
 	{Name: "param_discovery", Description: "HTTP Parameter Discovery", Required: false, Tool: "x8"},
 	{Name: "url_consolidation", Description: "URL Consolidation & Live Check", Required: false, Tool: "httpx"},
 	// Phase 4 — Vulnerability Scanning
@@ -159,17 +159,34 @@ func (m *Manager) LoadState(scanID int64) (*State, error) {
 // migrateStepNames maps deprecated step names from older scans to their
 // current equivalents so resume works across upgrades.
 func migrateStepNames(state *State) {
-	renames := map[string]string{
-		"js_analysis":            "js_deep_analysis",
-		"js_secret_scan":         "js_deep_analysis",
+	hasJSAnalysis := false
+	hasJSSecretScan := false
+	for _, s := range state.CompletedSteps {
+		if s == "js_analysis" {
+			hasJSAnalysis = true
+		} else if s == "js_secret_scan" {
+			hasJSSecretScan = true
+		}
+	}
+
+	// Only mark merged js_deep_analysis complete when both legacy phases completed;
+	// if only js_analysis completed, drop it so js_deep_analysis runs secret scanning too.
+	jsReplacement := ""
+	if hasJSAnalysis && hasJSSecretScan {
+		jsReplacement = "js_deep_analysis"
+	}
+
+	completedRenames := map[string]string{
+		"js_analysis":            jsReplacement,
+		"js_secret_scan":         jsReplacement,
 		"js_subdomain_discovery": "", // removed step — mark as completed to skip
 	}
 	for i, s := range state.CompletedSteps {
-		if newName, ok := renames[s]; ok {
+		if newName, ok := completedRenames[s]; ok {
 			state.CompletedSteps[i] = newName
 		}
 	}
-	// Remove empty entries (from deleted steps) and deduplicate
+	// Remove empty entries (from deleted or partial legacy steps) and deduplicate
 	seen := make(map[string]bool)
 	var deduped []string
 	for _, s := range state.CompletedSteps {
@@ -180,6 +197,37 @@ func migrateStepNames(state *State) {
 		deduped = append(deduped, s)
 	}
 	state.CompletedSteps = deduped
+
+	// Migrate FailedSteps names too and remove any deleted step entries.
+	if len(state.FailedSteps) > 0 {
+		failedRenames := map[string]string{
+			"js_analysis":            "js_deep_analysis",
+			"js_secret_scan":         "js_deep_analysis",
+			"js_subdomain_discovery": "",
+		}
+		seenFailed := make(map[string]bool)
+		var migratedFailed []FailedStep
+		for _, fs := range state.FailedSteps {
+			name := fs.Name
+			if newName, ok := failedRenames[name]; ok {
+				name = newName
+			}
+			if name == "" || seenFailed[name] {
+				continue
+			}
+			seenFailed[name] = true
+			fs.Name = name
+			migratedFailed = append(migratedFailed, fs)
+		}
+		state.FailedSteps = migratedFailed
+	}
+
+	// Reconcile CurrentStep and TotalSteps against the current step table so
+	// merged/removed legacy steps cannot pin CanResume() permanently true.
+	if expected := len(StepsForType(state.Type)); expected > 0 && state.TotalSteps > expected {
+		state.TotalSteps = expected
+	}
+	state.CurrentStep = len(state.CompletedSteps)
 }
 
 // UpdateState updates the scan state
@@ -213,6 +261,9 @@ func (m *Manager) MarkStepComplete(state *State, stepName string) error {
 
 // MarkStepFailed marks a step as failed
 func (m *Manager) MarkStepFailed(state *State, stepName string, err error) error {
+	if err == nil {
+		return nil
+	}
 	failedStep := FailedStep{
 		Name:     stepName,
 		Error:    err.Error(),
@@ -339,6 +390,7 @@ func (m *Manager) ListResumableScans() ([]State, error) {
 		if err := json.Unmarshal(data, &state); err != nil {
 			continue
 		}
+		migrateStepNames(&state)
 
 		if state.CanResume() {
 			states = append(states, state)

@@ -8,7 +8,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 type countCacheEntry struct {
@@ -79,7 +79,9 @@ type QueryConsole struct {
 	roiTotalCount        int
 
 	// Debounce timer for filtering.
-	filterTimer *time.Timer
+	filterTimer            *time.Timer
+	filterSeq              uint64
+	suppressScanListChange bool
 
 	// Async query cancellation tracking.
 	queryMu     sync.Mutex

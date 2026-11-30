@@ -1,9 +1,9 @@
 ---
-name: chaathan-recon-workflows
+name: argus-recon-workflows
 description: Use when modifying scan pipeline behavior — wildcard/company workflow steps, output files, scan progression, skip flags, resume, and interactions with reports, database, or notifications.
 ---
 
-# Chaathan Recon Workflows
+# Argus Recon Workflows
 
 ## When to use
 
@@ -64,15 +64,15 @@ Phase 5: Fingerprinting (Step 21)      ──► Output: WAF/Tech JSON
 ### Phase 3 — Content Discovery (`content_discovery.go`, `js_deep_analysis.go`)
 - **Step 11: `url_discovery`** (waybackurls + gau passive crawl).
 - **Step 12: `web_crawling`** (katana + gospider crawling; skip with `--skip-crawl`).
-- **Step 13: `js_deep_analysis`** (jsluice AST-based JS URL/object extraction + strict-format secret scanning with live validation + source map harvesting + subdomain extraction; priority-ranked top-5000 JS URLs; configurable via `general.js_analysis` in config.yaml). JS URLs are gathered from crawler outputs **and ffuf discoveries**, streamed line-by-line so huge wayback/gau outputs never load fully into memory. Secret validation is provider-correct: AWS keys are verified with a SigV4-signed STS call (a bare 403 never confirms), JWTs are never marked confirmed, and Slack webhooks are probed non-destructively. Provider-validatable patterns (aws-keys, github, stripe, google-api, slack-webhook, firebase, jwt) are ranked ahead of generic ones before the validation limit is applied, and the same false-positive context gate (Datadog RUM tokens etc.) runs on both JS bodies and source-map contents. Source-map candidates honor both modern `//# sourceMappingURL=` and legacy `//@ sourceMappingURL=` directives plus the `.map` fallback. Firebase secrets match both legacy `*.firebaseio.com` and current `*.firebasedatabase.app` RTDB domains. Late-discovered subdomains are scope-filtered and synced to the subdomains table with source `js`; appends to `all_subdomains.txt` skip entries already present so the product file never accumulates duplicates.
-- **Step 14: `dir_fuzzing`** (ffuf directory fuzzing on up to 1000 live hosts; auto-detects SecLists on device if `--wordlist` is omitted). Fuzzing results write to `ffuf_discovered_urls.txt`. The total fuzzing budget is split into fair per-host time budgets (`total / host count`, floor 2 minutes) so early hosts cannot starve the rest; when the floor pushes host count × floor past the total budget, the ROI-ranked list is truncated to the hosts that fit and the remainder is logged as skipped.
+- **Step 13: `dir_fuzzing`** (ffuf directory fuzzing on up to 1000 live hosts; runs before `js_deep_analysis` so fuzzed `.js`/URL discoveries feed JS extraction; auto-detects SecLists on device if `--wordlist` is omitted). Fuzzing results write to `ffuf_discovered_urls.txt`. The total fuzzing budget is split into fair per-host time budgets (`total / host count`, floor 2 minutes) so early hosts cannot starve the rest; when the floor pushes host count × floor past the total budget, the ROI-ranked list is truncated to the hosts that fit and the remainder is logged as skipped.
+- **Step 14: `js_deep_analysis`** (jsluice AST-based JS URL/object extraction + strict-format secret scanning with live validation + source map harvesting + subdomain extraction; priority-ranked top-5000 JS URLs; configurable via `general.js_analysis` in config.yaml). JS URLs are gathered from crawler outputs **and ffuf discoveries**, streamed line-by-line so huge wayback/gau outputs never load fully into memory. Secret validation is provider-correct: AWS keys are verified with a SigV4-signed STS call (a bare 403 never confirms), JWTs are never marked confirmed, and Slack webhooks are probed non-destructively. Provider-validatable patterns (aws-keys, github, stripe, google-api, slack-webhook, firebase, jwt) are ranked ahead of generic ones before the validation limit is applied, and the same false-positive context gate (Datadog RUM tokens etc.) runs on both JS bodies and source-map contents. Source-map candidates honor both modern `//# sourceMappingURL=` and legacy `//@ sourceMappingURL=` directives plus the `.map` fallback. Firebase secrets match both legacy `*.firebaseio.com` and current `*.firebasedatabase.app` RTDB domains. Late-discovered subdomains are scope-filtered and synced to the subdomains table with source `js`; appends to `all_subdomains.txt` skip entries already present so the product file never accumulates duplicates.
 - **Step 15: `param_discovery`** (x8 parameter discovery; skip with `--skip-x8`; auto-detects SecLists parameter list on device). Natively routes through the rotating proxy using direct proxy arguments `-x`. Targets ONLY curated dynamic endpoints (extracted from crawls, scope-filtered, static-extension URLs rejected) and fuzzed directory URLs, completely bypassing flat live hostlists; merged targets are ranked by ROI score before the 150-target cap so the highest-value URLs always win.
 - **Step 16: `url_consolidation`** (httpx live URL validation and ROI metadata collection).
 
 ### Phase 4 — Vulnerability Scanning (`vulnerability_scanning.go`)
 - **Step 17: `takeover_detection`** (Nuclei takeover checking on CNAME-filtered subdomains; runs first in Phase 4 for early alerts). CNAME data is refreshed into `intermediate_files/dnsx_cname_refresh.json` (never clobbers Step-6 `dnsx_resolved.json`; refresh also honors the `-r` resolver list); falls back to `dnsx_resolved.json` if the refresh yields 0 CNAME records. Only **validated** takeovers are ever persisted: every candidate is re-verified (CNAME + HTTP fingerprint) before DB ingestion, the validated file is rewritten atomically (temp file + rename), and if validation fails or is cancelled the step fails without parsing the unvalidated output.
 - **Step 18: `vuln_scanning`** (Nuclei infra scan: CVE check + misconfigs).
-- **Step 19: `vuln_scanning_urls`** (Nuclei DAST fuzzing mode on consolidated URL lists).
+- **Step 19: `vuln_scanning_urls`** (Nuclei DAST fuzzing mode on consolidated URL lists; `RunNucleiDAST` automatically strips `"fuzz"` from configured `ExcludeTags` while retaining `"dos"`).
 - **Step 20: `xss_scanning`** (dalfox parameter fuzzing; skip with `--skip-dalfox`).
 
 ### Phase 5 — Fingerprinting (`fingerprinting.go`)
@@ -89,16 +89,16 @@ To process huge URL lists (100k+ inputs) without crashing VPS systems:
 - Maintain a bounded min-heap priority queue via the standard `"container/heap"` package to cap URL sets (e.g. `dalfox.max_urls` limit). When the queue is full, lower-scoring items (determined by heuristics such as static file suffixes or missing query parameters) are evicted.
 
 ### 2. Authenticated Session Fuzzing
-- Support `--cookie`, `--header` (`-H`), and `--token` (sends Bearer token headers) flags.
+- Support `--cookie`, `--header` (`-H`, bound with `StringArrayVarP` so commas inside HTTP headers stay intact), and `--token` (sends Bearer token headers) flags.
 - Configured globally inside `RunConfig` $\rightarrow$ injected into the command parameters formulating functions inside `pkg/tools/` for Httpx, Katana, ffuf, Nuclei, and Dalfox.
-- **Secret handling in scan state**: the persisted run-config JSON stores auth options as presence booleans only (`custom_cookie`/`custom_token` are `true`/`false`, headers as a boolean) — never values. Resuming a scan that used auth logs a warning telling the user to pass the flags again; the GitHub token is likewise resolved from config.yaml at resume time, never from state.
+- **Secret handling & resume restoration**: the persisted run-config JSON stores auth options as presence booleans only (`custom_cookie`/`custom_token` are `true`/`false`, headers as a boolean) — never values. Resuming a scan (`wildcard --resume` or `scans resume`) restores persisted workflow options unless explicitly overridden by CLI flags, and logs a warning when auth flags must be re-supplied; the GitHub token is likewise resolved from config/env at resume time, never from state.
 
 ### 3. Scope Rules & Constraints
-- **Optional Nature**: Scope configuration is strictly optional. If no scope config is defined, the scan operates in permissive mode (everything is in-scope, all ports are allowed, no IP exclusions).
+- **Default Domain Containment**: Even when `scope.in_scope` is omitted, wildcard workflows enforce containment to `<domain>` and `*.<domain>`. Configured `out_of_scope` and `exclude_ips` rules always apply.
 - **Fail-Fast Compilation**: If a configured scope fails to compile (invalid regex), the scan aborts immediately with an error — it never falls back to permissive mode, which would silently scan targets the user excluded.
 - **DB Re-Sync**: The DB subdomain table is re-synced against the scope-filtered consolidated file after every subdomain-producing step (DNS consolidation, TLS-SAN, JS extraction) so late discoveries can never leave out-of-scope rows in the database.
-- **Default Anchoring**: User-provided scope patterns are automatically anchored as `^(?:PATTERN)$` (unless they already start with `^` or end with `$`) to prevent substring-bypass injection (e.g. `example.com` matching `evil-example.com`).
-- **IP Target Filtering**: Bare-IP targets are denied if `in_scope` patterns are defined but the target domain is empty. If no `in_scope` patterns are configured, bare-IP targets are permitted.
+- **Default Anchoring**: User-provided scope patterns are automatically anchored as `^(?:PATTERN)$` (unless they already start with `^` or end with `$`) so prefix, suffix, and ungrouped top-level alternations (`foo|bar`) cannot match unintended substrings (e.g. `example.com` matching `evil-example.com`).
+- **IP Target Filtering**: Bare-IP targets are denied if `in_scope` patterns are defined without permitting them, or if excluded by `exclude_ips`.
 
 ---
 
@@ -107,9 +107,10 @@ To process huge URL lists (100k+ inputs) without crashing VPS systems:
 ### Structure & Wiring
 1. **Verify inputs:** Check which files in `intermediate_files/` the step reads. If these depend on previous phases, ensure they check for file existence.
 2. **Verify outputs:** Register output paths inside `Files` in `flow.go` using absolute paths. Never write files with hardcoded local paths.
-3. **Step Completion Safety:** Always end step execution by returning:
+3. **Step Completion Safety:** Always end step execution by marking completion only when no sub-step failed and returning `c.cancelled()` inside `flowkit.StepResult`:
    ```go
-   return c.markStepCompleteIfNoFailure(stepName)
+   c.markStepCompleteIfNoFailure(stepName)
+   return flowkit.StepResult{Cancelled: c.cancelled()}
    ```
 4. **Context Propagation (§3.8):** Any function that calls a tool, sends an HTTP request, or performs DNS resolution MUST accept `ctx context.Context` as its first parameter, and callers MUST pass `c.GoCtx`. This applies to internal sub-helpers too — not just the top-level step function. The `contextcheck` linter (enabled in `.golangci.yml`) enforces this; never invent `context.Background()` at an internal boundary to silence it — propagate the parent ctx instead.
 
@@ -119,7 +120,7 @@ To process huge URL lists (100k+ inputs) without crashing VPS systems:
    if c.SkipX {
        logger.StepHeader("Step N: Skipping X (--skip-x)")
        c.markStepCompleteIfNoFailure("step_name")
-       return c.cancelled()
+       return flowkit.StepResult{Cancelled: c.cancelled()}
    }
    ```
 6. **Interactive 's' key skip:** Long-running steps (fetch loops, bulk processing) MUST listen on `c.SkipChan` during execution. Use `drainSkipSignal(c)` before starting, create a cancellable `fetchCtx`, and spawn a goroutine that cancels it on skip signal. Workers check `fetchCtx.Done()`.

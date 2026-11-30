@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 var diffCmd = &cobra.Command{
@@ -104,6 +104,7 @@ func runDiff(cmd *cobra.Command, args []string) {
 	diffPorts(oldID, newID)
 	diffVulns(oldID, newID)
 	diffURLs(oldID, newID)
+	diffEndpoints(oldID, newID)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -113,11 +114,13 @@ func runDiff(cmd *cobra.Command, args []string) {
 func diffSubdomains(oldID, newID int64) {
 	oldSubs, err := database.GetSubdomains(oldID)
 	if err != nil {
-		logger.Warning("Failed to get subdomains for scan #%d: %v", oldID, err)
+		logger.Error("Failed to get subdomains for scan #%d: %v", oldID, err)
+		return
 	}
 	newSubs, err := database.GetSubdomains(newID)
 	if err != nil {
-		logger.Warning("Failed to get subdomains for scan #%d: %v", newID, err)
+		logger.Error("Failed to get subdomains for scan #%d: %v", newID, err)
+		return
 	}
 
 	d := diffSets(oldSubs, newSubs, func(s database.Subdomain) string { return s.Domain })
@@ -148,18 +151,21 @@ func diffSubdomains(oldID, newID int64) {
 func diffPorts(oldID, newID int64) {
 	oldPorts, err := database.GetPorts(oldID)
 	if err != nil {
-		logger.Warning("Failed to get ports for scan #%d: %v", oldID, err)
+		logger.Error("Failed to get ports for scan #%d: %v", oldID, err)
+		return
 	}
 	newPorts, err := database.GetPorts(newID)
 	if err != nil {
-		logger.Warning("Failed to get ports for scan #%d: %v", newID, err)
+		logger.Error("Failed to get ports for scan #%d: %v", newID, err)
+		return
 	}
 
 	type portKey struct {
-		Host string
-		Port int
+		Host     string
+		Port     int
+		Protocol string
 	}
-	d := diffSets(oldPorts, newPorts, func(p database.Port) portKey { return portKey{p.Host, p.Port} })
+	d := diffSets(oldPorts, newPorts, func(p database.Port) portKey { return portKey{p.Host, p.Port, p.Protocol} })
 
 	logger.Section("Open Ports")
 	logger.Info("Old: %d | New: %d", len(oldPorts), len(newPorts))
@@ -174,8 +180,15 @@ func diffPorts(oldID, newID int64) {
 		w.Flush()
 	}
 
-	if len(d.Added) == 0 {
-		logger.Info("No new ports")
+	if len(d.Removed) > 0 {
+		logger.Result(len(d.Removed), "closed ports")
+		for _, p := range d.Removed {
+			logger.Removed("%s:%d/%s", p.Host, p.Port, p.Protocol)
+		}
+	}
+
+	if len(d.Added) == 0 && len(d.Removed) == 0 {
+		logger.Info("No port changes")
 	}
 	logger.Print("\n")
 }
@@ -183,18 +196,23 @@ func diffPorts(oldID, newID int64) {
 func diffVulns(oldID, newID int64) {
 	oldVulns, err := database.GetVulnerabilities(oldID)
 	if err != nil {
-		logger.Warning("Failed to get vulnerabilities for scan #%d: %v", oldID, err)
+		logger.Error("Failed to get vulnerabilities for scan #%d: %v", oldID, err)
+		return
 	}
 	newVulns, err := database.GetVulnerabilities(newID)
 	if err != nil {
-		logger.Warning("Failed to get vulnerabilities for scan #%d: %v", newID, err)
+		logger.Error("Failed to get vulnerabilities for scan #%d: %v", newID, err)
+		return
 	}
 
 	type vulnKey struct {
 		Host       string
 		TemplateID string
+		URL        string
 	}
-	d := diffSets(oldVulns, newVulns, func(v database.Vulnerability) vulnKey { return vulnKey{v.Host, v.TemplateID} })
+	d := diffSets(oldVulns, newVulns, func(v database.Vulnerability) vulnKey {
+		return vulnKey{v.Host, v.TemplateID, v.URL}
+	})
 
 	logger.Section("Vulnerabilities")
 	logger.Info("Old: %d | New: %d", len(oldVulns), len(newVulns))
@@ -210,8 +228,15 @@ func diffVulns(oldID, newID int64) {
 		}
 	}
 
-	if len(d.Added) == 0 {
-		logger.Info("No new vulnerabilities")
+	if len(d.Removed) > 0 {
+		logger.Result(len(d.Removed), "resolved findings")
+		for _, v := range d.Removed {
+			logger.Removed("[%s] %s (%s)", v.Severity, v.Name, v.Host)
+		}
+	}
+
+	if len(d.Added) == 0 && len(d.Removed) == 0 {
+		logger.Info("No vulnerability changes")
 	}
 	logger.Print("\n")
 }
@@ -219,11 +244,13 @@ func diffVulns(oldID, newID int64) {
 func diffURLs(oldID, newID int64) {
 	oldURLs, err := database.GetURLs(oldID)
 	if err != nil {
-		logger.Warning("Failed to get URLs for scan #%d: %v", oldID, err)
+		logger.Error("Failed to get URLs for scan #%d: %v", oldID, err)
+		return
 	}
 	newURLs, err := database.GetURLs(newID)
 	if err != nil {
-		logger.Warning("Failed to get URLs for scan #%d: %v", newID, err)
+		logger.Error("Failed to get URLs for scan #%d: %v", newID, err)
+		return
 	}
 
 	d := diffSets(oldURLs, newURLs, func(u database.URL) string { return u.URL })
@@ -232,7 +259,43 @@ func diffURLs(oldID, newID int64) {
 	logger.Info("Old: %d | New: %d", len(oldURLs), len(newURLs))
 	if len(d.Added) > 0 {
 		logger.Result(len(d.Added), "new URLs")
-	} else {
-		logger.Info("No new URLs")
+	}
+	if len(d.Removed) > 0 {
+		logger.Result(len(d.Removed), "removed URLs")
+	}
+	if len(d.Added) == 0 && len(d.Removed) == 0 {
+		logger.Info("No URL changes")
+	}
+	logger.Print("\n")
+}
+
+func diffEndpoints(oldID, newID int64) {
+	oldEPs, err := database.GetEndpoints(oldID)
+	if err != nil {
+		logger.Error("Failed to get endpoints for scan #%d: %v", oldID, err)
+		return
+	}
+	newEPs, err := database.GetEndpoints(newID)
+	if err != nil {
+		logger.Error("Failed to get endpoints for scan #%d: %v", newID, err)
+		return
+	}
+
+	type epKey struct {
+		URL    string
+		Method string
+	}
+	d := diffSets(oldEPs, newEPs, func(e database.Endpoint) epKey { return epKey{e.URL, e.Method} })
+
+	logger.Section("Endpoints")
+	logger.Info("Old: %d | New: %d", len(oldEPs), len(newEPs))
+	if len(d.Added) > 0 {
+		logger.Result(len(d.Added), "new endpoints")
+	}
+	if len(d.Removed) > 0 {
+		logger.Result(len(d.Removed), "removed endpoints")
+	}
+	if len(d.Added) == 0 && len(d.Removed) == 0 {
+		logger.Info("No endpoint changes")
 	}
 }

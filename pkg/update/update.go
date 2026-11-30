@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
-// githubRepo defines the canonical GitHub repository path for Chaathan
-const githubRepo = "vishnu303/chaathan"
+// githubRepo defines the canonical GitHub repository path for Argus
+const githubRepo = "vishnu303/argus"
 
 var apiBaseURL = "https://api.github.com"
 
@@ -41,7 +41,7 @@ func CheckForUpdates(currentVersion string) (*ReleaseInfo, error) {
 	}
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 	// Set User-Agent containing the current version
-	req.Header.Set("User-Agent", fmt.Sprintf("chaathan-updater/%s", currentVersion))
+	req.Header.Set("User-Agent", fmt.Sprintf("argus-updater/%s", currentVersion))
 
 	var resp *http.Response
 	// Retry once on rate limits or server errors with a backoff
@@ -158,6 +158,9 @@ func cleanVersion(v string) string {
 	v = strings.TrimSpace(v)
 	v = strings.TrimPrefix(v, "v")
 	v = strings.TrimPrefix(v, "V")
+	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		v = v[:idx]
+	}
 	return v
 }
 

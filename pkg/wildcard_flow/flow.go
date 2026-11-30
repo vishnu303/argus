@@ -13,22 +13,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/notify"
-	"github.com/vishnu303/chaathan/pkg/orchestrate"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/proxy_scraping"
-	"github.com/vishnu303/chaathan/pkg/report"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/scope"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/notify"
+	"github.com/vishnu303/argus/pkg/orchestrate"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/proxy_scraping"
+	"github.com/vishnu303/argus/pkg/report"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/scope"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -72,7 +73,7 @@ type RunConfig struct {
 
 	// Logging
 	// SaveLog controls whether scan output is mirrored to a log file in
-	// ~/.chaathan/logs/ (plain text, ANSI stripped). The filename is
+	// ~/.argus/logs/ (plain text, ANSI stripped). The filename is
 	// generated automatically as <domain>_<scanID>_<timestamp>.log.
 	SaveLog bool
 
@@ -83,6 +84,10 @@ type RunConfig struct {
 
 	// Proxy automation
 	AutoProxy bool
+
+	// ExplicitFlags tracks which CLI flags were explicitly provided so
+	// `wildcard --resume` can restore persisted options for unset flags.
+	ExplicitFlags map[string]bool
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -120,6 +125,7 @@ type Files struct {
 	X8URLsOut           string
 	AllURLsRaw          string
 	AllURLsLive         string
+	AllURLsLiveJSON     string
 	JSURLsFile          string
 	ROIMetadataTargets  string
 	FfufOut             string
@@ -183,6 +189,7 @@ func newFiles(dir string) Files {
 		X8URLsOut:          j("x8_urls.txt"),
 		AllURLsRaw:         j("all_urls_raw.txt"),
 		AllURLsLive:        j("all_urls_live.txt"),
+		AllURLsLiveJSON:    j("all_urls_live.json"),
 		JSURLsFile:         j("js_urls.txt"),
 		ROIMetadataTargets: j("roi_metadata_targets.txt"),
 		FfufOut:            j("ffuf_results.json"),
@@ -197,7 +204,7 @@ func newFiles(dir string) Files {
 		HttpxTechOut:        jf("httpx_tech.json"),
 		NucleiWafOut:        jf("nuclei_waf.json"),
 		NucleiMisconfigOut:  jf("nuclei_misconfig.json"),
-		NucleiDASTOut:       jf("nuclei_dast.json"),
+		NucleiDASTOut:       jf(utils.FileNucleiURLVulns),
 		TakeoverCandidates:  j("takeover_candidates.txt"),
 		CnameRefreshOut:     j("dnsx_cname_refresh.json"),
 		ProxyScrapingConfig: j("proxy_scraping_config.toml"),
@@ -255,6 +262,10 @@ type Ctx struct {
 
 	// Findings
 	FfufTotalFindings int // total valid fuzzing discoveries
+
+	// Per-run step failure tracker so historical FailedSteps from a prior
+	// run do not prevent clean completion/clearing on resume or --skip-*.
+	stepFailedThisRun map[string]bool
 }
 
 // cancelled returns true when the parent context has been cancelled.
@@ -284,6 +295,7 @@ func (c *Ctx) urlSources() []string {
 // individual step failures are logged and do not abort the run.
 func Run(cfg RunConfig) error {
 	startTime := time.Now()
+	cfg.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.Domain), "."))
 
 	// ── Context & signal plumbing ────────────────────────────
 	goCtx, cancel := context.WithCancel(context.Background())
@@ -456,6 +468,12 @@ func startSkipListener(goCtx context.Context) chan struct{} {
 // marshalRunConfig serialises the run options that are persisted with the
 // scan state for resume-time diffing.
 func marshalRunConfig(cfg RunConfig) []byte {
+	proxy := ""
+	rateLimit := 0
+	if cfg.Cfg != nil {
+		proxy = cfg.Cfg.General.Proxy
+		rateLimit = cfg.Cfg.RateLimits.GlobalRPS
+	}
 	configJSON, _ := json.Marshal(map[string]any{
 		"skip_amass":       cfg.SkipAmass,
 		"skip_nuclei":      cfg.SkipNuclei,
@@ -474,7 +492,10 @@ func marshalRunConfig(cfg RunConfig) []byte {
 		"resolvers":        cfg.ResolversPath,
 		"github":           cfg.GitHubToken != "",
 		"auto_proxy":       cfg.AutoProxy,
+		"proxy":            proxy,
+		"rate_limit":       rateLimit,
 		"save_log":         cfg.SaveLog,
+		"generate_report":  cfg.GenerateReport,
 		// Auth material is persisted as presence flags only — never store
 		// cookie/token values in the on-disk scan state.
 		"custom_cookie":  cfg.CustomCookie != "",
@@ -504,6 +525,9 @@ func initScanRecord(cfg *RunConfig, stateMgr *scan.Manager, configJSON []byte) (
 
 	scanState, errState := stateMgr.CreateState(scanID, cfg.Domain, "wildcard", cfg.ResultDir, len(scan.WildcardSteps), configJSON)
 	if errState != nil {
+		if scanID > 0 {
+			_ = database.UpdateScanStatus(scanID, database.StatusFailed)
+		}
 		return 0, nil, fmt.Errorf("cannot create scan state: %w", errState)
 	}
 	return scanID, scanState, nil
@@ -518,23 +542,98 @@ func resumeScanRecord(cfg *RunConfig, stateMgr *scan.Manager) (int64, *scan.Stat
 		return 0, nil, fmt.Errorf("cannot resume scan #%d: %w", scanID, err)
 	}
 
-	// Validate target match
-	if scanState.Target != cfg.Domain {
+	// Validate target match (case- and trailing-dot-insensitive)
+	stateTarget := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(scanState.Target), "."))
+	if stateTarget != cfg.Domain {
 		return 0, nil, fmt.Errorf("target mismatch for resumed scan #%d: state target is %q, but requested target is %q", scanID, scanState.Target, cfg.Domain)
 	}
 
-	// Validate result directory match
+	// Adopt state result directory, or allocate one if both are empty.
 	if scanState.ResultDir != "" && scanState.ResultDir != cfg.ResultDir {
-		logger.Warning("Result directory mismatch for resumed scan #%d: state directory is %q, but current configuration is %q. Adopting state result directory %q.",
-			scanID, scanState.ResultDir, cfg.ResultDir, scanState.ResultDir)
+		if cfg.ResultDir != "" {
+			logger.Warning("Result directory mismatch for resumed scan #%d: state directory is %q, but current configuration is %q. Adopting state result directory %q.",
+				scanID, scanState.ResultDir, cfg.ResultDir, scanState.ResultDir)
+		}
 		cfg.ResultDir = scanState.ResultDir
+	} else if cfg.ResultDir == "" {
+		cfg.ResultDir = filepath.Join(paths.ScansDir(), fmt.Sprintf("%s_%s", cfg.Domain, time.Now().Format("20060102_150405")))
 	}
 
+	applyPersistedRunConfig(scanState, cfg)
 	warnResumeConfigDiffs(scanState, cfg)
+	if err := database.UpdateScanStatus(scanID, database.StatusRunning); err != nil {
+		logger.Warning("Failed to update resumed scan #%d status: %v", scanID, err)
+	}
 
 	logger.Info("Resuming scan #%d (%.1f%% complete, %d/%d steps done)",
 		scanID, scanState.Progress(), len(scanState.CompletedSteps), scanState.TotalSteps)
 	return scanID, scanState, nil
+}
+
+func applyPersistedRunConfig(scanState *scan.State, cfg *RunConfig) {
+	if scanState == nil || cfg == nil || cfg.ExplicitFlags == nil || len(scanState.Config) == 0 {
+		return
+	}
+	var persistedMap map[string]any
+	if err := json.Unmarshal(scanState.Config, &persistedMap); err != nil || persistedMap == nil {
+		return
+	}
+	restoreBool := func(stateKey, cliFlag string, dst *bool) {
+		if cfg.ExplicitFlags[cliFlag] {
+			return
+		}
+		if v, ok := persistedMap[stateKey].(bool); ok {
+			*dst = v
+		}
+	}
+	restoreString := func(stateKey, cliFlag string, dst *string) {
+		if cfg.ExplicitFlags[cliFlag] {
+			return
+		}
+		if v, ok := persistedMap[stateKey].(string); ok {
+			*dst = v
+		}
+	}
+
+	restoreBool("skip_amass", "skip-amass", &cfg.SkipAmass)
+	restoreBool("skip_nuclei", "skip-nuclei", &cfg.SkipNuclei)
+	restoreBool("skip_naabu", "skip-naabu", &cfg.SkipNaabu)
+	restoreBool("skip_crawl", "skip-crawl", &cfg.SkipCrawl)
+	restoreBool("skip_takeovers", "skip-takeovers", &cfg.SkipTakeovers)
+	restoreBool("skip_dalfox", "skip-dalfox", &cfg.SkipDalfox)
+	restoreBool("skip_uncover", "skip-uncover", &cfg.SkipUncover)
+	restoreBool("skip_tlsx", "skip-tlsx", &cfg.SkipTlsx)
+	restoreBool("skip_x8", "skip-x8", &cfg.SkipX8)
+	restoreBool("skip_shuffledns", "skip-shuffledns", &cfg.SkipShuffleDNS)
+	restoreBool("skip_fingerprint", "skip-fingerprint", &cfg.SkipFingerprint)
+	restoreBool("skip_js", "skip-js", &cfg.SkipJS)
+	restoreBool("auto_proxy", "auto-proxy", &cfg.AutoProxy)
+	restoreBool("save_log", "log", &cfg.SaveLog)
+	restoreBool("generate_report", "report", &cfg.GenerateReport)
+
+	restoreString("wordlist", "wordlist", &cfg.WordlistPath)
+	restoreString("dns_wordlist", "dns-wordlist", &cfg.DNSWordlistPath)
+	restoreString("resolvers", "resolvers", &cfg.ResolversPath)
+
+	if cfg.Cfg != nil {
+		cfgCopy := *cfg.Cfg
+		changed := false
+		if !cfg.ExplicitFlags["proxy"] {
+			if v, ok := persistedMap["proxy"].(string); ok && v != "" {
+				cfgCopy.General.Proxy = v
+				changed = true
+			}
+		}
+		if !cfg.ExplicitFlags["rate-limit"] {
+			if v, ok := persistedMap["rate_limit"].(float64); ok && int(v) > 0 {
+				cfgCopy.RateLimits.GlobalRPS = int(v)
+				changed = true
+			}
+		}
+		if changed {
+			cfg.Cfg = &cfgCopy
+		}
+	}
 }
 
 // warnResumeConfigDiffs compares the persisted run config against the current
@@ -547,7 +646,7 @@ func warnResumeConfigDiffs(scanState *scan.State, cfg *RunConfig) {
 
 	checkBoolDiff := func(key string, current bool) {
 		if val, ok := persistedMap[key].(bool); ok && val != current {
-			logger.Warning("Config change detected for option %s: persisted value is %t, current is %t. Resumed scan will use the persisted state/skip config for steps.", key, val, current)
+			logger.Warning("Config change detected for option %s: persisted value is %t, current is %t. Completed steps remain skipped per saved state.", key, val, current)
 		}
 	}
 	checkBoolDiff("skip_amass", cfg.SkipAmass)
@@ -566,6 +665,7 @@ func warnResumeConfigDiffs(scanState *scan.State, cfg *RunConfig) {
 	checkBoolDiff("save_log", cfg.SaveLog)
 	// Auth options are persisted as presence flags (see marshalRunConfig).
 	checkBoolDiff("custom_cookie", cfg.CustomCookie != "")
+	checkBoolDiff("custom_headers", len(cfg.CustomHeaders) > 0)
 	checkBoolDiff("custom_token", cfg.CustomToken != "")
 
 	checkStringDiff := func(key string, current string) {
@@ -576,6 +676,17 @@ func warnResumeConfigDiffs(scanState *scan.State, cfg *RunConfig) {
 	checkStringDiff("wordlist", cfg.WordlistPath)
 	checkStringDiff("dns_wordlist", cfg.DNSWordlistPath)
 	checkStringDiff("resolvers", cfg.ResolversPath)
+
+	curProxy := ""
+	curRateLimit := 0
+	if cfg.Cfg != nil {
+		curProxy = cfg.Cfg.General.Proxy
+		curRateLimit = cfg.Cfg.RateLimits.GlobalRPS
+	}
+	checkStringDiff("proxy", curProxy)
+	if val, ok := persistedMap["rate_limit"].(float64); ok && int(val) != curRateLimit {
+		logger.Warning("Config change detected for option rate_limit: persisted value is %d, current is %d.", int(val), curRateLimit)
+	}
 }
 
 // stepEntry pairs a scan step name with its phase label and implementation.
@@ -610,8 +721,8 @@ func wildcardStepRegistry() []stepEntry {
 		// Phase 3 — Content Discovery (Steps 11–16)
 		{"url_discovery", "Content Discovery", stepURLDiscovery},
 		{"web_crawling", "Content Discovery", stepWebCrawling},
-		{"js_deep_analysis", "Content Discovery", stepJSDeepAnalysis},
 		{"dir_fuzzing", "Content Discovery", stepDirFuzzing},
+		{"js_deep_analysis", "Content Discovery", stepJSDeepAnalysis},
 		{"param_discovery", "Content Discovery", stepParamDiscovery},
 		{"url_consolidation", "Content Discovery", stepURLConsolidation},
 
@@ -676,6 +787,9 @@ func stepRangeLabel(first, last int) string {
 
 func executeStep(c *Ctx, stepName string, fn flowkit.StepFunc[Ctx]) bool {
 	alreadyCompleted := c.State != nil && c.State.IsStepCompleted(stepName)
+	if c.stepFailedThisRun != nil {
+		delete(c.stepFailedThisRun, stepName)
+	}
 	// Wildcard steps maintain their own resume-aware state marking, so
 	// flowkit.ExecuteStep is called with a nil state (run-only contract).
 	res := flowkit.ExecuteStep(c, stepName, fn, nil, nil)
@@ -913,17 +1027,15 @@ func generateFinalReport(c *Ctx, status string) {
 	}
 	logger.Print("\n")
 	logger.Info("Generating report...")
-	rpt, err := report.Generate(c.ScanID)
-	if err != nil {
+	reportPath := filepath.Join(paths.ReportsDir(), fmt.Sprintf("scan_%d.md", c.ScanID))
+	if _, err := report.ExportScan(context.Background(), c.ScanID, report.FormatMarkdown, reportPath); err != nil {
 		logger.Warning("Failed to generate report: %v", err)
 		return
 	}
-	reportPath := filepath.Join(paths.ReportsDir(), fmt.Sprintf("scan_%d.md", c.ScanID))
-	if err := rpt.Export(report.FormatMarkdown, reportPath); err == nil {
-		logger.Success("Report saved: %s", reportPath)
-	}
+	logger.Success("Report saved: %s", reportPath)
+
 	localReportPath := filepath.Join(c.ResultDir, "REPORT.md")
-	if err := rpt.Export(report.FormatMarkdown, localReportPath); err == nil {
+	if _, err := report.ExportScan(context.Background(), c.ScanID, report.FormatMarkdown, localReportPath); err == nil {
 		logger.Success("Report also saved: %s", localReportPath)
 	}
 }
@@ -934,9 +1046,9 @@ func printNextStepHints(c *Ctx) {
 		return
 	}
 	hints := []string{
-		fmt.Sprintf("chaathan scans show %d       # View scan details", c.ScanID),
-		fmt.Sprintf("chaathan query vulns %d      # List vulnerabilities", c.ScanID),
-		fmt.Sprintf("chaathan report generate %d  # Generate full report", c.ScanID),
+		fmt.Sprintf("argus scans show %d       # View scan details", c.ScanID),
+		fmt.Sprintf("argus query vulns %d      # List vulnerabilities", c.ScanID),
+		fmt.Sprintf("argus report generate %d  # Generate full report", c.ScanID),
 	}
 	if c.LogFilePath != "" {
 		hints = append([]string{fmt.Sprintf("cat %s  # full scan log", c.LogFilePath)}, hints...)

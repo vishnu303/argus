@@ -57,7 +57,7 @@ func likePattern(filter string) string {
 	return "%" + f + "%"
 }
 
-// VulnSeverityRank maps a vulnerability severity string to its sort rank (critical=1 .. other=5).
+// VulnSeverityRank maps a vulnerability severity string to its sort rank (critical=1 .. info=5, other=6).
 func VulnSeverityRank(severity string) int {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
@@ -68,8 +68,10 @@ func VulnSeverityRank(severity string) int {
 		return 3
 	case "low":
 		return 4
-	default:
+	case "info":
 		return 5
+	default:
+		return 6
 	}
 }
 
@@ -159,7 +161,8 @@ func executePagedQuery[T any](ctx context.Context, spec pageQuerySpec[T], opts P
 		return nil, 0, err
 	}
 
-	useCursor := opts.Cursor != nil && opts.SortMode == "" && spec.cursorPredFn != nil
+	sortMode := strings.ToLower(strings.TrimSpace(opts.SortMode))
+	useCursor := opts.Cursor != nil && (sortMode == "" || sortMode == "default") && spec.cursorPredFn != nil
 	if total == 0 || (!useCursor && offset >= total) {
 		return nil, total, nil
 	}
@@ -399,9 +402,12 @@ func subdomainsOrderBy(sortMode string, reverse bool) string {
 
 func scanSubdomainRow(rows *sql.Rows) (Subdomain, error) {
 	var s Subdomain
-	var ip sql.NullString
-	if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &s.Source, &s.IsLive, &ip, &s.CreatedAt); err != nil {
+	var sourceNull, ip sql.NullString
+	if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &sourceNull, &s.IsLive, &ip, &s.CreatedAt); err != nil {
 		return s, err
+	}
+	if sourceNull.Valid {
+		s.Source = sourceNull.String
 	}
 	if ip.Valid {
 		s.IPAddress = ip.String
@@ -533,7 +539,7 @@ func StreamPorts(ctx context.Context, scanID int64, opts PageQueryOptions, fn fu
 
 // --- Tab 2: Vulnerabilities ---
 
-const vulnSeverityOrderSQL = `CASE LOWER(severity) WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END`
+const vulnSeverityOrderSQL = `CASE LOWER(TRIM(severity)) WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 WHEN 'info' THEN 5 ELSE 6 END`
 
 func buildVulnsSpec(scanID int64, opts PageQueryOptions) pageQuerySpec[Vulnerability] {
 	where := []string{"scan_id = ?"}
@@ -542,8 +548,25 @@ func buildVulnsSpec(scanID int64, opts PageQueryOptions) pageQuerySpec[Vulnerabi
 		where = append(where, `EXISTS (SELECT 1 FROM temp._live_hosts lh WHERE lh.scan_id = vulnerabilities.scan_id AND lh.host = vulnerabilities.norm_host)`)
 	}
 	if strings.TrimSpace(opts.Severity) != "" {
-		where = append(where, "LOWER(severity) = ?")
-		args = append(args, strings.ToLower(strings.TrimSpace(opts.Severity)))
+		var sevs []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(opts.Severity, ",") {
+			s := strings.ToLower(strings.TrimSpace(part))
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				sevs = append(sevs, s)
+			}
+		}
+		if len(sevs) > 0 {
+			placeholders := strings.Repeat("?,", len(sevs))
+			where = append(where, "LOWER(TRIM(severity)) IN ("+placeholders[:len(placeholders)-1]+")")
+			for _, s := range sevs {
+				args = append(args, s)
+			}
+		}
 	}
 	if strings.TrimSpace(opts.Filter) != "" {
 		pat := likePattern(opts.Filter)
@@ -575,6 +598,8 @@ func vulnsOrderBy(sortMode string, reverse bool) string {
 		return `LOWER(host) ASC, ` + vulnSeverityOrderSQL + ` ASC, id ASC`
 	case "name":
 		return `LOWER(name) ASC, ` + vulnSeverityOrderSQL + ` ASC, id ASC`
+	case "grouped":
+		return vulnSeverityOrderSQL + ` ASC, CASE WHEN TRIM(severity) = '' THEN 'unknown' ELSE LOWER(TRIM(severity)) END ASC, id ASC`
 	default:
 		if reverse {
 			return vulnSeverityOrderSQL + ` DESC, id DESC`
@@ -699,8 +724,8 @@ func scanURLRow(rows *sql.Rows) (URL, error) {
 	var u URL
 	var hostNull sql.NullString
 	var statusCode sql.NullInt64
-	var contentType, title, tech sql.NullString
-	if err := rows.Scan(&u.ID, &u.ScanID, &u.URL, &hostNull, &statusCode, &contentType, &title, &tech, &u.Source, &u.CreatedAt); err != nil {
+	var contentType, title, tech, source sql.NullString
+	if err := rows.Scan(&u.ID, &u.ScanID, &u.URL, &hostNull, &statusCode, &contentType, &title, &tech, &source, &u.CreatedAt); err != nil {
 		return u, err
 	}
 	if hostNull.Valid {
@@ -717,6 +742,9 @@ func scanURLRow(rows *sql.Rows) (URL, error) {
 	}
 	if tech.Valid {
 		u.Tech = tech.String
+	}
+	if source.Valid {
+		u.Source = source.String
 	}
 	return u, nil
 }
@@ -796,8 +824,8 @@ func endpointsOrderBy(sortMode string, reverse bool) string {
 
 func scanEndpointRow(rows *sql.Rows) (Endpoint, error) {
 	var e Endpoint
-	var hostNull, methodNull sql.NullString
-	if err := rows.Scan(&e.ID, &e.ScanID, &e.URL, &hostNull, &methodNull, &e.Source, &e.CreatedAt); err != nil {
+	var hostNull, methodNull, sourceNull sql.NullString
+	if err := rows.Scan(&e.ID, &e.ScanID, &e.URL, &hostNull, &methodNull, &sourceNull, &e.CreatedAt); err != nil {
 		return e, err
 	}
 	if hostNull.Valid {
@@ -805,6 +833,9 @@ func scanEndpointRow(rows *sql.Rows) (Endpoint, error) {
 	}
 	if methodNull.Valid {
 		e.Method = methodNull.String
+	}
+	if sourceNull.Valid {
+		e.Source = sourceNull.String
 	}
 	return e, nil
 }
@@ -861,8 +892,8 @@ const roiSelectColumns = `r.rank_bucket, r.rank_seq, u.url, r.host, IFNULL(u.sta
 	r.host_vulns_json, r.is_parameterized, r.interesting_terms`
 
 func buildROISpec(scanID int64, maxScore int, opts PageQueryOptions) pageQuerySpec[roiRowEntry] {
-	where := []string{"1=1"}
-	var args []any
+	where := []string{"u.scan_id = ?"}
+	args := []any{scanID}
 	if opts.LiveOnly {
 		where = append(where, `IFNULL(u.status_code, 0) > 0 AND TRIM(r.host) != '' AND EXISTS (SELECT 1 FROM temp._live_hosts lh WHERE lh.scan_id = ? AND lh.host = r.host)`)
 		args = append(args, scanID)
@@ -1082,6 +1113,12 @@ func ensureTempROICtx(ctx context.Context, scanID int64) (int, error) {
 		return 0, err
 	}
 
+	// Invalidate cached ROI metadata before resetting temp._tui_roi so an
+	// aborted or cancelled rebuild cannot leave stale metadata matching an empty/partial table.
+	if _, err := DB.ExecContext(ctx, `DELETE FROM temp._tui_roi_meta`); err != nil {
+		return 0, err
+	}
+
 	if err := resetTempROITableCtx(ctx); err != nil {
 		return 0, err
 	}
@@ -1091,9 +1128,6 @@ func ensureTempROICtx(ctx context.Context, scanID int64) (int, error) {
 		return 0, err
 	}
 	if err := rankAndDiversifyTempROICtx(ctx); err != nil {
-		return 0, err
-	}
-	if _, err := DB.ExecContext(ctx, `DELETE FROM temp._tui_roi_meta`); err != nil {
 		return 0, err
 	}
 	if _, err := DB.ExecContext(ctx, `INSERT INTO temp._tui_roi_meta (scan_id, version, max_score) VALUES (?, ?, ?)`, scanID, curVer, maxScore); err != nil {

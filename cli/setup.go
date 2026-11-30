@@ -8,7 +8,7 @@ package cli
 import (
 	"github.com/spf13/cobra"
 
-	s "github.com/vishnu303/chaathan/pkg/setup"
+	s "github.com/vishnu303/argus/pkg/setup"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -36,12 +36,12 @@ Categories:
 Already-installed tools are skipped automatically.
 Use --update to force reinstallation of every tool (useful after a version
 mismatch or broken install).
-All output is logged to ~/.chaathan/logs/setup_<timestamp>.log for debugging.
+All output is logged to ~/.argus/logs/setup_<timestamp>.log for debugging.
 
 Usage:
-  chaathan setup              # Install missing tools (parallel)
-  chaathan setup --update     # Reinstall ALL tools (force update)
-  chaathan setup --verbose    # Show live install output`,
+  argus setup              # Install missing tools (parallel)
+  argus setup --update     # Reinstall ALL tools (force update)
+  argus setup --verbose    # Show live install output`,
 	RunE: runSetup,
 }
 

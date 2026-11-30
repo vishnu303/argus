@@ -8,9 +8,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/report"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/report"
 )
 
 var reportCmd = &cobra.Command{
@@ -53,13 +53,6 @@ func runReportGenerate(cmd *cobra.Command, args []string) {
 
 	logger.Info("Generating report for scan #%d...", scanID)
 
-	// Generate report
-	rpt, err := report.Generate(scanID)
-	if err != nil {
-		logger.Error("Failed to generate report: %v", err)
-		return
-	}
-
 	// Determine output path
 	outputPath := reportOutput
 	if outputPath == "" {
@@ -74,9 +67,10 @@ func runReportGenerate(cmd *cobra.Command, args []string) {
 		outputPath = filepath.Join(reportsDir, fmt.Sprintf("scan_%d_%s%s", scanID, timestamp, ext))
 	}
 
-	// Export
+	// Stream and export report in O(1) RAM
 	format := report.ReportFormat(reportFormat)
-	if err := rpt.Export(format, outputPath); err != nil {
+	summary, err := report.ExportScan(cmd.Context(), scanID, format, outputPath)
+	if err != nil {
 		logger.Error("Failed to export report: %v", err)
 		return
 	}
@@ -84,5 +78,5 @@ func runReportGenerate(cmd *cobra.Command, args []string) {
 	logger.Success("Report saved to: %s", outputPath)
 
 	// Print quick summary
-	logger.Info("\nSummary: %s", rpt.QuickSummary())
+	logger.Info("\nSummary: %s", summary)
 }

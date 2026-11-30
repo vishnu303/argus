@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/setup"
+	"github.com/vishnu303/argus/pkg/setup"
 )
 
 func TestParseGoVersion(t *testing.T) {

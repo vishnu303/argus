@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // TestGatherJSURLs_IncludesFfuf verifies JS URL gathering pulls from crawler
@@ -70,7 +70,7 @@ func TestGatherJSURLs_IncludesFfuf(t *testing.T) {
 func TestWriteJSOutputFiles_SyncsSubdomainsToDB(t *testing.T) {
 	paths.ResetForTest()
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 	_ = paths.Init()
 
 	dbPath := filepath.Join(tempDir, "test.db")

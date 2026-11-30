@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/utils"
 )
 
 // setupTestDB initializes a temporary SQLite database with one scan for
@@ -1192,5 +1192,196 @@ func BenchmarkUnescapeUnicodeURL(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = utils.UnescapeUnicodeURL(input)
+	}
+}
+
+func TestNewLargeScanner_Exceeds64KB(t *testing.T) {
+	longLine := "https://example.com/" + strings.Repeat("a", 150*1024)
+	scanner := utils.NewLargeScanner(strings.NewReader(longLine + "\n"))
+	if !scanner.Scan() {
+		t.Fatalf("expected Scan() to succeed on 150KB line, err=%v", scanner.Err())
+	}
+	if scanner.Text() != longLine {
+		t.Fatalf("scanned line length mismatch: got %d, want %d", len(scanner.Text()), len(longLine))
+	}
+}
+
+func TestParseDalfoxNucleiNaabu_HostNormalizationAndScope(t *testing.T) {
+	scanID, tempDir := setupTestDB(t)
+
+	// 1. Dalfox JSON normalizes Host from URL and rejects out-of-scope domains.
+	dalfoxFile := filepath.Join(tempDir, "dalfox.jsonl")
+	dalfoxData := `{"type":"R","severity":"High","url":"https://sub.example.com/q?a=1","param":"a"}` + "\n" +
+		`{"type":"R","severity":"High","url":"https://other.org/q?a=1","param":"a"}` + "\n"
+	if err := os.WriteFile(dalfoxFile, []byte(dalfoxData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dCount, err := ingest.ParseDalfoxOutput(scanID, dalfoxFile)
+	if err != nil {
+		t.Fatalf("ParseDalfoxOutput: %v", err)
+	}
+	if dCount != 1 {
+		t.Fatalf("expected 1 scoped dalfox vuln, got %d", dCount)
+	}
+
+	// 2. Nuclei filters out-of-scope hosts while allowing in-scope subdomains and IPs.
+	nucleiFile := filepath.Join(tempDir, "nuclei.jsonl")
+	nucleiData := `{"template-id":"c1","host":"other.org","matched-at":"https://other.org/x","info":{"name":"Other","severity":"low"}}` + "\n" +
+		`{"template-id":"c2","host":"93.184.216.34","matched-at":"https://93.184.216.34/","info":{"name":"IP","severity":"info"}}` + "\n"
+	if err := os.WriteFile(nucleiFile, []byte(nucleiData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	nCount, err := ingest.ParseNucleiOutput(scanID, nucleiFile)
+	if err != nil {
+		t.Fatalf("ParseNucleiOutput: %v", err)
+	}
+	if nCount != 1 {
+		t.Fatalf("expected 1 scoped/IP nuclei vuln, got %d", nCount)
+	}
+
+	vulns, err := database.GetVulnerabilities(scanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNormDalfox := false
+	for _, v := range vulns {
+		if v.URL == "https://sub.example.com/q?a=1" {
+			if v.Host != "sub.example.com" {
+				t.Errorf("expected dalfox Host normalized to 'sub.example.com', got %q", v.Host)
+			}
+			foundNormDalfox = true
+		}
+		if strings.Contains(v.Host, "other.org") {
+			t.Errorf("unexpected out-of-scope host stored: %+v", v)
+		}
+	}
+	if !foundNormDalfox {
+		t.Errorf("missing dalfox finding in %+v", vulns)
+	}
+
+	// 3. Naabu rejects out-of-scope domains while keeping IPs and target hosts.
+	naabuFile := filepath.Join(tempDir, "naabu.txt")
+	if err := os.WriteFile(naabuFile, []byte("other.org:80\napi.example.com:8443\n1.2.3.4:443\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pCount, err := ingest.ParseNaabuOutput(scanID, naabuFile)
+	if err != nil {
+		t.Fatalf("ParseNaabuOutput: %v", err)
+	}
+	if pCount != 2 {
+		t.Fatalf("expected 2 scoped/IP naabu ports, got %d", pCount)
+	}
+}
+
+func TestTruncateNegativeAndZeroBounds(t *testing.T) {
+	if got := utils.Truncate("hello world", -5); got != "" {
+		t.Errorf("Truncate negative max = %q, want empty", got)
+	}
+	if got := utils.Truncate("hello world", 0); got != "" {
+		t.Errorf("Truncate zero max = %q, want empty", got)
+	}
+}
+
+func TestPhase4_IngestEdgeCases(t *testing.T) {
+	scanID, tempDir := setupTestDB(t)
+
+	// 1. Schemeless out-of-scope host:port/path is rejected while relative paths are kept.
+	epFile := filepath.Join(tempDir, "ep_edge.txt")
+	if err := os.WriteFile(epFile, []byte("evil.com:8443/api/v1\napi/v1/local\n/relative\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	epCount, err := ingest.ParseEndpointsFile(scanID, epFile, "jsluice")
+	if err != nil {
+		t.Fatalf("ParseEndpointsFile: %v", err)
+	}
+	if epCount != 2 {
+		t.Errorf("expected 2 in-scope/relative endpoints (dropping evil.com:8443), got %d", epCount)
+	}
+
+	// 2. Leading whitespace before wildcard *. in tlsx SANs is stripped cleanly.
+	tlsxFile := filepath.Join(tempDir, "tlsx_edge.jsonl")
+	if err := os.WriteFile(tlsxFile, []byte(`{"host":"api.example.com","san":[" *.wild.example.com ","other.org"]}`+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	newSubs, _, err := ingest.ParseTlsxOutput(scanID, tlsxFile, "example.com")
+	if err != nil {
+		t.Fatalf("ParseTlsxOutput: %v", err)
+	}
+	if newSubs != 1 {
+		t.Errorf("expected 1 cleaned SAN subdomain, got %d", newSubs)
+	}
+
+	// 3. Uncover rejects out-of-scope hosts and invalid ports (0 / 99999) while normalizing valid hosts.
+	uncoverFile := filepath.Join(tempDir, "uncover_edge.jsonl")
+	uncoverData := `{"host":"https://edge.example.com:8443","port":8443,"source":"shodan"}` + "\n" +
+		`{"host":"bad.example.com","port":99999,"source":"shodan"}` + "\n" +
+		`{"host":"evil.org","port":443,"source":"shodan"}` + "\n"
+	if err := os.WriteFile(uncoverFile, []byte(uncoverData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	uSubs, uPorts, err := ingest.ParseUncoverOutput(scanID, uncoverFile, "example.com")
+	if err != nil {
+		t.Fatalf("ParseUncoverOutput: %v", err)
+	}
+	if uSubs != 2 || uPorts != 1 {
+		t.Errorf("expected uncover subs=2 ports=1 (dropped out-of-scope & port 99999), got subs=%d ports=%d", uSubs, uPorts)
+	}
+
+	// 4. Nuclei WAF dedup normalizes host/port keys and skips empty-host rows.
+	wafFile := filepath.Join(tempDir, "waf_edge.jsonl")
+	wafData := `{"template-id":"waf-detect","host":"https://cdn.example.com:443","matched-at":"https://cdn.example.com:443","matcher-name":"cloudflare","info":{"name":"WAF","severity":"info"}}` + "\n" +
+		`{"template-id":"waf-detect","host":"cdn.example.com","matched-at":"https://cdn.example.com/","matcher-name":"cloudflare","info":{"name":"WAF","severity":"info"}}` + "\n" +
+		`{"template-id":"waf-detect","host":"","matched-at":"","info":{"name":"Empty","severity":"info"}}` + "\n"
+	if err := os.WriteFile(wafFile, []byte(wafData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	wafCount, err := ingest.ParseNucleiOutput(scanID, wafFile)
+	if err != nil {
+		t.Fatalf("ParseNucleiOutput WAF: %v", err)
+	}
+	if wafCount != 1 {
+		t.Errorf("expected 1 deduplicated normalized WAF vuln, got %d", wafCount)
+	}
+}
+
+func TestPhase5_UtilsGuardsAndValidation(t *testing.T) {
+	// 1. Punycode TLDs accepted; labels > 63 chars rejected.
+	if err := utils.ValidateDomain("example.xn--p1ai"); err != nil {
+		t.Errorf("expected Punycode TLD valid, got %v", err)
+	}
+	if err := utils.ValidateDomain(strings.Repeat("a", 64) + ".com"); err == nil {
+		t.Errorf("expected >63 char label to fail validation")
+	}
+
+	// 2. Malformed URL & schemeless host:port/path normalization.
+	if got := utils.NormalizeHostValue("https://app.example.com:8443/v1/%zz"); got != "app.example.com" {
+		t.Errorf("malformed URL NormalizeHostValue = %q, want app.example.com", got)
+	}
+	if got := utils.NormalizeHostValue("api.example.com:8443/v1/users"); got != "api.example.com" {
+		t.Errorf("schemeless host:port/path NormalizeHostValue = %q, want api.example.com", got)
+	}
+
+	// 3. Additional weak TLS protocol variants.
+	for _, ver := range []string{"SSLv3", "SSLv2", "ssl2", "TLS 1.0", "TLS 1.1"} {
+		if !utils.IsWeakTLSVersion(ver) {
+			t.Errorf("IsWeakTLSVersion(%q) = false, want true", ver)
+		}
+	}
+
+	// 4. SanitizeURLFile drops embedded CR/LF/control escapes and hostless http(s) URLs when allowHost==nil.
+	urlFile := filepath.Join(t.TempDir(), "urls_ctrl.txt")
+	raw := "https://example.com/ok\nhttps://example.com/bad\\u000ahttps://evil.com\nhttps://example.com/bad2\\u000dfoo\nhttps://\n"
+	if err := os.WriteFile(urlFile, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := utils.SanitizeURLFile(urlFile, nil); err != nil {
+		t.Fatalf("SanitizeURLFile: %v", err)
+	}
+	cleaned, err := os.ReadFile(urlFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cleaned) != "https://example.com/ok\n" {
+		t.Errorf("SanitizeURLFile = %q, want only https://example.com/ok", string(cleaned))
 	}
 }

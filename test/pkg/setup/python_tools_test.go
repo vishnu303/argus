@@ -1,9 +1,11 @@
 package setup_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/setup"
+	"github.com/vishnu303/argus/pkg/setup"
 )
 
 func TestIsValidPythonModule(t *testing.T) {
@@ -50,5 +52,19 @@ func TestSublist3rPinArgs(t *testing.T) {
 		if arg == "--upgrade" {
 			t.Errorf("expected '--upgrade' to be absent from Sublist3rPinArgs, but it was found")
 		}
+	}
+}
+
+func TestPythonToolsSection_CountsInvalidModuleFailure(t *testing.T) {
+	binDir := t.TempDir()
+	fakePip := filepath.Join(binDir, "pip3")
+	if err := os.WriteFile(fakePip, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	installed, skipped, failed := setup.RunPythonToolsWithModuleForTest("badtool", "badpkg", "badcmd", "123-invalid")
+	if installed != 0 || skipped != 0 || failed != 1 {
+		t.Errorf("RunPythonToolsWithModuleForTest invalid = (%d, %d, %d), want (0, 0, 1)", installed, skipped, failed)
 	}
 }

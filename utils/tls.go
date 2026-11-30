@@ -4,6 +4,20 @@ import (
 	"crypto/tls"
 )
 
+// VerifiedTLSConfig returns a TLS configuration with full certificate
+// verification enforced (MinVersion TLS 1.2). Use this for third-party APIs
+// such as JS secret verification and notifications — never InsecureSkipVerify.
+func VerifiedTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519,
+			tls.CurveP256,
+			tls.CurveP384,
+		},
+	}
+}
+
 // ModernBrowserTLSConfig returns a tls.Config with cipher suites, curve
 // preferences, and TLS versions aligned with modern web browsers
 // (Chrome/Firefox), so scanner/prober TLS handshakes blend in with regular

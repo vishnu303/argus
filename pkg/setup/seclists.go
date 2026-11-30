@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -6,37 +6,37 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // installSecListsSection clones and installs SecLists wordlists.
 // It checks if seclists already exists in:
-// 1. ~/.chaathan/seclists
+// 1. ~/.argus/seclists
 // 2. /usr/share/seclists
 // 3. /usr/share/wordlists/seclists
-// If not, it clones the SecLists repo to ~/.chaathan/seclists using git.
+// If not, it clones the SecLists repo to ~/.argus/seclists using git.
 func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) {
 	progress.Section("[6/6] Wordlists (SecLists)", "")
 
-	localPath := filepath.Join(paths.ChaathanHome(), "seclists")
+	localPath := filepath.Join(paths.ArgusHome(), "seclists")
 
 	if !ctx.IsForceUpdate() {
-		basePath := config.ResolveSecListsBase()
-		discPath := filepath.Join(basePath, "Discovery")
-		if info, err := os.Stat(discPath); err == nil && info.IsDir() {
-			progress.ItemOK(fmt.Sprintf("Already installed at %s", basePath))
-			return 0, 1, 0
+		if basePath := config.ResolveSecListsBase(); basePath != "" {
+			discPath := filepath.Join(basePath, "Discovery")
+			if info, err := os.Stat(discPath); err == nil && info.IsDir() {
+				progress.ItemOK(fmt.Sprintf("Already installed at %s", basePath))
+				return 0, 1, 0
+			}
 		}
 	}
 
-	tracker := progress.NewTracker(1)
-	tracker.RunSpinner()
+	tracker := startSectionTracker(ctx, 1)
 	tracker.Start("clone")
 
-	// Ensure parent directory of ~/.chaathan/seclists exists
-	if err := os.MkdirAll(paths.ChaathanHome(), 0755); err != nil {
+	// Ensure parent directory of ~/.argus/seclists exists
+	if err := os.MkdirAll(paths.ArgusHome(), 0755); err != nil {
 		tracker.Fail("clone", err.Error())
 		tracker.StopSpinner()
 		return 0, 0, 1

@@ -26,35 +26,53 @@ func IsHTTPMethod(s string) bool {
 }
 
 // NormalizeHostValue extracts a lowercase bare hostname from a raw value that
-// may be a URL, a host:port pair, or a bracketed IPv6 literal.
+// may be a URL, a schemeless host[:port]/path, a host:port pair, or a bracketed IPv6 literal.
 func NormalizeHostValue(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
 
-	if strings.Contains(raw, "://") {
-		if parsed, err := neturl.Parse(raw); err == nil {
-			return strings.ToLower(parsed.Hostname())
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		if parsed, err := neturl.Parse(raw); err == nil && parsed.Hostname() != "" {
+			return strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
 		}
+		raw = raw[idx+3:]
+		if pathIdx := strings.IndexAny(raw, "/?#"); pathIdx >= 0 {
+			raw = raw[:pathIdx]
+		}
+		if atIdx := strings.LastIndex(raw, "@"); atIdx >= 0 {
+			raw = raw[atIdx+1:]
+		}
+	} else if pathIdx := strings.IndexAny(raw, "/?#"); pathIdx >= 0 {
+		raw = raw[:pathIdx]
 	}
 
 	if host, _, err := net.SplitHostPort(raw); err == nil {
-		return strings.ToLower(host)
+		raw = host
 	}
 
-	return strings.ToLower(strings.Trim(raw, "[]"))
+	host := strings.ToLower(strings.Trim(raw, "[]"))
+	if host != "." {
+		host = strings.TrimSuffix(host, ".")
+	}
+	return host
 }
 
 // IsWeakTLSVersion reports whether a TLS version string (as emitted by tlsx)
-// denotes a weak/deprecated protocol version (TLS 1.0/1.1 or SSLv3).
+// denotes a weak/deprecated protocol version (TLS 1.0/1.1 or SSLv2/SSLv3).
 func IsWeakTLSVersion(version string) bool {
 	version = strings.ToLower(strings.TrimSpace(version))
 	return strings.Contains(version, "tls10") ||
 		strings.Contains(version, "tls1.0") ||
+		strings.Contains(version, "tls 1.0") ||
 		strings.Contains(version, "tls11") ||
 		strings.Contains(version, "tls1.1") ||
-		strings.Contains(version, "ssl3")
+		strings.Contains(version, "tls 1.1") ||
+		strings.Contains(version, "ssl3") ||
+		strings.Contains(version, "sslv3") ||
+		strings.Contains(version, "ssl2") ||
+		strings.Contains(version, "sslv2")
 }
 
 // maxScanBufferSize is the buffer size limit used when scanning large output files (4MB).

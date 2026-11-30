@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/config"
+	"github.com/vishnu303/argus/pkg/config"
 )
 
 // Scope manages in-scope and out-of-scope targets
@@ -77,13 +77,26 @@ func parseIPOrCIDR(input string) (*net.IPNet, error) {
 	return ipNet, err
 }
 
-// compilePatterns is a helper that compiles a slice of string regex patterns, anchoring them if not already done.
+// compilePatterns is a helper that compiles a slice of string regex patterns,
+// anchoring both ends unless the expression is already full-string anchored.
 func compilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 	regexes := make([]*regexp.Regexp, 0, len(patterns))
 	for _, pattern := range patterns {
 		p := pattern
-		if !strings.HasPrefix(p, "^") && !strings.HasSuffix(p, "$") {
-			p = "^(?:" + p + ")$"
+		hasPrefix := strings.HasPrefix(p, "^")
+		hasSuffix := unescapedSuffixDollar(p)
+		core := p
+		if hasPrefix {
+			core = core[1:]
+		}
+		if hasSuffix {
+			core = core[:len(core)-1]
+		}
+		if !hasPrefix || !hasSuffix || hasTopLevelAlternation(core) {
+			p = "^(?:" + core + ")$"
+		}
+		if !strings.HasPrefix(p, "(?i)") {
+			p = "(?i)" + p
 		}
 		re, err := regexp.Compile(p)
 		if err != nil {
@@ -94,11 +107,76 @@ func compilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 	return regexes, nil
 }
 
+// unescapedSuffixDollar reports whether s ends with an unescaped '$'.
+func unescapedSuffixDollar(s string) bool {
+	if !strings.HasSuffix(s, "$") {
+		return false
+	}
+	backslashes := 0
+	for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes%2 == 0
+}
+
+// hasTopLevelAlternation reports whether s contains an unescaped '|' outside
+// parenthesized groups and character classes.
+func hasTopLevelAlternation(s string) bool {
+	parenDepth := 0
+	inClass := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '|':
+			if parenDepth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasExplicitInScope reports whether explicit in-scope patterns were configured.
+// When false, Scope.IsInScope allows any non-excluded host; callers anchoring to
+// a scan target domain should enforce target-domain containment separately.
+func (s *Scope) HasExplicitInScope() bool {
+	return len(s.inScopePatterns) > 0
+}
+
 // IsInScope checks if a domain/host is in scope
 func (s *Scope) IsInScope(target string) bool {
-	target = strings.ToLower(strings.TrimSpace(target))
+	target = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
+	if target == "" {
+		return false
+	}
+	if net.ParseIP(target) != nil && s.IsIPExcluded(target) {
+		return false
+	}
 
-	// If no in-scope patterns defined, everything is in scope
+	// If no in-scope patterns defined, any non-excluded host is in scope.
 	if len(s.inScopePatterns) == 0 {
 		return !s.IsOutOfScope(target)
 	}
@@ -115,7 +193,10 @@ func (s *Scope) IsInScope(target string) bool {
 
 // IsOutOfScope checks if a domain/host is explicitly out of scope
 func (s *Scope) IsOutOfScope(target string) bool {
-	target = strings.ToLower(strings.TrimSpace(target))
+	target = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
+	if target == "" {
+		return false
+	}
 
 	for _, re := range s.outScopePatterns {
 		if re.MatchString(target) {
@@ -128,7 +209,7 @@ func (s *Scope) IsOutOfScope(target string) bool {
 
 // IsIPExcluded checks if an IP is in the excluded ranges
 func (s *Scope) IsIPExcluded(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
 	if ip == nil {
 		return false
 	}
@@ -151,15 +232,11 @@ func (s *Scope) IsPortAllowed(port int) bool {
 	return s.allowedPorts[port]
 }
 
-// FilterDomains filters a list of domains to only in-scope ones
+// FilterDomains filters a list of domains to only in-scope ones, returning a fresh slice.
 func (s *Scope) FilterDomains(domains []string) []string {
-	if len(s.inScopePatterns) == 0 && len(s.outScopePatterns) == 0 {
-		return domains
-	}
-
 	var filtered []string
 	for _, domain := range domains {
-		if s.IsInScope(domain) {
+		if s.IsInScope(domain) && !s.IsIPExcluded(domain) {
 			filtered = append(filtered, domain)
 		}
 	}

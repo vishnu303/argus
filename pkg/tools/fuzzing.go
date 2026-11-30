@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 func (t *ToolBox) buildFfufArgs(url string, wordlist string, outputFile string) []string {
@@ -79,6 +79,3 @@ func (t *ToolBox) RunX8WithWordlist(ctx context.Context, inputFile string, outpu
 	_, err := t.Runner.Run(ctx, ToolX8, args, runner.WithTimeout(t.x8MaxTimeout()), runner.WithNoRetry())
 	return err
 }
-
-// RunHttpxURLCheck live-checks a list of URLs (not subdomains) and outputs only live URLs.
-// Intentionally omits -status-code to prevent format poisoning in downstream nuclei runs and in-process gf-pattern matching.

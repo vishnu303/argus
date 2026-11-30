@@ -1,9 +1,9 @@
 ---
-name: chaathan-architecture-principles
-description: Use when making structural decisions in the Chaathan repository or when a task risks crossing package boundaries. Codifies ownership boundaries, extension patterns, and architectural invariants.
+name: argus-architecture-principles
+description: Use when making structural decisions in the Argus repository or when a task risks crossing package boundaries. Codifies ownership boundaries, extension patterns, and architectural invariants.
 ---
 
-# Chaathan Architecture Principles
+# Argus Architecture Principles
 
 ## When to use
 
@@ -11,7 +11,7 @@ Activate this skill when deciding where code should live, how to introduce new b
 
 ## Architectural Topology
 
-The flow of data and control in Chaathan is structured to maintain isolated, modular concerns:
+The flow of data and control in Argus is structured to maintain isolated, modular concerns:
 
 ```
                   ┌───────────────────────┐
@@ -83,7 +83,7 @@ The flow of data and control in Chaathan is structured to maintain isolated, mod
 | **Notifications** | `pkg/notify/` | CLI commands |
 | **Terminal output, colors** | `pkg/logger/` | Business logic |
 | **Spinners, progress bars** | `pkg/progress/` | Business logic |
-| **`~/.chaathan` directory paths** | `pkg/paths/` | Hardcoded strings and configurations elsewhere |
+| **`~/.argus` directory paths** | `pkg/paths/` | Hardcoded strings and configurations elsewhere |
 | **File I/O, string/url/host normalization, file-name + severity constants** | `utils/` (leaf package) | Any `pkg/*` import (no `pkg/database`, `pkg/logger`, `pkg/ingest`), DB access, `logger.*` calls, scan / workflow logic |
 
 ## Core Architecture Rules
@@ -93,7 +93,7 @@ The flow of data and control in Chaathan is structured to maintain isolated, mod
 The following supplementary principles expand on those rules with implementation-specific guidance not covered in AGENTS.md:
 
 - **Database Isolation.** No SQL queries, database handles, or transaction scopes may leak outside of `pkg/database/`. All operations—including findings insertion, host-metadata storage, and scan metrics accumulation—must be exposed as clean, typed Go APIs in `pkg/database/database.go` or dedicated models.
-- **External Tools Remain External.** Chaathan orchestrates third-party recon utilities. Never silently replace external-tool execution with in-process logic unless explicitly requested. Prefer clear setup/install paths, predictable command-line arguments, and process isolation.
+- **External Tools Remain External.** Argus orchestrates third-party recon utilities. Never silently replace external-tool execution with in-process logic unless explicitly requested. Prefer clear setup/install paths, predictable command-line arguments, and process isolation.
 - **Fail Soft in Scans, Fail Loud at Boundaries.** Within multi-step scans, individual tool failures log and continue. At command boundaries, bad input or broken setup returns explicit errors.
 
 ---

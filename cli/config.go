@@ -6,18 +6,19 @@ import (
 	"os/exec"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 var configCmd = &cobra.Command{
 	Use:   "config",
-	Short: "Manage Chaathan configuration",
-	Long:  `View, edit, or reset the Chaathan configuration file.`,
+	Short: "Manage Argus configuration",
+	Long:  `View, edit, or reset the Argus configuration file.`,
 }
 
 var configShowCmd = &cobra.Command{
@@ -48,9 +49,9 @@ var configSetCmd = &cobra.Command{
 	Use:   "set [key] [value]",
 	Short: "Set a configuration value",
 	Long: `Set a configuration value. Examples:
-  chaathan config set api_keys.github ghp_xxxxx
-  chaathan config set general.verbose true
-  chaathan config set notifications.discord_webhook https://discord.com/api/webhooks/xxx`,
+  argus config set api_keys.github ghp_xxxxx
+  argus config set general.verbose true
+  argus config set notifications.discord_webhook https://discord.com/api/webhooks/xxx`,
 	Args: cobra.ExactArgs(2),
 	Run:  runConfigSet,
 }
@@ -65,7 +66,7 @@ func init() {
 }
 
 func runConfigShow(cmd *cobra.Command, args []string) {
-	cfgPath := config.GetDefaultConfigPath()
+	cfgPath := resolveConfigPath()
 
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -87,7 +88,7 @@ func runConfigShow(cmd *cobra.Command, args []string) {
 }
 
 func runConfigEdit(cmd *cobra.Command, args []string) {
-	cfgPath := config.GetDefaultConfigPath()
+	cfgPath := resolveConfigPath()
 
 	// Ensure config exists
 	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
@@ -116,7 +117,8 @@ func runConfigEdit(cmd *cobra.Command, args []string) {
 
 	logger.Info("Opening config in %s...", editor)
 
-	c := exec.Command(editor, cfgPath)
+	bin, edArgs := buildEditorArgs(editor, cfgPath)
+	c := exec.Command(bin, edArgs...)
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
@@ -127,8 +129,21 @@ func runConfigEdit(cmd *cobra.Command, args []string) {
 	}
 }
 
+// buildEditorArgs splits editor invocations containing flags (e.g. "code --wait")
+// while preserving an exact filesystem binary path if one exists as-is.
+func buildEditorArgs(editor, cfgPath string) (string, []string) {
+	if _, err := os.Stat(editor); err == nil {
+		return editor, []string{cfgPath}
+	}
+	parts := strings.Fields(editor)
+	if len(parts) == 0 {
+		return editor, []string{cfgPath}
+	}
+	return parts[0], append(parts[1:], cfgPath)
+}
+
 func runConfigReset(cmd *cobra.Command, args []string) {
-	cfgPath := config.GetDefaultConfigPath()
+	cfgPath := resolveConfigPath()
 
 	logger.Warning("This will reset your configuration to defaults.")
 	logger.Warning("Your current config will be backed up.")
@@ -155,7 +170,7 @@ func runConfigReset(cmd *cobra.Command, args []string) {
 }
 
 func runConfigPath(cmd *cobra.Command, args []string) {
-	fmt.Println(config.GetDefaultConfigPath())
+	fmt.Println(resolveConfigPath())
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -166,42 +181,123 @@ func runConfigPath(cmd *cobra.Command, args []string) {
 // text and validation are auto-generated from the map keys.
 // ─────────────────────────────────────────────────────────────
 
-type configSetter func(cfg *config.Config, value string)
+type configSetter func(cfg *config.Config, value string) error
+
+func setBoolField(target *bool) configSetter {
+	return func(_ *config.Config, v string) error {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("expected boolean (true/false), got %q", v)
+		}
+		*target = b
+		return nil
+	}
+}
+
+func setNonNegIntField(target *int) configSetter {
+	return func(_ *config.Config, v string) error {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 {
+			return fmt.Errorf("expected non-negative integer, got %q", v)
+		}
+		*target = n
+		return nil
+	}
+}
 
 var configKeys = map[string]configSetter{
 	// API keys
-	"api_keys.github":         func(c *config.Config, v string) { c.APIKeys.GitHub = v },
-	"api_keys.shodan":         func(c *config.Config, v string) { c.APIKeys.Shodan = v },
-	"api_keys.securitytrails": func(c *config.Config, v string) { c.APIKeys.SecurityTrails = v },
-	"api_keys.virustotal":     func(c *config.Config, v string) { c.APIKeys.VirusTotal = v },
-	"api_keys.chaos":          func(c *config.Config, v string) { c.APIKeys.Chaos = v },
+	"api_keys.github":         func(c *config.Config, v string) error { c.APIKeys.GitHub = v; return nil },
+	"api_keys.shodan":         func(c *config.Config, v string) error { c.APIKeys.Shodan = v; return nil },
+	"api_keys.censys":         func(c *config.Config, v string) error { c.APIKeys.Censys = v; return nil },
+	"api_keys.censys_id":      func(c *config.Config, v string) error { c.APIKeys.CensysID = v; return nil },
+	"api_keys.censys_secret":  func(c *config.Config, v string) error { c.APIKeys.CensysSecret = v; return nil },
+	"api_keys.fofa":           func(c *config.Config, v string) error { c.APIKeys.Fofa = v; return nil },
+	"api_keys.fofa_email":     func(c *config.Config, v string) error { c.APIKeys.FofaEmail = v; return nil },
+	"api_keys.quake":          func(c *config.Config, v string) error { c.APIKeys.Quake = v; return nil },
+	"api_keys.quake_email":    func(c *config.Config, v string) error { c.APIKeys.QuakeEmail = v; return nil },
+	"api_keys.zoomeye":        func(c *config.Config, v string) error { c.APIKeys.ZoomEye = v; return nil },
+	"api_keys.zoomeye_email":  func(c *config.Config, v string) error { c.APIKeys.ZoomEyeEmail = v; return nil },
+	"api_keys.securitytrails": func(c *config.Config, v string) error { c.APIKeys.SecurityTrails = v; return nil },
+	"api_keys.virustotal":     func(c *config.Config, v string) error { c.APIKeys.VirusTotal = v; return nil },
+	"api_keys.chaos":          func(c *config.Config, v string) error { c.APIKeys.Chaos = v; return nil },
 
 	// General
-	"general.verbose":    func(c *config.Config, v string) { c.General.Verbose = v == "true" },
-	"general.mode":       func(c *config.Config, v string) { c.General.Mode = v },
-	"general.output_dir": func(c *config.Config, v string) { c.General.OutputDir = v },
+	"general.verbose": func(c *config.Config, v string) error { return setBoolField(&c.General.Verbose)(c, v) },
+	"general.mode": func(c *config.Config, v string) error {
+		if v != "native" && v != "docker" {
+			return fmt.Errorf("expected 'native' or 'docker', got %q", v)
+		}
+		c.General.Mode = v
+		return nil
+	},
+	"general.output_dir":      func(c *config.Config, v string) error { c.General.OutputDir = v; return nil },
+	"general.database_path":   func(c *config.Config, v string) error { c.General.DatabasePath = v; return nil },
+	"general.proxy":           func(c *config.Config, v string) error { c.General.Proxy = v; return nil },
+	"general.user_agent":      func(c *config.Config, v string) error { c.General.UserAgent = v; return nil },
+	"general.ua_rotation":     func(c *config.Config, v string) error { return setBoolField(&c.General.UARotation)(c, v) },
+	"general.resolvers_file":  func(c *config.Config, v string) error { c.General.ResolversFile = v; return nil },
+	"general.max_retries":     func(c *config.Config, v string) error { return setNonNegIntField(&c.General.MaxRetries)(c, v) },
+	"general.retry_delay_sec": func(c *config.Config, v string) error { return setNonNegIntField(&c.General.RetryDelaySec)(c, v) },
+
+	// Rate limits
+	"rate_limits.global_rps": func(c *config.Config, v string) error { return setNonNegIntField(&c.RateLimits.GlobalRPS)(c, v) },
 
 	// Notifications
-	"notifications.discord_webhook": func(c *config.Config, v string) {
+	"notifications.discord_webhook": func(c *config.Config, v string) error {
 		c.Notifications.DiscordWebhook = v
-		c.Notifications.Enabled = true
+		if v != "" {
+			c.Notifications.Enabled = true
+		}
+		return nil
 	},
-	"notifications.slack_webhook": func(c *config.Config, v string) {
+	"notifications.slack_webhook": func(c *config.Config, v string) error {
 		c.Notifications.SlackWebhook = v
-		c.Notifications.Enabled = true
+		if v != "" {
+			c.Notifications.Enabled = true
+		}
+		return nil
 	},
-	"notifications.telegram_bot_token": func(c *config.Config, v string) { c.Notifications.TelegramBotToken = v },
-	"notifications.telegram_chat_id":   func(c *config.Config, v string) { c.Notifications.TelegramChatID = v },
-	"notifications.enabled":            func(c *config.Config, v string) { c.Notifications.Enabled = v == "true" },
-	"notifications.step_complete":      func(c *config.Config, v string) { c.Notifications.StepComplete = v == "true" },
-	"notifications.min_severity":       func(c *config.Config, v string) { c.Notifications.MinSeverity = v },
+	"notifications.webhook_url": func(c *config.Config, v string) error {
+		c.Notifications.WebhookURL = v
+		if v != "" {
+			c.Notifications.Enabled = true
+		}
+		return nil
+	},
+	"notifications.telegram_bot_token": func(c *config.Config, v string) error {
+		c.Notifications.TelegramBotToken = v
+		if v != "" && c.Notifications.TelegramChatID != "" {
+			c.Notifications.Enabled = true
+		}
+		return nil
+	},
+	"notifications.telegram_chat_id": func(c *config.Config, v string) error {
+		c.Notifications.TelegramChatID = v
+		if v != "" && c.Notifications.TelegramBotToken != "" {
+			c.Notifications.Enabled = true
+		}
+		return nil
+	},
+	"notifications.enabled":       func(c *config.Config, v string) error { return setBoolField(&c.Notifications.Enabled)(c, v) },
+	"notifications.step_complete": func(c *config.Config, v string) error { return setBoolField(&c.Notifications.StepComplete)(c, v) },
+	"notifications.min_severity": func(c *config.Config, v string) error {
+		norm := strings.ToLower(strings.TrimSpace(v))
+		switch norm {
+		case "info", "low", "medium", "high", "critical":
+			c.Notifications.MinSeverity = norm
+			return nil
+		default:
+			return fmt.Errorf("notifications.min_severity must be one of info, low, medium, high, critical (got %q)", v)
+		}
+	},
 }
 
 func runConfigSet(cmd *cobra.Command, args []string) {
 	key := args[0]
 	value := args[1]
 
-	cfgPath := config.GetDefaultConfigPath()
+	cfgPath := resolveConfigPath()
 
 	// Load or create config
 	cfg, err := config.LoadOrCreate(cfgPath)
@@ -238,7 +334,10 @@ func runConfigSet(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	setter(cfg, value)
+	if err := setter(cfg, value); err != nil {
+		logger.Error("Invalid value for %s: %v", key, err)
+		return
+	}
 
 	// Save config
 	if err := config.Save(cfg, cfgPath); err != nil {
@@ -247,6 +346,11 @@ func runConfigSet(cmd *cobra.Command, args []string) {
 	}
 
 	logger.Success("Set %s = %s", key, maskSecret(key, value))
+	if key == "notifications.telegram_bot_token" && cfg.Notifications.TelegramChatID == "" {
+		logger.Info("Also set notifications.telegram_chat_id to auto-enable Telegram notifications.")
+	} else if key == "notifications.telegram_chat_id" && cfg.Notifications.TelegramBotToken == "" {
+		logger.Info("Also set notifications.telegram_bot_token to auto-enable Telegram notifications.")
+	}
 }
 
 func maskSecret(key, value string) string {

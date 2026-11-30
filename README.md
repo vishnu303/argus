@@ -1,17 +1,17 @@
-# Chaathan
+# Argus
 
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=for-the-badge&logo=go)](https://golang.org)
 [![SQLite](https://img.shields.io/badge/SQLite-Database-003B57?style=for-the-badge&logo=sqlite)](https://sqlite.org)
 [![Platform](https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux)](https://linux.org)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
-> **Chaathan** is an enterprise-grade, single-binary Go pentesting orchestration framework built for professional bug hunters and red teams. It automates high-performance multi-phase reconnaissance, stores results in a centralized SQLite database, tracks targets over time with stateful diffs, and fires real-time alerts on critical discoveries.
+> **Argus** is an enterprise-grade, single-binary Go pentesting orchestration framework built for professional bug hunters and red teams. It automates high-performance multi-phase reconnaissance, stores results in a centralized SQLite database, tracks targets over time with stateful diffs, and fires real-time alerts on critical discoveries.
 
 ---
 
 ## ⚡ Core Capabilities
 
-*   **Stateful 23-Step Wildcard Recon**: End-to-end domain discovery, HTTP probing, historical URL extraction, vulnerability auditing, and WAF fingerprinting.
+*   **Stateful 21-Step Wildcard Recon**: End-to-end domain discovery, HTTP probing, historical URL extraction, vulnerability auditing, and WAF fingerprinting.
 *   **Stateful 3-Step Company Discovery**: Network ASN mappings, reverse-WHOIS root enumeration, and public cloud asset discovery.
 *   **Relational Intelligence**: Stores all assets, open ports, vulnerabilities, URLs, and API endpoints in a high-speed local SQLite database.
 *   **Intelligent ROI Ranking**: Evaluates crawled endpoints to rank test targets by vulnerability density and potential ROI.
@@ -22,7 +22,7 @@
 
 ## 🎮 Consolidated Command Center
 
-All commands in the Chaathan ecosystem—including installation, building, testing, scanning, querying, diffing, reporting, configuration, and scheduling—are consolidated in this single section. There are no scattered commands throughout the rest of the document.
+All commands in the Argus ecosystem—including installation, building, testing, scanning, querying, diffing, reporting, configuration, and scheduling—are consolidated in this single section. There are no scattered commands throughout the rest of the document.
 
 ### 1. Build & Installation (Makefile)
 
@@ -30,13 +30,13 @@ Run these targets from the root of the cloned repository directory to compile th
 
 ```bash
 # Clone the repository
-git clone https://github.com/vishnu303/chaathan.git && cd chaathan
+git clone https://github.com/vishnu303/argus.git && cd argus
 
 # Orchestration targets
-make all            # Installs chaathan binary and provisions all 27 tools (Recommended)
-make build          # Compiles the single chaathan binary in the local directory
+make all            # Installs argus binary and provisions all 25 tools (Recommended)
+make build          # Compiles the single argus binary in the local directory
 make install        # Installs the compiled binary globally to /usr/local/bin
-make setup          # Provisions and compiles all 27 third-party tools
+make setup          # Provisions and compiles all 25 third-party tools
 make test           # Executes the Go unit test suite
 make vet            # Performs static analysis and code verification
 make clean          # Cleans up local compilation and build artifacts
@@ -46,17 +46,17 @@ make clean          # Cleans up local compilation and build artifacts
 
 | Purpose | Command |
 | :--- | :--- |
-| **Standard Scan** | `chaathan wildcard -d target.com` |
-| **Fast Scan** *(Skip heavy DNS/vuln/port scans)* | `chaathan wildcard -d target.com --skip-amass --skip-naabu --skip-nuclei` |
-| **Stealth Scan** *(Proxy + Rate limit)* | `chaathan wildcard -d target.com --proxy socks5://127.0.0.1:9050 --rate-limit 10` |
-| **Auto-Proxy Scan** *(Free rotating proxies)* | `chaathan wildcard -d target.com --auto-proxy` |
-| **Auto-Proxy + Stealth** | `chaathan wildcard -d target.com --auto-proxy --rate-limit 10` |
-| **Stateful Resume** | `chaathan wildcard -d target.com --resume <scan_id>` |
-| **Session-Authenticated Scan** | `chaathan wildcard -d target.com --cookie "PHPSESSID=abc; auth=1" -H "X-Client: Pro" --token "jwt_value"` |
-| **Execution Logging** | `chaathan wildcard -d target.com --log` |
-| **Company Discovery** | `chaathan company -n "Acme Corporation"` |
-| **Company Discovery** *(Fast)* | `chaathan company -n "Acme Corporation" --skip-metabigor` |
-| **Company Discovery** *(With Logging)* | `chaathan company -n "Acme Corporation" --log` |
+| **Standard Scan** | `argus wildcard -d target.com` |
+| **Fast Scan** *(Skip heavy DNS/vuln/port scans)* | `argus wildcard -d target.com --skip-amass --skip-naabu --skip-nuclei` |
+| **Stealth Scan** *(Proxy + Rate limit)* | `argus wildcard -d target.com --proxy socks5://127.0.0.1:9050 --rate-limit 10` |
+| **Auto-Proxy Scan** *(Free rotating proxies)* | `argus wildcard -d target.com --auto-proxy` |
+| **Auto-Proxy + Stealth** | `argus wildcard -d target.com --auto-proxy --rate-limit 10` |
+| **Stateful Resume** | `argus wildcard -d target.com --resume <scan_id>` |
+| **Session-Authenticated Scan** | `argus wildcard -d target.com --cookie "PHPSESSID=abc; auth=1" -H "X-Client: Pro" --token "jwt_value"` |
+| **Execution Logging** | `argus wildcard -d target.com --log` |
+| **Company Discovery** | `argus company -n "Acme Corporation"` |
+| **Company Discovery** *(Fast)* | `argus company -n "Acme Corporation" --skip-metabigor` |
+| **Company Discovery** *(With Logging)* | `argus company -n "Acme Corporation" --log` |
 
 
 ### 3. Database Queries & Filtering
@@ -65,25 +65,25 @@ Extract, pivot, and visually explore relational reconnaissance datasets directly
 
 ```bash
 # Interactive TUI Query Explorer
-chaathan query                              # Launch the Unified Query & Findings TUI Console
-chaathan query 12 --page-size 200           # Open Scan #12 with 200 rows per page
+argus query                              # Launch the Unified Query & Findings TUI Console
+argus query 12 --page-size 200           # Open Scan #12 with 200 rows per page
 
 # Subdomain & Network Queries (omit [scan_id] to use latest scan)
-chaathan query subdomains --live            # Filter for live HTTP assets only
-chaathan query subdomains --grep api --raw  # Output matching raw domains one per line
-chaathan query subdomains 1 --json -o subs.json # Stream results cleanly as JSON
-chaathan query ports --live --limit 50      # List first 50 open ports on live hosts
+argus query subdomains --live            # Filter for live HTTP assets only
+argus query subdomains --grep api --raw  # Output matching raw domains one per line
+argus query subdomains 1 --json -o subs.json # Stream results cleanly as JSON
+argus query ports --live --limit 50      # List first 50 open ports on live hosts
 
 # Vulnerabilities, URLs, & Endpoints
-chaathan query vulns --live --severity high # Filter live-host high-severity findings
-chaathan query urls --grep /api --offset 20 # Skip first 20 matching crawled URLs
-chaathan query urls --raw -o urls_for_burp.txt # Stream all raw URLs to file (O(1) RAM)
-chaathan query endpoints --live --grep auth # List API endpoints on live hosts matching 'auth'
+argus query vulns --live --severity high # Filter live-host high-severity findings
+argus query urls --grep /api --offset 20 # Skip first 20 matching crawled URLs
+argus query urls --raw -o urls_for_burp.txt # Stream all raw URLs to file (O(1) RAM)
+argus query endpoints --live --grep auth # List API endpoints on live hosts matching 'auth'
 
 # Attack Surface Analysis
-chaathan query roi --limit 10               # Rank top 10 targets (use --limit 0 for all)
-chaathan query roi 1 --json -o roi.json     # Stream ROI targets directly to JSON
-chaathan diff 1 2                           # Isolate differences (new subdomains, open ports, vulns) between two scans
+argus query roi --limit 10               # Rank top 10 targets (use --limit 0 for all)
+argus query roi 1 --json -o roi.json     # Stream ROI targets directly to JSON
+argus diff 1 2                           # Isolate differences (new subdomains, open ports, vulns) between two scans
 ```
 
 ### 4. Telemetry & Environment Control
@@ -92,52 +92,52 @@ Manage running scans, configure system options, clean up old records, and verify
 
 ```bash
 # Dashboard & Telemetry
-chaathan status                             # Show interactive dashboard of active and historical runs
-chaathan scans list                         # List database scan history and run metadata
-chaathan scans show <id>                    # Inspect detailed runtime metrics for a specific scan
-chaathan scans resume <id>                  # Resume a suspended or interrupted scan from the database
-chaathan scans delete <id>                  # Delete metadata and tables for a single scan ID
+argus status                             # Show interactive dashboard of active and historical runs
+argus scans list                         # List database scan history and run metadata
+argus scans show <id>                    # Inspect detailed runtime metrics for a specific scan
+argus scans resume <id>                  # Resume a suspended or interrupted scan from the database
+argus scans delete <id>                  # Delete metadata and tables for a single scan ID
 
 # Data Cleanups
-chaathan delete target target.com           # Completely purge all database entries for a target domain
-chaathan delete old 30                      # Delete all database runs and assets older than 30 days
-chaathan delete list                        # Catalog and list all scans flagged as eligible for deletion
+argus delete target target.com           # Completely purge all database entries for a target domain
+argus delete old 30                      # Delete all database runs and assets older than 30 days
+argus delete list                        # Catalog and list all scans flagged as eligible for deletion
 
 # Tooling Checks & Provisioning
-chaathan setup                              # Install missing external third-party dependencies
-chaathan setup --update                     # Force rebuild and update all 27 third-party tools to latest
-chaathan tools list                         # Show categorization list of all 27 integrated engines
-chaathan tools check                        # Perform disk audits and check binary paths for all tools
+argus setup                              # Install missing external third-party dependencies
+argus setup --update                     # Force rebuild and update all 25 third-party tools to latest
+argus tools list                         # Show categorization list of all 25 integrated engines
+argus tools check                        # Perform disk audits and check binary paths for all tools
 ```
 
 ### 5. Config Management
 
 ```bash
-chaathan config path                        # Display filepath to local config.yaml
-chaathan config show                        # Print compiled configuration schema currently loaded
-chaathan config edit                        # Open config.yaml in the system default CLI text editor
-chaathan config set api_keys.github ghp_xx  # Programmatically write GitHub token for subdomains
-chaathan config set notifications.enabled true # Programmatically enable notification dispatchers
+argus config path                        # Display filepath to local config.yaml
+argus config show                        # Print compiled configuration schema currently loaded
+argus config edit                        # Open config.yaml in the system default CLI text editor
+argus config set api_keys.github ghp_xx  # Programmatically write GitHub token for subdomains
+argus config set notifications.enabled true # Programmatically enable notification dispatchers
 # Passive search-engine providers for `uncover` (Step 5). FOFA / Quake /
 # ZoomEye use email-style two-factor auth — set both the key and the email
 # half, otherwise the engine is silently dropped from the search:
-chaathan config set api_keys.shodan <key>            # Shodan (key only)
-chaathan config set api_keys.censys_id <id>          # Censys — id + secret pair
-chaathan config set api_keys.censys_secret <secret>
-chaathan config set api_keys.fofa <key>              # FOFA — key + email pair
-chaathan config set api_keys.fofa_email <email>
-chaathan config set api_keys.quake <key>             # Quake (360) — key + email pair
-chaathan config set api_keys.quake_email <email>
-chaathan config set api_keys.zoomeye <key>           # ZoomEye — key + email pair
-chaathan config set api_keys.zoomeye_email <email>
-chaathan config reset                       # Overwrite config.yaml back to system defaults
+argus config set api_keys.shodan <key>            # Shodan (key only)
+argus config set api_keys.censys_id <id>          # Censys — id + secret pair
+argus config set api_keys.censys_secret <secret>
+argus config set api_keys.fofa <key>              # FOFA — key + email pair
+argus config set api_keys.fofa_email <email>
+argus config set api_keys.quake <key>             # Quake (360) — key + email pair
+argus config set api_keys.quake_email <email>
+argus config set api_keys.zoomeye <key>           # ZoomEye — key + email pair
+argus config set api_keys.zoomeye_email <email>
+argus config reset                       # Overwrite config.yaml back to system defaults
 ```
 
 ### 6. Reports & Text File Exports
 
 ```bash
-chaathan report generate 1 --format html    # Output an interactive HTML/Markdown report of scan assets
-chaathan export 1                           # Dump raw text asset files from database to the workspace directory
+argus report generate 1 --format html    # Output an interactive HTML/Markdown report of scan assets
+argus export 1                           # Dump raw text asset files from database to the workspace directory
 ```
 
 ### 7. Continuous Automation (System Cron)
@@ -146,20 +146,20 @@ Integrate these system scheduler triggers directly into your crontab environment
 
 ```bash
 # Quiet, bandwidth-controlled daily scan at midnight
-0 0 * * * /usr/local/bin/chaathan wildcard -d target.com --rate-limit 5
+0 0 * * * /usr/local/bin/argus wildcard -d target.com --rate-limit 5
 
 # Compare latest scan states automatically every Sunday
-chaathan diff <previous_id> <latest_id>
+argus diff <previous_id> <latest_id>
 
 # Run a weekly database prune to clean out data older than 7 days
-0 0 * * 0 /usr/local/bin/chaathan delete old 7
+0 0 * * 0 /usr/local/bin/argus delete old 7
 ```
 
 ---
 
 ## 📦 System Provisioning & Requirements
 
-Chaathan is packaged as a single static binary. It acts as an orchestration engine, launching and managing 27 third-party security utilities.
+Argus is packaged as a single static binary. It acts as an orchestration engine, launching and managing 25 third-party security utilities.
 
 > [!IMPORTANT]  
 > **Host Requirements:** Linux operating system (tested extensively on Ubuntu, Arch, and CachyOS) on AMD64, ARM64, or 386 architectures. Git must be pre-installed.
@@ -170,7 +170,7 @@ Chaathan is packaged as a single static binary. It acts as an orchestration engi
 
 ## 🌪️ Reconnaissance Pipelines
 
-Chaathan orchestrates complex multi-stage recon chains, consolidating raw outputs into optimized files and structured SQLite database schemas.
+Argus orchestrates complex multi-stage recon chains, consolidating raw outputs into optimized files and structured SQLite database schemas.
 
 ### A. Wildcard Workflow (21 Steps)
 ```
@@ -182,8 +182,8 @@ Chaathan orchestrates complex multi-stage recon chains, consolidating raw output
 | **Phase 0: Proxy Scraping** | 1 | `mubeng`, `proxy-scraper-checker` | `proxy_pool.txt` + rotating proxy server |
 | **Phase 1: Asset Discovery** | 2–5 | `subfinder`, `assetfinder`, `sublist3r`, `amass`, `uncover`, `github-subdomains` | `final_subdomains.txt` |
 | **Phase 2: Validation** | 6–10 | `dnsx`, `shuffledns`, `naabu`, `httpx`, `tlsx` | `live_subdomains.txt`, `open_ports.txt` |
-| **Phase 3: Content Discovery** | 11–16 | `waybackurls`, `gau`, `katana`, `gospider`, `jsluice`, `ffuf`, `x8`, `httpx` | `all_urls.txt`, `urls_200.txt`, `gf_secrets_findings.txt` |
-| **Phase 4: Vulnerability Scan** | 17–20 | `nuclei` (takeovers, infra CVE, DAST), `dalfox` | `vulnerabilities.txt`, `vulnerabilities_critical_high.txt`, `dalfox_xss.jsonl` |
+| **Phase 3: Content Discovery** | 11–16 | `waybackurls`, `gau`, `katana`, `gospider`, `ffuf`, `jsluice`, `x8`, `httpx` | `all_urls.txt`, `urls_200.txt`, `gf_secrets_findings.txt` |
+| **Phase 4: Vulnerability Scan** | 17–20 | `nuclei` (takeovers, infra CVE, DAST), `dalfox` | `nuclei_vulns.json`, `nuclei_misconfig.json`, `nuclei_dast.json`, `dalfox_xss.jsonl`, `vulnerabilities.txt`, `vulnerabilities_critical_high.txt` |
 | **Phase 5: Fingerprinting** | 21 | `httpx`, `nuclei` | `httpx_tech.json`, `nuclei_waf.json` |
 
 <details>
@@ -203,8 +203,8 @@ Chaathan orchestrates complex multi-stage recon chains, consolidating raw output
 | 10 | `tlsx` | SSL/TLS certificate analysis & SAN mining | `--skip-tlsx` |
 | 11 | `waybackurls`, `gau` | Querying historical web archives for endpoints | - |
 | 12 | `katana`, `gospider` | Dynamic web spiders crawling client assets | `--skip-crawl` |
-| 13 | `jsluice` | JavaScript Deep Analysis (AST URL extraction + secrets + source maps) | `--skip-js` |
-| 14 | `ffuf` | Focused path discovery using wordlists | Needs `--wordlist` |
+| 13 | `ffuf` | Focused path discovery using wordlists | Needs `--wordlist` |
+| 14 | `jsluice` | JavaScript Deep Analysis (AST URL extraction + secrets + source maps) | `--skip-js` |
 | 15 | `x8` | Query parameter and hidden field discovery (ROI-ranked curated dynamic endpoints + fuzzing results) | `--skip-x8` |
 | 16 | `httpx` | Live verification of extracted discovery links | - |
 | 17 | `nuclei` | Proactive subdomain takeover analysis (findings live-verified before reporting) | `--skip-takeovers` |
@@ -228,22 +228,22 @@ Automates target profiling and corporate footprinting before launching active do
 
 ## 🛡️ Enterprise Stealth & WAF Bypass Playbook
 
-Chaathan is designed to traverse hostile, firewalled networks. It includes granular controls for request personalization, proxy routing, and firewall evasion. Detailed CLI flag invocations are cataloged inside the **Consolidated Command Center** under *Reconnaissance & Scanning*.
+Argus is designed to traverse hostile, firewalled networks. It includes granular controls for request personalization, proxy routing, and firewall evasion. Detailed CLI flag invocations are cataloged inside the **Consolidated Command Center** under *Reconnaissance & Scanning*.
 
 ### 🔑 Authenticated State Auditing
-Allows you to audit deeply nested authenticated application zones (private APIs, parameterized endpoints, gated directories). You can feed complex session cookies (`--cookie`), customized request headers (`-H`), and shorthand OAuth authorization tokens (`--token`) directly into Chaathan. The engine transparently parses these structures and cascades them down to sub-executables like `httpx`, `katana`, `nuclei`, and `dalfox`.
+Allows you to audit deeply nested authenticated application zones (private APIs, parameterized endpoints, gated directories). You can feed complex session cookies (`--cookie`), customized request headers (`-H`), and shorthand OAuth authorization tokens (`--token`) directly into Argus. The engine transparently parses these structures and cascades them down to sub-executables like `httpx`, `katana`, `nuclei`, and `dalfox`.
 
 ### 🕴️ Complete Anonymization & Routing
-- **User-Agent Rotation:** Enabled natively by default (`ua_rotation: true` in config). Chaathan dynamically swaps standard command-line user-agent headers for authentic, rotating desktop and mobile browser signatures (Chrome, Firefox, Safari) on every request, evading signature-based blocking.
+- **User-Agent Rotation:** Enabled natively by default (`ua_rotation: true` in config). Argus dynamically swaps standard command-line user-agent headers for authentic, rotating desktop and mobile browser signatures (Chrome, Firefox, Safari) on every request, evading signature-based blocking.
 - **Proxy Cascading:** Pipe all underlying scanning traffic through an external gateway. Pass SOCKS5 (e.g., Tor) or HTTP (e.g., Burp Suite) configurations to route execution, audit logs, or debugging sessions.
 - **Automated Proxy Rotation (`--auto-proxy`):** Scrapes and validates free proxies once at scan start (Step 1), then starts `mubeng` as a local rotating proxy server for the remainder of the scan. Every outgoing request from every tool uses a different exit IP address — no manual proxy configuration needed.
 
 ### 🎯 Target Scope & Domain Filtering
 
-Chaathan supports precise filtering of target domains, IPs, and ports to restrict scanning activities. The scope configuration is defined in the `config.yaml` file under the `scope` block:
-- **Permissive by Default**: Scope configuration is strictly optional. If no scope config is defined, the scan operates in a completely permissive mode (everything is considered in-scope, all ports are allowed, and no IPs are excluded).
-- **Default Regex Anchoring**: When scope patterns (in-scope or out-of-scope) are configured, the engine automatically anchors the patterns as `^(?:PATTERN)$` (unless they already start with `^` or end with `$`) to prevent substring-bypass injection (e.g., an in-scope pattern `example.com` will not match `evil-example.com` or `example.com.attacker.io`).
-- **IP Target Behavior**: When `in_scope` patterns are active, scanning bare-IP targets (targets where the domain is empty) is blocked. If no `in_scope` patterns are defined, bare-IP targets are permitted.
+Argus supports precise filtering of target domains, IPs, and ports to restrict scanning activities. The scope configuration is defined in the `config.yaml` file under the `scope` block:
+- **Default Domain Containment**: When no `in_scope` patterns are defined for a domain scan, Argus still restricts discovered hosts and URLs to `<domain>` and `*.<domain>`, ensuring third-party domains cannot slip into scope. Configured `out_of_scope` patterns and `exclude_ips` CIDR/IP exclusions always apply.
+- **Default Regex Anchoring**: When scope patterns (in-scope or out-of-scope) are configured, the engine automatically anchors the patterns as `^(?:PATTERN)$` (unless they already start with `^` or end with `$`) to prevent substring-bypass injection and ungrouped alternation leaks (e.g., `foo.com|bar.com` becomes `^(?:foo.com|bar.com)$`, and `example.com` will not match `evil-example.com` or `example.com.attacker.io`).
+- **IP Target Behavior**: When `in_scope` patterns are active, scanning bare-IP targets (targets where the domain is empty) is blocked unless explicitly permitted by `in_scope` and not excluded by `exclude_ips`.
 
 ---
 

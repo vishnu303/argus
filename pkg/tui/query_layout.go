@@ -8,7 +8,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 // initViews initializes TUI layout components.
@@ -18,7 +18,7 @@ func (q *QueryConsole) initViews() {
 		SetDynamicColors(true).
 		SetTextAlign(tview.AlignLeft)
 	q.HeaderText.SetText(fmt.Sprintf(
-		" [%s::b]CHAATHAN RECON CONSOLE[-] [%s::i]• Unified Query & Findings Explorer[-]",
+		" [%s::b]ARGUS RECON CONSOLE[-] [%s::i]• Unified Query & Findings Explorer[-]",
 		ColorActive, ColorSapphire,
 	))
 
@@ -35,6 +35,7 @@ func (q *QueryConsole) initViews() {
 	// 3. Category Tabs Bar.
 	q.TabsText = tview.NewTextView().
 		SetDynamicColors(true).
+		SetWrap(false).
 		SetTextAlign(tview.AlignLeft)
 	q.drawTabs()
 	q.attachTabsClickHandler()
@@ -84,12 +85,17 @@ func (q *QueryConsole) initViews() {
 		SetBorderColor(tcell.GetColor(ColorBorder))
 
 	q.FilterInput.SetChangedFunc(func(text string) {
+		if text == q.FilterText {
+			return
+		}
 		q.FilterText = text
 
 		q.timerMu.Lock()
 		if q.filterTimer != nil {
 			q.filterTimer.Stop()
 		}
+		q.filterSeq++
+		seq := q.filterSeq
 		if !q.appRunning.Load() || q.App == nil {
 			q.timerMu.Unlock()
 			return
@@ -99,7 +105,14 @@ func (q *QueryConsole) initViews() {
 				return
 			}
 			q.App.QueueUpdateDraw(func() {
-				q.currentPage[q.ActiveTab] = 0
+				q.timerMu.Lock()
+				sameSeq := q.filterSeq == seq
+				q.timerMu.Unlock()
+				if !sameSeq || !q.appRunning.Load() {
+					return
+				}
+				q.currentPage = [6]int{}
+				q.pageCursors = [6]database.PageCursorPair{}
 				q.pendingCursor = nil
 				q.populateTable(q.ActiveTab)
 			})
@@ -114,6 +127,21 @@ func (q *QueryConsole) initViews() {
 	q.updateFooter(0)
 }
 
+func (q *QueryConsole) hasOpenModal() bool {
+	return q.Pages != nil && (q.Pages.HasPage("detail_modal") || q.Pages.HasPage("goto_page_modal") || q.Pages.HasPage("export_modal"))
+}
+
+func (q *QueryConsole) closeOpenModals() {
+	if q.Pages == nil {
+		return
+	}
+	for _, name := range []string{"detail_modal", "goto_page_modal", "export_modal"} {
+		if q.Pages.HasPage(name) {
+			q.Pages.RemovePage(name)
+		}
+	}
+}
+
 // setupLayoutAndEvents wires handlers and input mappings.
 func (q *QueryConsole) setupLayoutAndEvents() {
 	q.setupScanListHandlers()
@@ -125,7 +153,7 @@ func (q *QueryConsole) setupLayoutAndEvents() {
 			q.stopApp()
 			return nil
 		}
-		if q.Pages.HasPage("detail_modal") || q.Pages.HasPage("goto_page_modal") || q.Pages.HasPage("export_modal") {
+		if q.hasOpenModal() {
 			return event // Let active overlay modal capture inputs
 		}
 		if event = q.handleSpecialKey(event); event == nil {
@@ -137,11 +165,28 @@ func (q *QueryConsole) setupLayoutAndEvents() {
 
 func (q *QueryConsole) setupScanListHandlers() {
 	q.ScanList.SetChangedFunc(func(index int, mainText string, secondaryText string, shortcut rune) {
+		if q.suppressScanListChange || q.hasOpenModal() {
+			return
+		}
 		if index < 0 || index >= len(q.scans) {
 			return
 		}
 		q.loadScanData(q.scans[index].ID)
 	})
+	q.ScanList.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if q.hasOpenModal() {
+			return tview.MouseConsumed, nil
+		}
+		return action, event
+	})
+	if q.FilterInput != nil {
+		q.FilterInput.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+			if q.hasOpenModal() {
+				return tview.MouseConsumed, nil
+			}
+			return action, event
+		})
+	}
 }
 
 func (q *QueryConsole) setupFocusHandlers() {
@@ -183,9 +228,16 @@ func (q *QueryConsole) handleSpecialKey(event *tcell.EventKey) *tcell.EventKey {
 }
 
 func (q *QueryConsole) clearFilterAndRefocusTable() {
-	q.FilterInput.SetText("")
+	q.timerMu.Lock()
+	if q.filterTimer != nil {
+		q.filterTimer.Stop()
+	}
+	q.filterSeq++
+	q.timerMu.Unlock()
 	q.FilterText = ""
-	q.currentPage[q.ActiveTab] = 0
+	q.FilterInput.SetText("")
+	q.currentPage = [6]int{}
+	q.pageCursors = [6]database.PageCursorPair{}
 	q.pendingCursor = nil
 	q.populateTable(q.ActiveTab)
 	q.App.SetFocus(q.Tables[q.ActiveTab])
@@ -280,7 +332,8 @@ func (q *QueryConsole) handleActionRune(r rune) bool {
 
 func (q *QueryConsole) toggleLiveOnly() {
 	q.showLiveOnly = !q.showLiveOnly
-	q.currentPage[q.ActiveTab] = 0
+	q.currentPage = [6]int{}
+	q.pageCursors = [6]database.PageCursorPair{}
 	q.pendingCursor = nil
 	q.populateTable(q.ActiveTab)
 }
@@ -419,6 +472,7 @@ func (q *QueryConsole) switchTab(tabIdx int) {
 	if tabIdx < 0 || tabIdx >= 6 {
 		return
 	}
+	q.closeOpenModals()
 	if tabIdx != q.ActiveTab {
 		q.releaseTabMemory(q.ActiveTab)
 	}
@@ -448,6 +502,9 @@ func (q *QueryConsole) attachTabsClickHandler() {
 		return
 	}
 	q.TabsText.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if q.hasOpenModal() {
+			return tview.MouseConsumed, nil
+		}
 		if event == nil {
 			return action, event
 		}
@@ -565,6 +622,7 @@ func (q *QueryConsole) stopTimers() {
 		q.filterTimer.Stop()
 		q.filterTimer = nil
 	}
+	q.filterSeq++
 	if q.statusTimer != nil {
 		q.statusTimer.Stop()
 		q.statusTimer = nil

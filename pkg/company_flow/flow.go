@@ -16,16 +16,16 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/notify"
-	"github.com/vishnu303/chaathan/pkg/orchestrate"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/notify"
+	"github.com/vishnu303/argus/pkg/orchestrate"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -43,6 +43,7 @@ type RunConfig struct {
 	SkipMetabigor  bool
 	SkipAmassIntel bool
 	SkipCloudEnum  bool
+	ResumeScanID   int64
 	SaveLog        bool
 }
 
@@ -121,41 +122,41 @@ func Run(cfg RunConfig) error {
 		"skip_cloud_enum":  cfg.SkipCloudEnum,
 		"proxy":            effectiveProxy,
 		"rate_limit":       effectiveRateLimit,
+		"save_log":         cfg.SaveLog,
 	})
 
-	dbScan, err := database.CreateScan(cfg.Company, "company", cfg.ResultDir, string(configJSON))
+	stateMgr := scan.NewManager(paths.StateDir())
+	scanID, scanState, err := prepareCompanyScan(&cfg, stateMgr, configJSON)
 	if err != nil {
-		logger.Warning("Failed to create scan record: %v", err)
+		return err
 	}
-	scanID := int64(0)
-	if dbScan != nil {
-		scanID = dbScan.ID
+
+	if cfg.ResultDir != "" {
+		if err := os.MkdirAll(cfg.ResultDir, 0755); err != nil {
+			return fmt.Errorf("cannot create result dir %q: %w", cfg.ResultDir, err)
+		}
 	}
 
 	// ── File logging ──────────────────────────────────────
-	var logFilePath string
-	if cfg.SaveLog {
-		timestamp := startTime.Format("20060102_150405")
-		logFileName := fmt.Sprintf("%s_%d_%s.log", cfg.Company, scanID, timestamp)
-		logFilePath = filepath.Join(paths.LogsDir(), logFileName)
-		if err := logger.InitFileLog(logFilePath); err != nil {
-			logger.Warning("Could not open log file: %v", err)
-			logFilePath = ""
-		} else {
-			logger.WriteLogHeader(cfg.Company, scanID, logFilePath)
-			logger.Info("Scan log: %s", logFilePath)
-			defer logger.CloseFileLog()
-		}
-	}
+	logFilePath, closeLog := initCompanyFileLog(cfg.SaveLog, cfg.Company, scanID, startTime)
+	defer closeLog()
 
 	// ── Scan header & state ──────────────────────────────────
 	logger.ScanHeader("Company", cfg.Company, scanID)
 	logger.InitScanUI(len(scan.CompanySteps))
 
-	stateMgr := scan.NewManager(paths.StateDir())
-	scanState, err := stateMgr.CreateState(scanID, cfg.Company, "company", cfg.ResultDir, len(scan.CompanySteps), configJSON)
-	if err != nil {
-		return fmt.Errorf("cannot create scan state: %w", err)
+	if scanState == nil {
+		created, err := stateMgr.CreateState(scanID, cfg.Company, "company", cfg.ResultDir, len(scan.CompanySteps), configJSON)
+		if err != nil {
+			if scanID > 0 {
+				_ = database.UpdateScanStatus(scanID, database.StatusFailed)
+			}
+			return fmt.Errorf("cannot create scan state: %w", err)
+		}
+		scanState = created
+	} else {
+		logger.Info("Resuming company scan #%d (%.1f%% complete, %d/%d steps done)",
+			scanID, scanState.Progress(), len(scanState.CompletedSteps), scanState.TotalSteps)
 	}
 
 	// ── Runner, ToolBox & Notifier ──────────────────────────
@@ -189,35 +190,127 @@ func Run(cfg RunConfig) error {
 	}
 
 	// ── Execute steps ────────────────────────────────────────
-
-	if executeStep(c, "metabigor", stepMetabigor) {
-		finalizeScan(c, database.StatusCancelled)
-		return nil
-	}
-	if executeStep(c, "amass_intel", stepAmassIntel) {
-		finalizeScan(c, database.StatusCancelled)
-		return nil
-	}
-	if executeStep(c, "cloud_enum", stepCloudEnum) {
-		finalizeScan(c, database.StatusCancelled)
-		return nil
+	for _, step := range []struct {
+		name string
+		fn   flowkit.StepFunc[Ctx]
+	}{
+		{"metabigor", stepMetabigor},
+		{"amass_intel", stepAmassIntel},
+		{"cloud_enum", stepCloudEnum},
+	} {
+		if executeStep(c, step.name, step.fn) {
+			finalizeScan(c, database.StatusCancelled)
+			return nil
+		}
 	}
 
 	finalizeScan(c, database.StatusCompleted)
 	return nil
 }
 
+func prepareCompanyScan(cfg *RunConfig, stateMgr *scan.Manager, configJSON []byte) (int64, *scan.State, error) {
+	if cfg.ResumeScanID > 0 {
+		loaded, err := stateMgr.LoadState(cfg.ResumeScanID)
+		if err != nil {
+			return 0, nil, fmt.Errorf("cannot resume company scan #%d: %w", cfg.ResumeScanID, err)
+		}
+		if loaded.Type != "company" {
+			return 0, nil, fmt.Errorf("scan #%d is of type %q, expected \"company\"", cfg.ResumeScanID, loaded.Type)
+		}
+		if loaded.Target != cfg.Company {
+			return 0, nil, fmt.Errorf("target mismatch for resumed scan #%d: state target is %q, requested %q", cfg.ResumeScanID, loaded.Target, cfg.Company)
+		}
+		if loaded.ResultDir != "" && loaded.ResultDir != cfg.ResultDir {
+			logger.Warning("Result directory mismatch for resumed scan #%d: adopting state directory %q.", cfg.ResumeScanID, loaded.ResultDir)
+			cfg.ResultDir = loaded.ResultDir
+		}
+		restoreCompanyResumeOptions(loaded, cfg)
+		_ = database.UpdateScanStatus(cfg.ResumeScanID, database.StatusRunning)
+		return cfg.ResumeScanID, loaded, nil
+	}
+
+	dbScan, err := database.CreateScan(cfg.Company, "company", cfg.ResultDir, string(configJSON))
+	if err != nil || dbScan == nil {
+		if err == nil {
+			err = fmt.Errorf("nil scan returned")
+		}
+		return 0, nil, fmt.Errorf("failed to create scan record: %w", err)
+	}
+	return dbScan.ID, nil, nil
+}
+
+func initCompanyFileLog(saveLog bool, company string, scanID int64, startTime time.Time) (string, func()) {
+	if !saveLog {
+		return "", func() {}
+	}
+	timestamp := startTime.Format("20060102_150405")
+	logFileName := fmt.Sprintf("%s_%d_%s.log", company, scanID, timestamp)
+	logFilePath := filepath.Join(paths.LogsDir(), logFileName)
+	if err := logger.InitFileLog(logFilePath); err != nil {
+		logger.Warning("Could not open log file: %v", err)
+		return "", func() {}
+	}
+	logger.WriteLogHeader(company, scanID, logFilePath)
+	logger.Info("Scan log: %s", logFilePath)
+	return logFilePath, logger.CloseFileLog
+}
+
+func restoreCompanyResumeOptions(state *scan.State, cfg *RunConfig) {
+	if state == nil || cfg == nil || len(state.Config) == 0 {
+		return
+	}
+	var persisted map[string]any
+	if err := json.Unmarshal(state.Config, &persisted); err != nil || persisted == nil {
+		return
+	}
+	for key, target := range map[string]*bool{
+		"skip_metabigor":   &cfg.SkipMetabigor,
+		"skip_amass_intel": &cfg.SkipAmassIntel,
+		"skip_cloud_enum":  &cfg.SkipCloudEnum,
+		"save_log":         &cfg.SaveLog,
+	} {
+		if v, ok := persisted[key].(bool); ok && !*target {
+			*target = v
+		}
+	}
+	restoreCompanyCfgOverrides(persisted, cfg)
+}
+
+func restoreCompanyCfgOverrides(persisted map[string]any, cfg *RunConfig) {
+	if cfg.Cfg == nil {
+		return
+	}
+	cfgCopy := *cfg.Cfg
+	changed := false
+	if v, ok := persisted["proxy"].(string); ok && v != "" && cfgCopy.General.Proxy == "" {
+		cfgCopy.General.Proxy = v
+		changed = true
+	}
+	if v, ok := persisted["rate_limit"].(float64); ok && int(v) > 0 && cfgCopy.RateLimits.GlobalRPS <= 0 {
+		cfgCopy.RateLimits.GlobalRPS = int(v)
+		changed = true
+	}
+	if changed {
+		cfg.Cfg = &cfgCopy
+	}
+}
+
 // executeStep runs a company step function through the shared flowkit
-// contract. Company steps increment counters manually and rely on
-// flowkit.ExecuteStep to record failures in the scan state. Resume is
-// intentionally not supported for company scans — see cli/scans.go
-// resumeScanByID().
+// contract. Already-completed steps are skipped on resume, and cancelled
+// executions leave the step incomplete.
 func executeStep(c *Ctx, stepName string, fn flowkit.StepFunc[Ctx]) bool {
 	stepNumber, stepDescription := companyStepMeta(stepName)
+	if c.State != nil && c.State.IsStepCompleted(stepName) {
+		logger.StepHeader("Step %d: %s [RESUMED — skipping]", stepNumber, stepDescription)
+		c.Total++
+		c.Completed++
+		return c.cancelled()
+	}
+
 	completedBefore := c.Completed
 	res := flowkit.ExecuteStep(c, stepName, fn, c.StateMgr, c.State)
 
-	if c.Completed > completedBefore && res.Err == nil {
+	if !c.cancelled() && !res.Cancelled && c.Completed > completedBefore && res.Err == nil {
 		// Step succeeded — mark in scan state
 		if c.State != nil && c.StateMgr != nil {
 			if err := c.StateMgr.MarkStepComplete(c.State, stepName); err != nil {
@@ -324,8 +417,8 @@ func finalizeScan(c *Ctx, status string) {
 
 	if c.ScanID > 0 {
 		hints := []string{
-			fmt.Sprintf("chaathan scans show %d    # View scan details", c.ScanID),
-			"chaathan wildcard -d <discovered-domain>  # Run full recon on discovered domains",
+			fmt.Sprintf("argus scans show %d    # View scan details", c.ScanID),
+			"argus wildcard -d <discovered-domain>  # Run full recon on discovered domains",
 		}
 		if c.LogFilePath != "" {
 			hints = append([]string{fmt.Sprintf("cat %s  # full scan log", c.LogFilePath)}, hints...)

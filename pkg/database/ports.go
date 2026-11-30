@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"strings"
 )
 
 // Port operations
@@ -28,6 +29,10 @@ func AddPorts(scanID int64, items []Port) error {
 	defer stmt.Close()
 
 	for _, p := range items {
+		p.Host = strings.TrimSpace(p.Host)
+		if p.Host == "" {
+			continue
+		}
 		if _, err := stmt.Exec(scanID, p.Host, NormalizeHostKey(p.Host), p.Port, p.Protocol, p.Service); err != nil {
 			return err
 		}

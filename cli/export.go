@@ -7,11 +7,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/utils"
 )
 
 var exportCmd = &cobra.Command{
@@ -62,7 +62,7 @@ func runExport(cmd *cobra.Command, args []string) {
 	if outputDir == "" {
 		outputDir = scan.ResultDir
 		if outputDir == "" {
-			outputDir = filepath.Join(paths.ChaathanHome(), "exports", fmt.Sprintf("scan_%d", scanID))
+			outputDir = filepath.Join(paths.ArgusHome(), "exports", fmt.Sprintf("scan_%d", scanID))
 		}
 	}
 

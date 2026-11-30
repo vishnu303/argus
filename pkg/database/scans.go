@@ -46,7 +46,7 @@ func UpdateScanStatus(scanID int64, status string) error {
 	if status == StatusCompleted || status == StatusFailed || status == StatusCancelled {
 		query = `UPDATE scans SET status = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?`
 	} else {
-		query = `UPDATE scans SET status = ? WHERE id = ?`
+		query = `UPDATE scans SET status = ?, completed_at = NULL WHERE id = ?`
 	}
 	_, err := DB.Exec(query, status, scanID)
 	if err == nil {
@@ -90,7 +90,7 @@ func GetRecentScans(limit int) ([]Scan, error) {
 	}
 	rows, err := DB.Query(
 		`SELECT id, target, type, status, started_at, completed_at, result_dir, config 
-		 FROM scans ORDER BY started_at DESC LIMIT ?`,
+		 FROM scans ORDER BY started_at DESC, id DESC LIMIT ?`,
 		limit,
 	)
 	if err != nil {
@@ -122,7 +122,7 @@ func GetScansByTarget(target string) ([]Scan, error) {
 	}
 	rows, err := DB.Query(
 		`SELECT id, target, type, status, started_at, completed_at, result_dir, config 
-		 FROM scans WHERE target = ? ORDER BY started_at DESC`,
+		 FROM scans WHERE target = ? ORDER BY started_at DESC, id DESC`,
 		target,
 	)
 	if err != nil {
@@ -411,10 +411,20 @@ func GetTargetStats(target string) (map[string]int, error) {
 	return stats, nil
 }
 
-// PurgeOldScans deletes scans older than the specified number of days
+// PurgeOldScans deletes scans older than the specified number of days.
 func PurgeOldScans(daysOld int) (int, error) {
+	deletedIDs, err := PurgeOldScansWithIDs(daysOld)
+	if err != nil {
+		return 0, err
+	}
+	return len(deletedIDs), nil
+}
+
+// PurgeOldScansWithIDs deletes scans older than the specified number of days
+// and returns the IDs of all deleted scans so callers can clean up ancillary state.
+func PurgeOldScansWithIDs(daysOld int) ([]int64, error) {
 	if DB == nil {
-		return 0, ErrDBNotInitialized
+		return nil, ErrDBNotInitialized
 	}
 	// Collect IDs first, then close the cursor before starting destructive writes.
 	rows, err := DB.Query(
@@ -422,7 +432,7 @@ func PurgeOldScans(daysOld int) (int, error) {
 		fmt.Sprintf("-%d", daysOld),
 	)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	var scanIDs []int64
@@ -430,24 +440,24 @@ func PurgeOldScans(daysOld int) (int, error) {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, err
+			return nil, err
 		}
 		scanIDs = append(scanIDs, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, err
+		return nil, err
 	}
 	rows.Close() // explicitly closed before delete transactions begin
 
 	// Delete each scan
 	for _, scanID := range scanIDs {
 		if err := DeleteScan(scanID); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
 
-	return len(scanIDs), nil
+	return scanIDs, nil
 }
 
 // GetTotalScansCount returns the total number of scans

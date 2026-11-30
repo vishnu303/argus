@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // SetupLogger encapsulates file-based logging for the installation and setup processes.
@@ -25,7 +25,7 @@ type SetupLogger struct {
 	path string
 }
 
-// NewSetupLogger creates a new log file in ~/.chaathan/logs/ with a timestamp.
+// NewSetupLogger creates a new log file in ~/.argus/logs/ with a timestamp.
 // If file creation fails, it returns a logger that gracefully does not write anywhere, along with the error.
 func NewSetupLogger() (*SetupLogger, error) {
 	logDir := paths.LogsDir()
@@ -48,7 +48,7 @@ func NewSetupLogger() (*SetupLogger, error) {
 		path: logPath,
 	}
 
-	logger.Write("=== Chaathan Setup Log ===")
+	logger.Write("=== Argus Setup Log ===")
 	logger.Write("Started: %s", time.Now().Format(time.RFC3339))
 	logger.Write("OS: %s/%s", runtime.GOOS, runtime.GOARCH)
 	logger.Write("")

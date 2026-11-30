@@ -3,7 +3,7 @@ package wildcard_flow_test
 import (
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 func TestShannonEntropy(t *testing.T) {

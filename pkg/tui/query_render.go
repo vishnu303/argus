@@ -11,7 +11,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 func tabBaseTitle(tabIndex int) string {
@@ -119,10 +119,10 @@ func (q *QueryConsole) renderSubdomainsTable(table *tview.Table, filter string, 
 			liveText = "yes"
 			liveColor = tcell.GetColor(ColorGreen)
 		}
-		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+s.Domain).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+tview.Escape(s.Domain)).SetTextColor(tcell.ColorWhite))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+liveText).SetTextColor(liveColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+s.IPAddress).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+s.Source).SetTextColor(tcell.GetColor(ColorSubtle)))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+tview.Escape(s.IPAddress)).SetTextColor(tcell.GetColor(ColorLavender)))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+tview.Escape(s.Source)).SetTextColor(tcell.GetColor(ColorSubtle)))
 		rowIdx++
 	}
 }
@@ -139,10 +139,10 @@ func (q *QueryConsole) renderPortsTable(table *tview.Table, filter string, start
 	rowIdx := 1
 	for _, p := range q.pagePorts {
 		portStr := fmt.Sprintf("%d", p.Port)
-		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+p.Host).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+tview.Escape(p.Host)).SetTextColor(tcell.ColorWhite))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+portStr).SetTextColor(tcell.GetColor(ColorYellow)).SetAlign(tview.AlignRight))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+p.Protocol).SetTextColor(tcell.GetColor(ColorBlue)).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+p.Service).SetTextColor(tcell.GetColor(ColorGreen)))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+tview.Escape(p.Protocol)).SetTextColor(tcell.GetColor(ColorBlue)).SetAlign(tview.AlignCenter))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+tview.Escape(p.Service)).SetTextColor(tcell.GetColor(ColorGreen)))
 		rowIdx++
 	}
 }
@@ -182,10 +182,10 @@ func (q *QueryConsole) renderVulnsTable(table *tview.Table, filter string, start
 			badgeColor = tcell.GetColor(ColorBlue)
 		}
 
-		table.SetCell(rowIdx, 0, tview.NewTableCell(fmt.Sprintf(" [%s] ", badge)).SetTextColor(badgeColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+v.Host).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+v.Name).SetTextColor(tcell.ColorWhite))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+v.TemplateID).SetTextColor(tcell.GetColor(ColorSubtle)))
+		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+tview.Escape("["+badge+"]")+" ").SetTextColor(badgeColor).SetAlign(tview.AlignCenter))
+		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+tview.Escape(v.Host)).SetTextColor(tcell.GetColor(ColorLavender)))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+tview.Escape(v.Name)).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+tview.Escape(v.TemplateID)).SetTextColor(tcell.GetColor(ColorSubtle)))
 		rowIdx++
 	}
 }
@@ -212,9 +212,9 @@ func (q *QueryConsole) renderURLsTable(table *tview.Table, filter string, start,
 		}
 
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+statusStr).SetTextColor(statusColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+u.Source).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+u.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+u.Title).SetTextColor(tcell.GetColor(ColorBlue)))
+		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+tview.Escape(u.Source)).SetTextColor(tcell.GetColor(ColorLavender)))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+tview.Escape(u.URL)).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+tview.Escape(u.Title)).SetTextColor(tcell.GetColor(ColorBlue)))
 
 		var techStr string
 		if u.Tech != "" {
@@ -225,7 +225,7 @@ func (q *QueryConsole) renderURLsTable(table *tview.Table, filter string, start,
 				techStr = u.Tech
 			}
 		}
-		table.SetCell(rowIdx, 4, tview.NewTableCell(" "+techStr).SetTextColor(tcell.GetColor(ColorGreen)))
+		table.SetCell(rowIdx, 4, tview.NewTableCell(" "+tview.Escape(techStr)).SetTextColor(tcell.GetColor(ColorGreen)))
 		rowIdx++
 	}
 }
@@ -255,9 +255,9 @@ func (q *QueryConsole) renderEndpointsTable(table *tview.Table, filter string, s
 			methodColor = tcell.GetColor(ColorRed)
 		}
 
-		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+method).SetTextColor(methodColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+e.Source).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+e.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
+		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+tview.Escape(method)).SetTextColor(methodColor).SetAlign(tview.AlignCenter))
+		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+tview.Escape(e.Source)).SetTextColor(tcell.GetColor(ColorLavender)))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+tview.Escape(e.URL)).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
 		rowIdx++
 	}
 }
@@ -304,10 +304,10 @@ func (q *QueryConsole) renderROITable(table *tview.Table, filter string, start, 
 		}
 
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+scoreStr).SetTextColor(scoreColor).SetAlign(tview.AlignRight))
-		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+r.Confidence).SetTextColor(confColor).SetAlign(tview.AlignCenter))
+		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+tview.Escape(r.Confidence)).SetTextColor(confColor).SetAlign(tview.AlignCenter))
 		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+statusStr).SetTextColor(statusColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+r.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
-		table.SetCell(rowIdx, 4, tview.NewTableCell(" "+surfaces).SetTextColor(tcell.GetColor(ColorGreen)))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+tview.Escape(r.URL)).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
+		table.SetCell(rowIdx, 4, tview.NewTableCell(" "+tview.Escape(surfaces)).SetTextColor(tcell.GetColor(ColorGreen)))
 		rowIdx++
 	}
 }
@@ -322,8 +322,8 @@ func (q *QueryConsole) updateFooter(tabIndex int) {
 	q.timerMu.Unlock()
 
 	helpKeys := fmt.Sprintf(
-		" [%s]1-6/[/][-] Tabs  |  [%s]/[-] Filter  |  [%s],/./</> /g/G/:[-] Page  |  [%s]O[-] Sort: %s  |  [%s]E[-] Export  |  [%s]C/Click[-] Copy  |  [%s]R[-] Reload  |  [%s]Q[-] Exit",
-		ColorActive, ColorActive, ColorActive, ColorActive, q.sortLabelForTab(tabIndex), ColorActive, ColorActive, ColorActive, ColorActive,
+		" [%s]1-6/%s[-] Tabs  |  [%s]/[-] Filter  |  [%s],/./</> /g/G/:[-] Page  |  [%s]O[-] Sort: %s  |  [%s]E[-] Export  |  [%s]C/Click[-] Copy  |  [%s]R[-] Reload  |  [%s]Q[-] Exit",
+		ColorActive, tview.Escape("[/]"), ColorActive, ColorActive, ColorActive, tview.Escape(q.sortLabelForTab(tabIndex)), ColorActive, ColorActive, ColorActive, ColorActive,
 	)
 
 	statusStr := "Off"
@@ -355,9 +355,14 @@ func buildDetailsModalText(body, statusLine string, hasLink bool) string {
 	sb.WriteString(body)
 	sb.WriteString(fmt.Sprintf("\n\n[%s]────────────────────────────────────────────────────────────────────────────────[-]\n", ColorBorder))
 	if hasLink {
-		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] [ESC/ENTER]  |  [%s]Copy Link:[-] [C/Y/Click]  |  [%s]Scroll:[-] [Up/Down, PgUp/PgDn]", ColorActive, ColorActive, ColorActive))
+		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] %s  |  [%s]Copy Link:[-] %s  |  [%s]Scroll:[-] %s",
+			ColorActive, tview.Escape("[ESC/ENTER]"),
+			ColorActive, tview.Escape("[C/Y/Click]"),
+			ColorActive, tview.Escape("[Up/Down, PgUp/PgDn]")))
 	} else {
-		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] [ESC/ENTER]  |  [%s]Scroll:[-] [Up/Down, PgUp/PgDn]", ColorActive, ColorActive))
+		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] %s  |  [%s]Scroll:[-] %s",
+			ColorActive, tview.Escape("[ESC/ENTER]"),
+			ColorActive, tview.Escape("[Up/Down, PgUp/PgDn]")))
 	}
 	if statusLine != "" {
 		sb.WriteString("\n" + statusLine)
@@ -387,6 +392,17 @@ func (q *QueryConsole) getDetailsContent(tabIndex, dataIndex int) (string, strin
 func (q *QueryConsole) attachDetailsModalHandlers(view *tview.TextView, tabIndex int, text, link string) {
 	copyInModal := func() {
 		if link == "" {
+			return
+		}
+		if q.copyFunc == nil && q.App != nil && q.appRunning.Load() {
+			pending := fmt.Sprintf(" [%s::b]Copying...[-] %s", ColorYellow, tview.Escape(truncateText(link, 60)))
+			q.setFooterStatus(pending)
+			view.SetText(buildDetailsModalText(text, pending, true))
+			q.runAsyncCopy(link, func(statusLine string) {
+				if q.Pages.HasPage("detail_modal") {
+					view.SetText(buildDetailsModalText(text, statusLine, true))
+				}
+			})
 			return
 		}
 		statusLine := q.copyAndFormatStatus(link)
@@ -437,7 +453,7 @@ func (q *QueryConsole) showDetailsPopup(tabIndex int, dataIndex int) {
 		SetText(buildDetailsModalText(text, "", link != ""))
 
 	view.SetBorder(true).
-		SetTitle(title).
+		SetTitle(tview.Escape(title)).
 		SetTitleColor(tcell.GetColor(ColorSapphire)).
 		SetBorderColor(tcell.GetColor(ColorActive))
 
@@ -466,10 +482,10 @@ func (q *QueryConsole) getSubdomainDetailsText(dataIndex int) (string, string) {
 	s := q.pageSubdomains[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Domain Context:[-]\n\n", ColorLavender))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Hostname:", s.Domain))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Hostname:", tview.Escape(s.Domain)))
 	sb.WriteString(fmt.Sprintf("  %-16s %t\n", "Resolving (Live):", s.IsLive))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "IP Address:", s.IPAddress))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Discovery Tool:", s.Source))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "IP Address:", tview.Escape(s.IPAddress)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Discovery Tool:", tview.Escape(s.Source)))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Recorded At:", s.CreatedAt.Format("2006-01-02 15:04:05")))
 	return " SUBDOMAIN DETAILS ", sb.String()
 }
@@ -481,9 +497,9 @@ func (q *QueryConsole) getPortDetailsText(dataIndex int) (string, string) {
 	p := q.pagePorts[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Open Port Context:[-]\n\n", ColorLavender))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "IP/Host:", p.Host))
-	sb.WriteString(fmt.Sprintf("  %-16s %d/%s\n", "Port Service:", p.Port, p.Protocol))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Declared Protocol:", p.Service))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "IP/Host:", tview.Escape(p.Host)))
+	sb.WriteString(fmt.Sprintf("  %-16s %d/%s\n", "Port Service:", p.Port, tview.Escape(p.Protocol)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Declared Protocol:", tview.Escape(p.Service)))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Recorded At:", p.CreatedAt.Format("2006-01-02 15:04:05")))
 	return " PORT DETAILS ", sb.String()
 }
@@ -495,21 +511,21 @@ func (q *QueryConsole) getVulnDetailsText(dataIndex int) (string, string) {
 	v := q.pageVulns[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Discovery Finding:[-]\n\n", ColorRed))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Target Name:", v.Name))
-	sb.WriteString(fmt.Sprintf("  %-16s [%s::b]%s[-]\n", "Severity Rating:", ColorRed, strings.ToUpper(v.Severity)))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Target IP/Host:", v.Host))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Trigger URL:", v.URL))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Nuclei Template:", v.TemplateID))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Target Name:", tview.Escape(v.Name)))
+	sb.WriteString(fmt.Sprintf("  %-16s [%s::b]%s[-]\n", "Severity Rating:", ColorRed, tview.Escape(strings.ToUpper(v.Severity))))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Target IP/Host:", tview.Escape(v.Host)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Trigger URL:", tview.Escape(v.URL)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Nuclei Template:", tview.Escape(v.TemplateID)))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n\n", "Trigger Time:", v.CreatedAt.Format("2006-01-02 15:04:05")))
 
 	if v.Description != "" {
-		sb.WriteString(fmt.Sprintf("[%s::b]Description:[-]\n  %s\n\n", ColorSapphire, v.Description))
+		sb.WriteString(fmt.Sprintf("[%s::b]Description:[-]\n  %s\n\n", ColorSapphire, tview.Escape(v.Description)))
 	}
 	if v.Matcher != "" {
-		sb.WriteString(fmt.Sprintf("[%s::b]Trigger Matcher:[-]\n  %s\n\n", ColorSapphire, v.Matcher))
+		sb.WriteString(fmt.Sprintf("[%s::b]Trigger Matcher:[-]\n  %s\n\n", ColorSapphire, tview.Escape(v.Matcher)))
 	}
 	if v.Evidence != "" {
-		sb.WriteString(fmt.Sprintf("[%s::b]Matcher Evidence / Response Extract:[-]\n  %s\n", ColorSapphire, v.Evidence))
+		sb.WriteString(fmt.Sprintf("[%s::b]Matcher Evidence / Response Extract:[-]\n  %s\n", ColorSapphire, tview.Escape(v.Evidence)))
 	}
 	return " VULNERABILITY DETAILS ", sb.String()
 }
@@ -521,21 +537,21 @@ func (q *QueryConsole) getURLDetailsText(dataIndex int) (string, string) {
 	u := q.pageURLs[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Web Resource details:[-]\n\n", ColorLavender))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Complete URL:", u.URL))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Complete URL:", tview.Escape(u.URL)))
 	sb.WriteString(fmt.Sprintf("  %-16s %d\n", "HTTP Response:", u.StatusCode))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Content Type:", u.ContentType))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Page Title:", u.Title))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Scraped Sources:", u.Source))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Content Type:", tview.Escape(u.ContentType)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Page Title:", tview.Escape(u.Title)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Scraped Sources:", tview.Escape(u.Source)))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n\n", "Scraped At:", u.CreatedAt.Format("2006-01-02 15:04:05")))
 
 	var techs []string
 	if err := json.Unmarshal([]byte(u.Tech), &techs); err == nil && len(techs) > 0 {
 		sb.WriteString(fmt.Sprintf("[%s::b]Fingerprinted Stack:[-]\n", ColorSapphire))
 		for _, t := range techs {
-			sb.WriteString(fmt.Sprintf("  • %s\n", t))
+			sb.WriteString(fmt.Sprintf("  • %s\n", tview.Escape(t)))
 		}
 	} else if u.Tech != "" {
-		sb.WriteString(fmt.Sprintf("[%s::b]Fingerprinted Stack:[-]\n  %s\n", ColorSapphire, u.Tech))
+		sb.WriteString(fmt.Sprintf("[%s::b]Fingerprinted Stack:[-]\n  %s\n", ColorSapphire, tview.Escape(u.Tech)))
 	}
 	return " URL DETAILS ", sb.String()
 }
@@ -551,9 +567,9 @@ func (q *QueryConsole) getEndpointDetailsText(dataIndex int) (string, string) {
 	}
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Endpoint Context:[-]\n\n", ColorLavender))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Discovered URL:", e.URL))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "HTTP Method:", method))
-	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Parser Source:", e.Source))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Discovered URL:", tview.Escape(e.URL)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "HTTP Method:", tview.Escape(method)))
+	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Parser Source:", tview.Escape(e.Source)))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Recorded At:", e.CreatedAt.Format("2006-01-02 15:04:05")))
 	return " API ENDPOINT DETAILS ", sb.String()
 }
@@ -565,23 +581,23 @@ func (q *QueryConsole) getROIDetailsText(dataIndex int) (string, string) {
 	r := q.pageROI[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]ROI Target Ranking:[-]\n\n", ColorLavender))
-	sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Target URL:", r.URL))
+	sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Target URL:", tview.Escape(r.URL)))
 	sb.WriteString(fmt.Sprintf("  %-18s %d\n", "Raw ROI Score:", r.Score))
 	sb.WriteString(fmt.Sprintf("  %-18s %d/100\n", "Normalized Score:", r.NormalizedScore))
-	sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Confidence Tier:", r.Confidence))
+	sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Confidence Tier:", tview.Escape(r.Confidence)))
 	sb.WriteString(fmt.Sprintf("  %-18s %d\n", "HTTP Response:", r.StatusCode))
 	if len(r.Tech) > 0 {
-		sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Tech Stack:", strings.Join(r.Tech, ", ")))
+		sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Tech Stack:", tview.Escape(strings.Join(r.Tech, ", "))))
 	}
 	if len(r.AttackSurfaces) > 0 {
-		sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Attack Surfaces:", strings.Join(r.AttackSurfaces, ", ")))
+		sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Attack Surfaces:", tview.Escape(strings.Join(r.AttackSurfaces, ", "))))
 	}
 	sb.WriteString("\n")
 
 	if len(r.Reasons) > 0 {
 		sb.WriteString(fmt.Sprintf("[%s::b]ROI Point Rationale:[-]\n", ColorSapphire))
 		for _, reason := range r.Reasons {
-			sb.WriteString(fmt.Sprintf("  %s\n", reason))
+			sb.WriteString(fmt.Sprintf("  %s\n", tview.Escape(reason)))
 		}
 	}
 	return " ROI RATING DETAILS ", sb.String()
@@ -679,7 +695,46 @@ func (q *QueryConsole) copyRowLink(tabIndex int, dataIndex int) {
 	if link == "" {
 		return
 	}
+	if q.copyFunc == nil && q.App != nil && q.appRunning.Load() {
+		q.setFooterStatus(fmt.Sprintf(" [%s::b]Copying...[-] %s", ColorYellow, tview.Escape(truncateText(link, 60))))
+		q.runAsyncCopy(link, nil)
+		return
+	}
 	q.copyAndFormatStatus(link)
+}
+
+func (q *QueryConsole) runAsyncCopy(link string, onDone func(statusMsg string)) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		sysErr := copyToSystemClipboard(ctx, link)
+		cancel()
+		usedOSC52 := q.queueOSC52(link)
+		msg := buildCopyStatusMsg(link, sysErr, usedOSC52)
+		if !q.appRunning.Load() || q.App == nil {
+			return
+		}
+		q.App.QueueUpdateDraw(func() {
+			if !q.appRunning.Load() {
+				return
+			}
+			q.setFooterStatus(msg)
+			if onDone != nil {
+				onDone(msg)
+			}
+		})
+	}()
+}
+
+func buildCopyStatusMsg(link string, sysErr error, usedOSC52 bool) string {
+	preview := tview.Escape(truncateText(link, 80))
+	switch {
+	case sysErr == nil:
+		return fmt.Sprintf(" [%s::b]✓ Copied:[-] %s", ColorGreen, preview)
+	case usedOSC52:
+		return fmt.Sprintf(" [%s::b]✓ Copied (OSC 52):[-] %s", ColorGreen, preview)
+	default:
+		return fmt.Sprintf(" [%s::b]✗ Copy failed (%s):[-] %s", ColorRed, tview.Escape(sysErr.Error()), preview)
+	}
 }
 
 func (q *QueryConsole) copyAndFormatStatus(link string) string {
@@ -695,17 +750,7 @@ func (q *QueryConsole) copyAndFormatStatus(link string) string {
 		usedOSC52 = q.queueOSC52(link)
 	}
 
-	preview := tview.Escape(truncateText(link, 80))
-	var msg string
-	switch {
-	case sysErr == nil:
-		msg = fmt.Sprintf(" [%s::b]✓ Copied:[-] %s", ColorGreen, preview)
-	case usedOSC52:
-		msg = fmt.Sprintf(" [%s::b]✓ Copied (OSC 52):[-] %s", ColorGreen, preview)
-	default:
-		msg = fmt.Sprintf(" [%s::b]✗ Copy failed (%s):[-] %s", ColorRed, tview.Escape(sysErr.Error()), preview)
-	}
-
+	msg := buildCopyStatusMsg(link, sysErr, usedOSC52)
 	q.setFooterStatus(msg)
 	return msg
 }

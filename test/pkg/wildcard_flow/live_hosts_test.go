@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/scope"
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/scope"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/utils"
 )
 
 func writeJSONL(t *testing.T, path string, lines []string) {

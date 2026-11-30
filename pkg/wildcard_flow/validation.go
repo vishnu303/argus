@@ -11,7 +11,6 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -22,13 +21,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/metadata"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/metadata"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -71,13 +70,13 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	// Filter out invalid domains and ensure they belong to the target domain
+	// Filter out invalid domains and ensure they pass active scope rules
 	_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
 		line = strings.ToLower(strings.TrimSpace(line))
 		if utils.ValidateDomain(line) != nil {
 			return false
 		}
-		return line == c.Domain || strings.HasSuffix(line, "."+c.Domain)
+		return c.hostInScope(line)
 	})
 
 	subCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
@@ -85,10 +84,8 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 	logger.FileDebug("consolidated subs total: %d -> %s", subCount, c.F.ConsolidatedSubs)
 
 	// Apply scope filtering (removes out-of-scope subdomains before DNS resolution)
-	if c.ScopeFilter != nil {
-		if err := utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
-			return c.ScopeFilter.IsInScope(line) && !c.ScopeFilter.IsOutOfScope(line)
-		}); err == nil {
+	if c.ScopeFilter != nil || c.Domain != "" {
+		if err := utils.FilterFileLines(c.F.ConsolidatedSubs, c.hostInScope); err == nil {
 			afterCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
 			if filtered := subCount - afterCount; filtered > 0 {
 				logger.Info("Scope filter: removed %d out-of-scope subdomains", filtered)
@@ -133,6 +130,7 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 	}
 
 	if utils.FileExists(c.F.DnsxOut) {
+		c.purgeExcludedDNSxIPs()
 		uniqueHosts, _ := utils.CountUniqueDNSxHosts(c.F.DnsxOut)
 		resolvedCount, _ := utils.CountFileLines(c.F.DnsxOut)
 		label := ""
@@ -159,7 +157,7 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipShuffleDNS {
-		logger.StepHeader("Step 7: Skipping ShuffleDNS (--skip-shuffledns)")
+		logger.Skip("Skipping ShuffleDNS (--skip-shuffledns)")
 		logger.FileDebug("shuffledns skipped via --skip-shuffledns flag")
 		c.markStepCompleteIfNoFailure("dns_bruteforce")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -170,8 +168,8 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 			c.DNSWordlistPath = autoWl
 			logger.Info("Auto-detected SecLists DNS wordlist for ShuffleDNS: %s", autoWl)
 		} else {
-			logger.StepHeader("Step 7: Skipping DNS Brute-Force (no wordlist — run 'chaathan setup')")
-			logger.Info("Use --dns-wordlist or run 'chaathan setup' to install SecLists")
+			logger.Skip("Skipping DNS Brute-Force (no wordlist — run 'argus setup')")
+			logger.Info("Use --dns-wordlist or run 'argus setup' to install SecLists")
 			logger.FileDebug("shuffledns skipped: no --dns-wordlist provided and SecLists not found on device")
 			c.markStepCompleteIfNoFailure("dns_bruteforce")
 			return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -205,20 +203,21 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 	var shufflednsSkipped bool
 	var beforeMerge int
 	var newCount int
-	if err := runWithSkip(c, "shuffledns", func(sCtx context.Context) error {
+	err := runWithSkip(c, "shuffledns", func(sCtx context.Context) error {
 		return c.Tb.RunShuffleDNS(sCtx, c.Domain, c.DNSWordlistPath, c.ResolversPath, c.F.ShufflednsOut)
-	}); err != nil {
+	})
+	if err != nil {
 		if err == ErrToolSkipped {
 			shufflednsSkipped = true
 		} else {
 			c.markStepFailedSafe("dns_bruteforce", err)
 			logger.ToolFail("ShuffleDNS", err.Error())
 		}
-	} else {
-		// Scope-filter the raw brute-force output before merge AND before DB
-		// ingest below — the ingest layer only enforces domain-suffix scope,
-		// so with a narrow user scope out-of-scope subs would otherwise be
-		// persisted to the DB and never purged (the Step-6 purge already ran).
+	}
+
+	if (err == nil || shufflednsSkipped) && utils.FileExists(c.F.ShufflednsOut) {
+		// Scope-filter the raw brute-force output (complete or partial on skip)
+		// before merge AND before DB ingest.
 		c.filterSubsToScope(c.F.ShufflednsOut)
 		beforeMerge, _ = utils.CountFileLines(c.F.ConsolidatedSubs)
 		// Merge brute-forced subs back into the consolidated list
@@ -228,13 +227,13 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 		); err != nil {
 			logger.Warning("Failed to merge brute-force results: %v", err)
 		}
-		// Filter out invalid domains and ensure they belong to the target domain
+		// Filter out invalid domains and ensure they pass active scope rules
 		_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
 			line = strings.ToLower(strings.TrimSpace(line))
 			if utils.ValidateDomain(line) != nil {
 				return false
 			}
-			return line == c.Domain || strings.HasSuffix(line, "."+c.Domain)
+			return c.hostInScope(line)
 		})
 		c.filterSubsToScope(c.F.ConsolidatedSubs)
 		afterMerge, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
@@ -306,7 +305,13 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.ScanID > 0 && utils.FileExists(c.F.HttpxOut) {
-		count, _ := ingest.ParseHttpxOutput(c.ScanID, c.F.HttpxOut)
+		scopedHttpx, cleanupHttpx, fErr := c.filterHttpxFileToScope(c.F.HttpxOut)
+		if fErr != nil {
+			scopedHttpx = c.F.HttpxOut
+			cleanupHttpx = func() {}
+		}
+		count, _ := ingest.ParseHttpxOutput(c.ScanID, scopedHttpx)
+		cleanupHttpx()
 		label := ""
 		if httpxSkipped {
 			label = " (partial)"
@@ -331,15 +336,19 @@ func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipTlsx {
-		logger.StepHeader("Step 10: Skipping tlsx (--skip-tlsx)")
-		c.markStepCompleteIfNoFailure("tls_analysis")
+		logger.Skip("Skipping tlsx (--skip-tlsx)")
 	} else {
 		runTLSAnalysisTool(c)
+	}
+
+	if c.cancelled() {
+		return flowkit.StepResult{Cancelled: true}
 	}
 
 	// Host metadata enrichment (always attempted after step 9)
 	enrichHostMetadata(c)
 
+	c.markStepCompleteIfNoFailure("tls_analysis")
 	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
@@ -385,8 +394,6 @@ func runTLSAnalysisTool(c *Ctx) {
 	// user-out-of-scope SANs must be purged now (the Step-6 purge predates
 	// this discovery source).
 	syncDBSubdomainsToConsolidated(c)
-
-	c.markStepCompleteIfNoFailure("tls_analysis")
 }
 
 // extractNewTlsxSANs reads tlsx output and returns unique, in-scope SANs that
@@ -395,7 +402,7 @@ func extractNewTlsxSANs(c *Ctx) []string {
 	// 1. Read existing ConsolidatedSubs
 	existingSubs := make(map[string]bool)
 	if fExisting, err := os.Open(c.F.ConsolidatedSubs); err == nil {
-		scanner := bufio.NewScanner(fExisting)
+		scanner := utils.NewLargeScanner(fExisting)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line != "" {
@@ -413,7 +420,7 @@ func extractNewTlsxSANs(c *Ctx) []string {
 			SANs      []string `json:"san"`
 			SubjectAN []string `json:"subject_an"`
 		}
-		scanner := bufio.NewScanner(f)
+		scanner := utils.NewLargeScanner(f)
 		seen := make(map[string]bool)
 		for scanner.Scan() {
 			var res tlsxJSON
@@ -428,11 +435,9 @@ func extractNewTlsxSANs(c *Ctx) []string {
 						continue
 					}
 					seen[san] = true
-					if utils.ValidateDomain(san) == nil {
-						if (san == c.Domain || strings.HasSuffix(san, "."+c.Domain)) && !existingSubs[san] {
-							if c.ScopeFilter == nil || (c.ScopeFilter.IsInScope(san) && !c.ScopeFilter.IsOutOfScope(san)) {
-								newSANs = append(newSANs, san)
-							}
+					if utils.ValidateDomain(san) == nil && !existingSubs[san] {
+						if c.hostInScope(san) {
+							newSANs = append(newSANs, san)
 						}
 					}
 				}
@@ -449,6 +454,9 @@ func reprobeSANSubdomains(c *Ctx, newSANs []string) {
 	sanSubsInputFile := c.F.TlsSanNewSubs
 	sanHttpxOutFile := c.F.TlsSanHttpxOut
 	sanHttpxLiveFile := c.F.TlsSanHttpxLive
+	writeEmptyFile(sanSubsInputFile)
+	writeEmptyFile(sanHttpxOutFile)
+	writeEmptyFile(sanHttpxLiveFile)
 
 	fSan, err := os.Create(sanSubsInputFile)
 	if err != nil {
@@ -472,9 +480,15 @@ func reprobeSANSubdomains(c *Ctx, newSANs []string) {
 	// exist even when the run was skipped before completion.
 	if utils.FileExists(sanHttpxOutFile) {
 		if c.ScanID > 0 {
-			if _, err := ingest.ParseHttpxOutput(c.ScanID, sanHttpxOutFile); err != nil {
+			scopedSanOut, cleanupSan, fErr := c.filterHttpxFileToScope(sanHttpxOutFile)
+			if fErr != nil {
+				scopedSanOut = sanHttpxOutFile
+				cleanupSan = func() {}
+			}
+			if _, err := ingest.ParseHttpxOutput(c.ScanID, scopedSanOut); err != nil {
 				logger.Warning("Failed to parse SAN httpx output: %v", err)
 			}
+			cleanupSan()
 		}
 
 		// Extract live hosts
@@ -532,7 +546,7 @@ func enrichHostMetadata(c *Ctx) {
 	if len(hostTargets) > metadataHostCap {
 		hostTargets = hostTargets[:metadataHostCap]
 	}
-	if count, err := metadata.CollectHostMetadata(c.GoCtx, c.ScanID, hostTargets, c.Proxy); err != nil {
+	if count, err := metadata.CollectHostMetadataScoped(c.GoCtx, c.ScanID, hostTargets, c.Proxy, c.hostInScope); err != nil {
 		logger.Warning("Host metadata enrichment failed: %v", err)
 	} else if count > 0 {
 		logger.Result(count, "live hosts enriched with metadata")
@@ -608,11 +622,12 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.NaabuOut)
+
 	if c.SkipNaabu {
-		logger.StepHeader("Step 8: Skipping Naabu (--skip-naabu)")
+		logger.Skip("Skipping Naabu (--skip-naabu)")
 		c.markStepCompleteIfNoFailure("port_scanning")
 	} else {
-		writeEmptyFile(c.F.NaabuOut)
 		logger.ToolStart("Naabu")
 		inputCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
 		logger.FileDebug("naabu input: %s (%d hosts) out=%s", c.F.ConsolidatedSubs, inputCount, c.F.NaabuOut)
@@ -627,6 +642,9 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 				c.markStepFailedSafe("port_scanning", err)
 				logger.Error("Naabu failed: %v", err)
 			}
+		}
+		if utils.FileExists(c.F.NaabuOut) {
+			c.filterNaabuFileInPlace(c.F.NaabuOut)
 		}
 		// Parse and log results regardless of skip/success — partial output may exist
 		if c.ScanID > 0 && utils.FileExists(c.F.NaabuOut) {
@@ -644,13 +662,12 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 }
 
 func (c *Ctx) filterSubsToScope(filePath string) {
-	if c.ScopeFilter == nil || !utils.FileExists(filePath) {
+	if (c.ScopeFilter == nil && c.Domain == "") || !utils.FileExists(filePath) {
 		return
 	}
 	subCount, _ := utils.CountFileLines(filePath)
 	if err := utils.FilterFileLines(filePath, func(line string) bool {
-		line = strings.TrimSpace(line)
-		return c.ScopeFilter.IsInScope(line) && !c.ScopeFilter.IsOutOfScope(line)
+		return c.hostInScope(strings.TrimSpace(line))
 	}); err == nil {
 		afterCount, _ := utils.CountFileLines(filePath)
 		if filtered := subCount - afterCount; filtered > 0 {
@@ -670,5 +687,57 @@ func syncDBSubdomainsToConsolidated(c *Ctx) {
 	}
 	if purged, err := ingest.SyncSubdomainsWithConsolidated(c.ScanID, c.F.ConsolidatedSubs); err == nil && purged > 0 {
 		logger.FileDebug("purged %d out-of-scope subdomains from database", purged)
+	}
+}
+
+// purgeExcludedDNSxIPs removes hosts from DnsxOut and ConsolidatedSubs when
+// all of their resolved A/AAAA IPs fall inside Scope.ExcludeIPs.
+func (c *Ctx) purgeExcludedDNSxIPs() {
+	if c == nil || c.ScopeFilter == nil || !utils.FileExists(c.F.DnsxOut) {
+		return
+	}
+	type dnsxIPRec struct {
+		Host string   `json:"host"`
+		A    []string `json:"a"`
+		AAAA []string `json:"aaaa"`
+	}
+	excludedHosts := make(map[string]bool)
+	allowedHosts := make(map[string]bool)
+
+	_ = utils.FilterFileLines(c.F.DnsxOut, func(line string) bool {
+		var rec dnsxIPRec
+		if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &rec); err != nil || rec.Host == "" {
+			return false
+		}
+		allIPs := append(append([]string(nil), rec.A...), rec.AAAA...)
+		if len(allIPs) == 0 {
+			return true
+		}
+		hasAllowed := false
+		for _, ip := range allIPs {
+			if c.ipAllowed(ip) {
+				hasAllowed = true
+				break
+			}
+		}
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
+		if !hasAllowed {
+			excludedHosts[h] = true
+			return false
+		}
+		allowedHosts[h] = true
+		return true
+	})
+
+	// Drop only hosts with zero allowed records across all DNSx lines.
+	for h := range allowedHosts {
+		delete(excludedHosts, h)
+	}
+	if len(excludedHosts) > 0 && utils.FileExists(c.F.ConsolidatedSubs) {
+		_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
+			h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(line), "."))
+			return !excludedHosts[h]
+		})
+		syncDBSubdomainsToConsolidated(c)
 	}
 }

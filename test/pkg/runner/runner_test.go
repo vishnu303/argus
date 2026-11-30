@@ -2,11 +2,13 @@ package runner_test
 
 import (
 	"context"
+	"io"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 func getTestCmd() string {
@@ -64,5 +66,30 @@ func TestRunnerOptions(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("unexpected error running %s with options: %v", cmd, err)
+	}
+}
+
+func TestFormatRedactedCmdStr_MasksSecretsAndCapsStdin(t *testing.T) {
+	longStdin := strings.Repeat("https://example.com/path\n", 30)
+	opts := &runner.RunOptions{
+		Stdin: func() io.Reader { return strings.NewReader(longStdin) },
+	}
+	got := runner.FormatRedactedCmdStr("CMD", "github-subdomains", []string{
+		"-t", "ghp_supersecret12345",
+		"-cookie", "session=abcd",
+		"-H", "Authorization: Bearer my-secret-jwt",
+		"-http-proxy", "http://alice:hunter2@proxy.local:8080",
+	}, opts)
+
+	for _, leaked := range []string{"ghp_supersecret12345", "session=abcd", "my-secret-jwt", "hunter2"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("expected secret %q to be redacted in %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "***") || !strings.Contains(got, "xxxxx") {
+		t.Errorf("expected redacted placeholders (*** / xxxxx) in %q", got)
+	}
+	if !strings.Contains(got, "/* truncated */") {
+		t.Errorf("expected stdin preview truncation marker in %q", got)
 	}
 }

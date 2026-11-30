@@ -8,12 +8,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/pkg/update"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/pkg/update"
 )
 
 var (
@@ -25,27 +25,35 @@ var (
 )
 
 // Version and BuildTime are injected at build time via ldflags.
-// See Makefile: -X github.com/vishnu303/chaathan/cli.Version=...
+// See Makefile: -X github.com/vishnu303/argus/cli.Version=...
 var (
 	Version   = "dev"
 	BuildTime = "unknown"
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "chaathan",
-	Short: "Chaathan — pentesting recon framework",
-	Long: `
-   _____ _                 _   _                 
-  / ____| |               | | | |                
- | |    | |__   __ _  __ _| |_| |__   __ _ _ __  
- | |    | '_ \ / _' |/ _' | __| '_ \ / _' | '_ \ 
- | |____| | | | (_| | (_| | |_| | | | (_| | | | |
-  \_____|_| |_|\__,_|\__,_|\__|_| |_|\__,_|_| |_|
+	Use:               "argus",
+	Short:             "Argus — pentesting recon framework",
+	PersistentPreRunE: initializeApp,
+}
 
-  Automated bug bounty recon — 27 tools, 2 workflows, 1 binary.
+func Execute() error {
+	return rootCmd.Execute()
+}
+
+func init() {
+	rootCmd.Long = fmt.Sprintf(`
+     _                        
+    / \   _ __ __ _ _   _ ___ 
+   / _ \ | '__/ _' | | | / __|
+  / ___ \| | | (_| | |_| \__ \
+ /_/   \_\_|  \__, |\__,_|___/
+              |___/           
+
+  Automated bug bounty recon — %d tools, 2 workflows, 1 binary.
 
 Workflows:
-  wildcard  23-step domain recon & vulnerability assessment
+  wildcard  21-step domain recon & vulnerability assessment
   company   3-step org discovery (ASN, root domains, cloud assets)
 
 Key capabilities:
@@ -65,38 +73,48 @@ Modes:
   docker    Tools run inside Docker containers
 
 Getting started:
-  chaathan setup                     Install all tools
-  chaathan wildcard -d target.com    Run full 23-step recon
-  chaathan company -n "Company Inc"  Run company discovery
-  chaathan status                    View scan dashboard
-  chaathan query vulns 1             Query vulnerabilities
-  chaathan report generate 1         Generate report`,
-	PersistentPreRunE: initializeApp,
-}
+  argus setup                     Install all tools
+  argus wildcard -d target.com    Run full 21-step recon
+  argus company -n "Company Inc"  Run company discovery
+  argus status                    View scan dashboard
+  argus query vulns 1             Query vulnerabilities
+  argus report generate 1         Generate report`, len(tools.GetAllTools()))
 
-func Execute() error {
-	return rootCmd.Execute()
-}
-
-func init() {
 	rootCmd.SilenceErrors = true
 	rootCmd.PersistentFlags().StringVarP(&Mode, "mode", "m", "native", "Execution mode: 'native' or 'docker'")
 	rootCmd.PersistentFlags().StringVarP(&OutputDir, "output", "o", "", "Directory to store results")
 	rootCmd.PersistentFlags().BoolVarP(&Verbose, "verbose", "v", false, "Enable verbose logging")
-	rootCmd.PersistentFlags().StringVar(&ConfigPath, "config", "", "Config file path (default: ~/.chaathan/config.yaml)")
+	rootCmd.PersistentFlags().StringVar(&ConfigPath, "config", "", "Config file path (default: ~/.argus/config.yaml)")
+}
+
+func resolveConfigPath() string {
+	if ConfigPath != "" {
+		return ConfigPath
+	}
+	return config.GetDefaultConfigPath()
+}
+
+func isConfigOptionalCmd(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	switch cmd.Name() {
+	case "setup", "version":
+		return true
+	case "reset", "edit", "show", "path":
+		return cmd.Parent() != nil && cmd.Parent().Name() == "config"
+	}
+	return false
 }
 
 func initializeApp(cmd *cobra.Command, args []string) error {
-	// Skip initialization for setup command
-	if cmd.Name() == "setup" {
+	// Skip config/DB init for setup, version, and recovery/inspection config subcommands
+	if isConfigOptionalCmd(cmd) {
 		return nil
 	}
 
 	// Determine config path
-	cfgPath := ConfigPath
-	if cfgPath == "" {
-		cfgPath = config.GetDefaultConfigPath()
-	}
+	cfgPath := resolveConfigPath()
 
 	// Load or create config
 	var err error
@@ -110,15 +128,19 @@ func initializeApp(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Apply config values if not overridden by flags
-	if OutputDir == "" {
+	// Apply config values unless explicitly overridden by CLI flags.
+	if !cmd.Flags().Changed("output") {
 		OutputDir = Cfg.General.OutputDir
 	}
-	if !Verbose && Cfg.General.Verbose {
-		Verbose = true
+	if !cmd.Flags().Changed("verbose") {
+		Verbose = Cfg.General.Verbose
 	}
-	if !cmd.Flags().Changed("mode") && Cfg.General.Mode != "" {
-		Mode = Cfg.General.Mode
+	if !cmd.Flags().Changed("mode") {
+		if Cfg.General.Mode != "" {
+			Mode = Cfg.General.Mode
+		} else {
+			Mode = "native"
+		}
 	}
 
 	// Validate mode
@@ -158,11 +180,11 @@ var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print version information",
 	Run: func(cmd *cobra.Command, args []string) {
-		logger.Box("CHAATHAN "+Version, []string{
+		logger.Box("ARGUS "+Version, []string{
 			fmt.Sprintf("%sPentesting Recon Framework%s", logger.Dim, logger.Reset),
-			fmt.Sprintf("%s%d tools · 23-step wildcard · 3-step company%s", logger.Dim, len(tools.GetAllTools()), logger.Reset),
+			fmt.Sprintf("%s%d tools · 21-step wildcard · 3-step company%s", logger.Dim, len(tools.GetAllTools()), logger.Reset),
 			fmt.Sprintf("%sBuilt: %s%s", logger.Dim, BuildTime, logger.Reset),
-			fmt.Sprintf("%shttps://github.com/vishnu303/chaathan%s", logger.Dim, logger.Reset),
+			fmt.Sprintf("%shttps://github.com/vishnu303/argus%s", logger.Dim, logger.Reset),
 		})
 
 		logger.Info("Checking for updates...")

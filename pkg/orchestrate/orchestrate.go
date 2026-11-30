@@ -11,11 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/notify"
-	"github.com/vishnu303/chaathan/pkg/runner"
-	"github.com/vishnu303/chaathan/pkg/tools"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/notify"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 // Infra bundles the shared infrastructure components constructed by
@@ -38,7 +38,7 @@ func NewInfra(mode string, verbose bool, cfg *config.Config) Infra {
 	maxRetries := 1
 	retryDelay := 3 * time.Second
 	if cfg != nil {
-		if cfg.General.MaxRetries > 0 {
+		if cfg.General.MaxRetries >= 0 {
 			maxRetries = cfg.General.MaxRetries
 		}
 		if cfg.General.RetryDelaySec > 0 {

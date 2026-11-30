@@ -1,7 +1,6 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -9,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/notify"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/notify"
+	"github.com/vishnu303/argus/utils"
 )
 
 // Phase 5 — Fingerprinting (Step 21)
@@ -28,20 +27,23 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.HttpxTechOut)
+	writeEmptyFile(c.F.NucleiWafOut)
+
 	if c.SkipFingerprint {
-		logger.StepHeader("Step 21: Skipping Fingerprinting (--skip-fingerprint)")
+		logger.Skip("Skipping Fingerprinting (--skip-fingerprint)")
 		c.markStepCompleteIfNoFailure("tech_waf_fingerprinting")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	// 1. HTTPX Tech Detection
 	if utils.FileExists(c.F.HttpxLiveHosts) {
-		writeEmptyFile(c.F.HttpxTechOut)
 		logger.ToolStart("HTTPX Tech Detection")
 		if err := runWithSkip(c, "httpx-tech", func(sCtx context.Context) error {
 			return c.Tb.RunHttpxFingerprint(sCtx, c.F.HttpxLiveHosts, c.F.HttpxTechOut)
 		}); err != nil {
 			if err != ErrToolSkipped {
+				c.markStepFailedSafe("tech_waf_fingerprinting", err)
 				logger.ToolFail("HTTPX Tech Detection", err.Error())
 			}
 		}
@@ -49,10 +51,12 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 		logger.ToolSkip("HTTPX Tech Detection", "no live hosts")
 	}
 
+	if c.cancelled() {
+		return flowkit.StepResult{Cancelled: true}
+	}
+
 	// 2. Nuclei WAF Detection
 	if utils.FileExists(c.F.HttpxLiveHosts) {
-		writeEmptyFile(c.F.NucleiWafOut)
-
 		logger.ToolStart("Nuclei WAF Detection")
 
 		// Snapshot known vulnerabilities to avoid duplicate notifications on resume
@@ -65,6 +69,7 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 			if err == ErrToolSkipped {
 				wafSkipped = true
 			} else {
+				c.markStepFailedSafe("tech_waf_fingerprinting", err)
 				logger.ToolFail("Nuclei WAF Detection", err.Error())
 			}
 		}
@@ -177,9 +182,7 @@ func parseTechSummary(filePath string) map[string]int {
 	defer file.Close()
 
 	techCounts := make(map[string]int)
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
+	scanner := utils.NewLargeScanner(file)
 
 	for scanner.Scan() {
 		line := scanner.Text()

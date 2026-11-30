@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 func TestProgressHelpers(t *testing.T) {
@@ -150,4 +150,21 @@ func TestStopSpinnerWithoutRun(t *testing.T) {
 	tracker := progress.NewTracker(1)
 	tracker.StopSpinner()
 	tracker.StopSpinner()
+}
+
+func TestDoubleRunSpinnerAndSkipClearsActive(t *testing.T) {
+	tracker := progress.NewTracker(2)
+	tracker.Start("subfinder")
+	tracker.Skip("subfinder")
+
+	tracker.RunSpinner()
+	tracker.RunSpinner() // must not spawn duplicate spinner or panic on stop
+	tracker.StopSpinner()
+	tracker.StopSpinner()
+	tracker.RunSpinner() // after StopSpinner must be a safe no-op
+
+	installed, skipped, failed := tracker.Stats()
+	if installed != 0 || skipped != 1 || failed != 0 {
+		t.Fatalf("unexpected stats: installed=%d skipped=%d failed=%d", installed, skipped, failed)
+	}
 }

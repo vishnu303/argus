@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // minGoVersion is the minimum required minor version of Go 1.x (e.g. 26 for Go 1.26).
@@ -97,10 +99,9 @@ func ensureSystemGoOnPath() {
 }
 
 // downloadLatestGo fetches the latest Go version string from go.dev, falling back to go1.26.0 on failure.
-func downloadLatestGo(ctx *SetupContext) string {
+func downloadLatestGo(ctx context.Context) string {
 	progress.ItemPending("Checking latest Go version on go.dev...")
-	client := setupHTTPClient(30 * time.Second)
-	resp, err := client.Get("https://go.dev/VERSION?m=text")
+	resp, err := setupHTTPGet(ctx, 30*time.Second, "https://go.dev/VERSION?m=text")
 	if err != nil {
 		progress.ItemInfo("Failed to check go.dev/VERSION (using go1.26.0 as fallback)")
 		return "go1.26.0"
@@ -125,7 +126,7 @@ func downloadLatestGo(ctx *SetupContext) string {
 
 // downloadTarball downloads the Go binary and its sha256 checksum from go.dev, verifies it,
 // and saves the tarball to the destination path.
-func downloadTarball(ctx *SetupContext, version, destPath string) error {
+func downloadTarball(ctx context.Context, version, destPath string) error {
 	arch, err := goArchSuffix()
 	if err != nil {
 		return err
@@ -136,10 +137,8 @@ func downloadTarball(ctx *SetupContext, version, destPath string) error {
 
 	progress.ItemPending(fmt.Sprintf("Downloading Go archive: %s", url))
 
-	client := setupHTTPClient(10 * time.Minute)
-
 	// Fetch checksum first
-	checksumResp, err := client.Get(checksumURL)
+	checksumResp, err := setupHTTPGet(ctx, 10*time.Minute, checksumURL)
 	if err != nil {
 		return fmt.Errorf("failed to fetch Go checksum from %s: %w", checksumURL, err)
 	}
@@ -154,7 +153,7 @@ func downloadTarball(ctx *SetupContext, version, destPath string) error {
 	expectedChecksum := string(checksumBytes)
 
 	// Fetch tarball
-	resp, err := client.Get(url)
+	resp, err := setupHTTPGet(ctx, 10*time.Minute, url)
 	if err != nil {
 		return err
 	}
@@ -265,6 +264,10 @@ func ensureGoPATH() {
 
 // EnsureGoInstalled checks if Go runtime is ready and runs the installer if missing or old.
 func EnsureGoInstalled(ctx *SetupContext) (bool, error) {
+	return ensureGoInstalledWithCtx(setupCtx(ctx), ctx)
+}
+
+func ensureGoInstalledWithCtx(goCtx context.Context, ctx *SetupContext) (bool, error) {
 	if runtime.GOOS != "linux" {
 		return false, fmt.Errorf("automated Go installation is only supported on Linux")
 	}
@@ -284,21 +287,17 @@ func EnsureGoInstalled(ctx *SetupContext) (bool, error) {
 
 	progress.ItemPending("Preparing Go installer...")
 
-	version := downloadLatestGo(ctx)
+	version := downloadLatestGo(goCtx)
 
 	// Create temp folder inside user space to avoid global /tmp pollution or permissions issues
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return false, fmt.Errorf("failed to get user home: %w", err)
-	}
-	tempDir := filepath.Join(home, ".chaathan", "temp")
+	tempDir := filepath.Join(paths.ArgusHome(), "temp")
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		return false, fmt.Errorf("failed to create temp directory: %w", err)
 	}
 	tarPath := filepath.Join(tempDir, "go.tar.gz")
 	defer os.Remove(tarPath)
 
-	if err := downloadTarball(ctx, version, tarPath); err != nil {
+	if err := downloadTarball(goCtx, version, tarPath); err != nil {
 		return false, fmt.Errorf("download Go tarball failed: %w", err)
 	}
 

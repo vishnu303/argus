@@ -3,6 +3,7 @@ package logger
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -100,23 +101,30 @@ func CloseFileLog() {
 	}
 }
 
-var (
-	isTTYOnce sync.Once
-	isTTY     bool
-)
+var stdoutMu sync.Mutex
+
+// StripANSI removes ANSI color/style escape sequences from s.
+func StripANSI(s string) string {
+	return ansiRE.ReplaceAllString(s, "")
+}
+
+// IsStdoutTTY reports whether standard output is attached to an interactive terminal.
+func IsStdoutTTY() bool {
+	return term.IsTerminal(int(os.Stdout.Fd()))
+}
 
 // logWrite writes to stdout and, if a log file is open, to the file with
 // ANSI codes stripped and a [HH:MM:SS] timestamp prefixed to each non-empty line.
 func logWrite(w io.Writer, s string) {
-	isTTYOnce.Do(func() {
-		isTTY = term.IsTerminal(int(os.Stdout.Fd()))
-	})
+	tty := IsStdoutTTY()
 
 	out := s
-	if w == os.Stdout && !isTTY {
-		out = ansiRE.ReplaceAllString(s, "")
+	if w == os.Stdout && !tty {
+		out = StripANSI(s)
 	}
+	stdoutMu.Lock()
 	fmt.Fprint(w, out)
+	stdoutMu.Unlock()
 
 	// Cheap check first: skip the file-log rendering work entirely when no
 	// log file is active (the common case for non-scan commands).
@@ -147,7 +155,7 @@ func WriteLogHeader(domain string, scanID int64, logFilePath string) {
 		return
 	}
 	now := time.Now().Format(time.RFC3339)
-	fmt.Fprintf(logFile, "=== Chaathan Wildcard Scan Log ===\n")
+	fmt.Fprintf(logFile, "=== Argus Wildcard Scan Log ===\n")
 	fmt.Fprintf(logFile, "Domain:   %s\n", domain)
 	if scanID > 0 {
 		fmt.Fprintf(logFile, "Scan ID:  %d\n", scanID)
@@ -183,22 +191,21 @@ func LogToolFailure(tool, command, stderr string, exitErr error) {
 	}
 	ts := time.Now().Format("15:04:05")
 	fmt.Fprintf(logFile, "[%s] TOOL ERROR: %s\n", ts, tool)
-	fmt.Fprintf(logFile, "[%s]   Command: %s\n", ts, command)
+	fmt.Fprintf(logFile, "[%s]   Command: %s\n", ts, StripANSI(command))
 	if exitErr != nil {
-		fmt.Fprintf(logFile, "[%s]   Exit:    %v\n", ts, exitErr)
+		fmt.Fprintf(logFile, "[%s]   Exit:    %s\n", ts, StripANSI(exitErr.Error()))
 	}
 	if stderr != "" {
-		lines := strings.Split(strings.TrimSpace(stderr), "\n")
+		rawLines := strings.Split(strings.TrimSpace(StripANSI(stderr)), "\n")
 
-		// Optional: strip nuclei stats logs from stderr
-		if strings.Contains(strings.ToLower(tool), "nuclei") {
-			var filtered []string
-			for _, line := range lines {
-				if !strings.Contains(line, `{"duration":`) {
-					filtered = append(filtered, line)
-				}
+		// Strip nuclei stats logs from stderr and avoid empty-only noise after ANSI strip.
+		var lines []string
+		isNuclei := strings.Contains(strings.ToLower(tool), "nuclei")
+		for _, line := range rawLines {
+			if isNuclei && strings.Contains(line, `{"duration":`) {
+				continue
 			}
-			lines = filtered
+			lines = append(lines, line)
 		}
 
 		totalLines := len(lines)
@@ -410,14 +417,20 @@ func PhaseBanner(num int, name string, stepRange string, elapsed time.Duration) 
 // No emojis are used here — emoji terminal widths vary across fonts and
 // caused right-edge misalignment in the previous design.
 func ScanHeader(scanType string, target string, scanID int64) {
-	logWrite(os.Stdout, "\n")
-	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
-	renderBoxLine(fmt.Sprintf("%sCHAATHAN%s · %s%s SCAN%s", Dim, Reset, White+Bold, strings.ToUpper(scanType), Reset))
-	renderBoxLine(fmt.Sprintf("%sTarget%s    %s%s%s", Dim, Reset, BrightCyan+Bold, target, Reset))
-	if scanID > 0 {
-		renderBoxLine(fmt.Sprintf("%sScan ID%s   %s%d%s", Dim, Reset, White, scanID, Reset))
+	lines := []string{
+		fmt.Sprintf("%sARGUS%s · %s%s SCAN%s", Dim, Reset, White+Bold, strings.ToUpper(scanType), Reset),
+		fmt.Sprintf("%sTarget%s    %s%s%s", Dim, Reset, BrightCyan+Bold, target, Reset),
 	}
-	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
+	if scanID > 0 {
+		lines = append(lines, fmt.Sprintf("%sScan ID%s   %s%d%s", Dim, Reset, White, scanID, Reset))
+	}
+	width := boxWidthFor(lines)
+	logWrite(os.Stdout, "\n")
+	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
+	for _, l := range lines {
+		renderBoxLineWithWidth(l, width)
+	}
+	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
 	logWrite(os.Stdout, "\n")
 }
 
@@ -500,24 +513,35 @@ func ScanSummary(status string, target string, scanID int64, duration time.Durat
 		statusColor = BrightRed
 	}
 
-	logWrite(os.Stdout, "\n")
-	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
-	renderBoxLine(fmt.Sprintf("%s%s %s SCAN%s", statusColor+Bold, statusIcon, strings.ToUpper(status), Reset))
-	renderBoxLine(fmt.Sprintf("%s%s%s · Scan #%d · %s%s%s", White+Bold, target, Reset, scanID, BrightCyan, FmtDuration(duration), Reset))
-
-	if len(stats) > 0 {
-		renderBoxLine(fmt.Sprintf("%s%s%s", Dim, strings.Repeat("─", boxInnerWidth-3), Reset))
-		for _, stat := range stats {
-			valueColor := BrightCyan + Bold
-			if strings.HasPrefix(stat.Label, "Vuln (") {
-				sev := strings.TrimSuffix(strings.TrimPrefix(stat.Label, "Vuln ("), ")")
-				valueColor = sevDotColor(sev) + Bold
-			}
-			renderBoxLine(fmt.Sprintf("%s%s%s %s%s%s", Dim, padRight(stat.Label, 14), Reset, valueColor, stat.Value, Reset))
+	headerLines := []string{
+		fmt.Sprintf("%s%s %s SCAN%s", statusColor+Bold, statusIcon, strings.ToUpper(status), Reset),
+		fmt.Sprintf("%s%s%s · Scan #%d · %s%s%s", White+Bold, target, Reset, scanID, BrightCyan, FmtDuration(duration), Reset),
+	}
+	statLines := make([]string, 0, len(stats))
+	for _, stat := range stats {
+		valueColor := BrightCyan + Bold
+		if strings.HasPrefix(stat.Label, "Vuln (") {
+			sev := strings.TrimSuffix(strings.TrimPrefix(stat.Label, "Vuln ("), ")")
+			valueColor = sevDotColor(sev) + Bold
 		}
+		statLines = append(statLines, fmt.Sprintf("%s%s%s %s%s%s", Dim, padRight(stat.Label, 14), Reset, valueColor, stat.Value, Reset))
 	}
 
-	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
+	allLines := append(append([]string{}, headerLines...), statLines...)
+	width := boxWidthFor(allLines)
+
+	logWrite(os.Stdout, "\n")
+	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
+	for _, l := range headerLines {
+		renderBoxLineWithWidth(l, width)
+	}
+	if len(statLines) > 0 {
+		renderBoxLineWithWidth(fmt.Sprintf("%s%s%s", Dim, strings.Repeat("─", width-3), Reset), width)
+		for _, l := range statLines {
+			renderBoxLineWithWidth(l, width)
+		}
+	}
+	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
 }
 
 // NextSteps prints styled next step hints
@@ -538,10 +562,18 @@ func NextSteps(hints []string) {
 // (ScanHeader, ScanSummary, Box). Matches the ─ run in box borders.
 const boxInnerWidth = 48
 
-// renderBoxLine writes one aligned box content line. Padding is computed
-// from the visible width only, so content may carry ANSI colors safely.
-func renderBoxLine(content string) {
-	pad := boxInnerWidth - 3 - visibleLen(content)
+func boxWidthFor(lines []string) int {
+	width := boxInnerWidth
+	for _, l := range lines {
+		if need := visibleLen(l) + 3; need > width {
+			width = need
+		}
+	}
+	return width
+}
+
+func renderBoxLineWithWidth(content string, innerWidth int) {
+	pad := innerWidth - 3 - visibleLen(content)
 	if pad < 0 {
 		pad = 0
 	}
@@ -549,18 +581,23 @@ func renderBoxLine(content string) {
 		Cyan+Bold, Reset, content, strings.Repeat(" ", pad), Cyan+Bold, Reset))
 }
 
-// Box prints a generic fixed-width box with an optional bold title line
-// followed by content lines. Lines may contain ANSI colors.
+// Box prints a generic box with an optional bold title line
+// followed by content lines. Lines may contain ANSI colors and expand the frame
+// cleanly if any line exceeds boxInnerWidth-3.
 func Box(title string, lines []string) {
-	logWrite(os.Stdout, "\n")
-	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
+	allLines := make([]string, 0, len(lines)+1)
 	if title != "" {
-		renderBoxLine(fmt.Sprintf("%s%s%s", White+Bold, title, Reset))
+		allLines = append(allLines, fmt.Sprintf("%s%s%s", White+Bold, title, Reset))
 	}
-	for _, l := range lines {
-		renderBoxLine(l)
+	allLines = append(allLines, lines...)
+	width := boxWidthFor(allLines)
+
+	logWrite(os.Stdout, "\n")
+	logWrite(os.Stdout, fmt.Sprintf("  %s╭%s╮%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
+	for _, l := range allLines {
+		renderBoxLineWithWidth(l, width)
 	}
-	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", boxInnerWidth), Reset))
+	logWrite(os.Stdout, fmt.Sprintf("  %s╰%s╯%s\n", Cyan+Bold, strings.Repeat("─", width), Reset))
 	logWrite(os.Stdout, "\n")
 }
 
@@ -570,22 +607,23 @@ func Bar(pct float64, width int) string {
 	if width <= 0 {
 		width = 10
 	}
-	if pct < 0 {
+	if math.IsNaN(pct) || pct < 0 {
 		pct = 0
 	}
 	if pct > 100 {
 		pct = 100
 	}
 	filled := int(pct / 100 * float64(width))
+	if filled < 0 {
+		filled = 0
+	}
 	if filled > width {
 		filled = width
 	}
 	return BrightGreen + strings.Repeat("▰", filled) + Dim + strings.Repeat("▱", width-filled) + Reset
 }
 
-// TableHeader writes a dim uppercase column-header row plus a matching
-// dash-underline row to w (typically a *tabwriter.Writer).
-func TableHeader(w io.Writer, cols ...string) {
+func formatTableHeaderLines(cols ...string) (string, string) {
 	upper := make([]string, len(cols))
 	dashes := make([]string, len(cols))
 	for i, c := range cols {
@@ -596,8 +634,23 @@ func TableHeader(w io.Writer, cols ...string) {
 		}
 		dashes[i] = strings.Repeat("─", n)
 	}
-	fmt.Fprintf(w, "%s%s%s\n", Dim, strings.Join(upper, "\t"), Reset)
-	fmt.Fprintf(w, "%s%s%s\n", Dim, strings.Join(dashes, "\t"), Reset)
+	return strings.Join(upper, "\t"), strings.Join(dashes, "\t")
+}
+
+// TableHeader writes a dim uppercase column-header row plus a matching
+// dash-underline row to w (typically a *tabwriter.Writer).
+func TableHeader(w io.Writer, cols ...string) {
+	head, dash := formatTableHeaderLines(cols...)
+	fmt.Fprintf(w, "%s%s%s\n", Dim, head, Reset)
+	fmt.Fprintf(w, "%s%s%s\n", Dim, dash, Reset)
+}
+
+// TableHeaderPlain writes an unstyled uppercase column-header row plus a matching
+// dash-underline row to w (for non-TTY pipes and -o file exports).
+func TableHeaderPlain(w io.Writer, cols ...string) {
+	head, dash := formatTableHeaderLines(cols...)
+	fmt.Fprintln(w, head)
+	fmt.Fprintln(w, dash)
 }
 
 // TableRow writes a single tab-separated row to w.
@@ -651,6 +704,9 @@ func stepPct(current, total int) int {
 }
 
 func fmtElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
 	d = d.Round(time.Second)
 	m := int(d.Minutes())
 	s := int(d.Seconds()) % 60
@@ -662,6 +718,9 @@ func fmtElapsed(d time.Duration) string {
 
 // FmtDuration formats a duration into a readable string (e.g. 1h02m03s, 2m05s, 5s).
 func FmtDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
 	d = d.Round(time.Second)
 	h := int(d.Hours())
 	m := int(d.Minutes()) % 60

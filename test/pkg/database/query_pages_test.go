@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 func setupQueryPagesTestDB(t *testing.T) (int64, func()) {
@@ -200,5 +200,58 @@ func TestQueryROIPageMatchesGetRankedURLs(t *testing.T) {
 	}
 	if liveTotal != 5 || len(gotLive) != 2 {
 		t.Fatalf("expected liveTotal=5 and len=2, got liveTotal=%d len=%d", liveTotal, len(gotLive))
+	}
+}
+
+func TestBuildVulnsSpec_CommaSeverityAndJsluiceROI(t *testing.T) {
+	scanID, cleanup := setupQueryPagesTestDB(t)
+	defer cleanup()
+
+	if err := database.AddSubdomains(scanID, []string{"api.example.com"}, "subfinder"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpdateSubdomainsLiveBulk(scanID, []string{"api.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sev := range []string{"critical", "high", "low"} {
+		if err := database.AddVulnerability(scanID, database.VulnRecord{
+			Host:       "api.example.com",
+			URL:        "https://api.example.com/" + sev,
+			TemplateID: "tpl-" + sev,
+			Name:       "Bug " + sev,
+			Severity:   sev,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, total, err := database.QueryVulnerabilitiesPage(scanID, true, "critical, high", "", 20, 0)
+	if err != nil {
+		t.Fatalf("QueryVulnerabilitiesPage comma severity: %v", err)
+	}
+	if total != 2 || len(got) != 2 {
+		t.Fatalf("expected 2 critical/high vulns, got total=%d rows=%+v", total, got)
+	}
+
+	if err := database.AddURL(scanID, database.URLRecord{
+		RawURL:     "https://api.example.com/v1/orders",
+		StatusCode: 200,
+		Source:     "httpx",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AddEndpoints(scanID, []database.Endpoint{
+		{URL: "https://api.example.com/v1/orders", Method: "GET", Source: "jsluice"},
+		{URL: "https://api.example.com/v1/users", Method: "POST", Source: "jsluice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rois, roiTotal, err := database.QueryROIPage(scanID, true, "", 10, 0)
+	if err != nil || roiTotal != 1 {
+		t.Fatalf("QueryROIPage jsluice ROI: total=%d err=%v", roiTotal, err)
+	}
+	if rois[0].LinkFinderCount != 2 {
+		t.Errorf("expected jsluice endpoints counted in LinkFinderCount=2, got %d", rois[0].LinkFinderCount)
 	}
 }

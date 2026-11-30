@@ -1,13 +1,14 @@
 package setup_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/setup"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/setup"
 )
 
 func TestSetupContextHelpers(t *testing.T) {
@@ -28,7 +29,7 @@ func TestSetupContextHelpers(t *testing.T) {
 }
 
 func TestSetupLogger(t *testing.T) {
-	t.Setenv("CHAATHAN_HOME", t.TempDir())
+	t.Setenv("ARGUS_HOME", t.TempDir())
 	paths.ResetForTest()
 	defer paths.ResetForTest()
 
@@ -81,5 +82,22 @@ func TestResolveGOPATH(t *testing.T) {
 	}
 	if got != custom {
 		t.Errorf("ResolveGOPATH() = %q, want %q", got, custom)
+	}
+}
+
+func TestInstallGoToolsSection_StopsOnCancelledContext(t *testing.T) {
+	emptyDir := t.TempDir()
+	t.Setenv("PATH", emptyDir)
+	t.Setenv("GOPATH", emptyDir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	installed, skipped, failed := setup.InstallGoToolsSection(&setup.SetupContext{
+		Context: ctx,
+		Config:  setup.RunConfig{Verbose: true},
+	})
+	if installed != 0 || skipped != 0 || failed != 1 {
+		t.Errorf("InstallGoToolsSection cancelled = (%d, %d, %d), want (0, 0, 1)", installed, skipped, failed)
 	}
 }
