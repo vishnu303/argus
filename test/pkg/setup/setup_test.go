@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/setup"
@@ -99,5 +101,38 @@ func TestInstallGoToolsSection_StopsOnCancelledContext(t *testing.T) {
 	})
 	if installed != 0 || skipped != 0 || failed != 1 {
 		t.Errorf("InstallGoToolsSection cancelled = (%d, %d, %d), want (0, 0, 1)", installed, skipped, failed)
+	}
+}
+
+func TestRunCommandWithTimeout_KillsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process group termination test requires POSIX shell")
+	}
+
+	t.Setenv("ARGUS_HOME", t.TempDir())
+	paths.ResetForTest()
+	defer paths.ResetForTest()
+
+	logger, err := setup.NewSetupLogger()
+	if err != nil {
+		t.Fatalf("NewSetupLogger: %v", err)
+	}
+	defer logger.Close()
+
+	ctx := &setup.SetupContext{
+		Context: context.Background(),
+		Config:  setup.RunConfig{Verbose: false},
+		Logger:  logger,
+	}
+
+	start := time.Now()
+	cmdErr := ctx.RunCommandWithTimeout(150*time.Millisecond, "pgid-timeout-test", "sh", "-c", "sleep 30 & wait")
+	elapsed := time.Since(start)
+
+	if cmdErr == nil {
+		t.Fatal("expected timeout error from RunCommandWithTimeout")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("RunCommandWithTimeout waited too long for child process group: %v", elapsed)
 	}
 }

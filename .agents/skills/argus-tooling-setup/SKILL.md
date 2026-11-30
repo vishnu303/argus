@@ -32,8 +32,8 @@ All external tools configured in the application are cataloged in the static reg
 ## Setup Execution Engine Rules
 
 All installers within `pkg/setup/` (e.g., `go_tools.go`, `python_tools.go`, `massdns.go`) must obey these execution standards:
-1. **Piped Output Wrappers:** Run command executions inside setup routines via `SetupContext.RunCommand` or `SetupContext.RunCommandInDir`. These helpers automatically capture standard output/error, writing them to `~/.argus/setup.log`.
-2. **Never hardcode paths:** Install Go tools via `go install <url>@latest`, letting Go resolve path environments. Install Python utilities via custom cloned directories or pip installations matching config paths.
+1. **Piped Output Wrappers:** Run command executions inside setup routines via `SetupContext.RunCommand`, `SetupContext.RunCommandInDir`, or their `*WithTimeout` variants (all enforce PGID isolation and process-group kill on timeout/cancel). These helpers automatically capture standard output/error, writing them to `~/.argus/logs/setup_<timestamp>.log`.
+2. **Never hardcode paths:** Install Go tools via `go install <url>@latest`, letting Go resolve path environments. Install Python utilities via custom cloned directories or pip installations matching config paths. SecLists installs into `~/.argus/seclists` via atomic staging (streaming GitHub archive tarball with idle-stall detection and retries, falling back to hardened shallow `git clone` with a 30-minute timeout).
 3. **Prerequisite Checkers:** System utilities (such as Python pip, git, make, gcc compiler tools) must be checked in `prereqs.go` before beginning binary compilations.
 4. **Go Runtime Provisioning:** If the host Go version is missing or older than 1.26, the setup package automatically installs Go to `~/.local/go` (no `sudo` required), validates the download archive using its official SHA256 checksum file, and registers the local path. The setup process returns a non-zero exit code on terminal failures.
 
