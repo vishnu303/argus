@@ -103,6 +103,9 @@ func UpsertHostMetadata(scanID int64, meta HostMetadata) error {
 		meta.HasSessionCookie,
 		meta.HasDangerousMethods,
 	)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }
 
@@ -176,6 +179,7 @@ func UpsertHostMetadataBatch(scanID int64, items []HostMetadata) (int, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	bumpDataVersion()
 	return count, nil
 }
 
@@ -234,6 +238,9 @@ func UpsertURLMetadata(scanID int64, meta URLMetadata) error {
 		meta.HiddenInputCount,
 		meta.ParamCount,
 	)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }
 

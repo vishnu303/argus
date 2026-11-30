@@ -20,8 +20,8 @@ func TestGatherJSURLs_IncludesFfuf(t *testing.T) {
 	katanaFile := filepath.Join(tmpDir, "katana.txt")
 	katanaLines := []string{
 		"http://example.com/static/app.js",
-		"http://example.com/vendor/jquery.min.js", // vendor lib -> filtered
-		"http://example.com/index.html",           // not JS -> filtered
+		"http://example.com/vendor/jquery.min.js",    // vendor lib -> filtered
+		"http://example.com/index.html",              // not JS -> filtered
 		"http://example.com/assets/main.js [script]", // gospider-style tagged line
 	}
 	if err := os.WriteFile(katanaFile, []byte(strings.Join(katanaLines, "\n")+"\n"), 0644); err != nil {
@@ -44,8 +44,8 @@ func TestGatherJSURLs_IncludesFfuf(t *testing.T) {
 	got := wildcard_flow.GatherJSURLs(c)
 
 	want := map[string]bool{
-		"http://example.com/static/app.js":     false,
-		"http://example.com/assets/main.js":    false,
+		"http://example.com/static/app.js":        false,
+		"http://example.com/assets/main.js":       false,
 		"http://example.com/discovered/bundle.js": false,
 	}
 	if len(got) != len(want) {

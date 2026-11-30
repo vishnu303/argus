@@ -30,7 +30,11 @@ func AddSubdomains(scanID int64, domains []string, source string) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 // PurgeUnconsolidatedSubdomains deletes any subdomains for scanID that are not present in validDomains.
@@ -44,6 +48,7 @@ func PurgeUnconsolidatedSubdomains(scanID int64, validDomains []string) (int64, 
 			return 0, err
 		}
 		rows, _ := res.RowsAffected()
+		bumpDataVersion()
 		return rows, nil
 	}
 
@@ -86,6 +91,7 @@ func PurgeUnconsolidatedSubdomains(scanID int64, validDomains []string) (int64, 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	bumpDataVersion()
 	return rowsAffected, nil
 }
 
@@ -98,6 +104,9 @@ func UpdateSubdomainLive(scanID int64, domain string, isLive bool, ipAddress str
 		`UPDATE subdomains SET is_live = ?, ip_address = ? WHERE scan_id = ? AND domain = ?`,
 		isLive, ipAddress, scanID, domain,
 	)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }
 
@@ -128,7 +137,11 @@ func UpdateSubdomainsLiveBulk(scanID int64, domains []string) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 func GetSubdomains(scanID int64) ([]Subdomain, error) {

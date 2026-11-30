@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -8,7 +11,31 @@ import (
 	"github.com/vishnu303/chaathan/pkg/database"
 )
 
-// QueryConsole state and components structure
+type countCacheEntry struct {
+	valid      bool
+	scanID     int64
+	dataVer    uint64
+	liveOnly   bool
+	severity   string
+	filterText string
+	total      int
+}
+
+type sortOption struct {
+	mode  string
+	label string
+}
+
+var tabSortOptions = [6][]sortOption{
+	{{mode: "", label: "Domain"}, {mode: "live", label: "Live"}, {mode: "source", label: "Source"}},
+	{{mode: "", label: "Host"}, {mode: "port", label: "Port"}, {mode: "service", label: "Service"}},
+	{{mode: "", label: "Severity"}, {mode: "host", label: "Host"}, {mode: "name", label: "Name"}},
+	{{mode: "", label: "URL"}, {mode: "status", label: "Status"}, {mode: "source", label: "Source"}},
+	{{mode: "", label: "URL"}, {mode: "method", label: "Method"}, {mode: "source", label: "Source"}},
+	{{mode: "", label: "ROI"}, {mode: "score", label: "Score"}, {mode: "status", label: "Status"}},
+}
+
+// QueryConsole state and components structure.
 type QueryConsole struct {
 	App         *tview.Application
 	Pages       *tview.Pages
@@ -27,17 +54,23 @@ type QueryConsole struct {
 	vulnSeverityFilter string
 	currentPage        [6]int
 	pageSize           int
-	liveSubdomains     map[string]bool
+	sortModes          [6]string
 
-	// Master raw data loaded from database
-	subdomains []database.Subdomain
-	ports      []database.Port
-	vulns      []database.Vulnerability
-	urls       []database.URL
-	endpoints  []database.Endpoint
-	roi        []database.URLROI
+	// Active page slices (bounded to <= pageSize rows for low-RAM operation).
+	pageSubdomains []database.Subdomain
+	pagePorts      []database.Port
+	pageVulns      []database.Vulnerability
+	pageURLs       []database.URL
+	pageEndpoints  []database.Endpoint
+	pageROI        []database.URLROI
 
-	// Total counts before truncation
+	// Pagination cursors and cached filtered row counts per tab.
+	pageCursors        [6]database.PageCursorPair
+	pendingCursor      *database.PageCursor
+	countCache         [6]countCacheEntry
+	filteredTotalCount [6]int
+
+	// Total unfiltered counts for category tab badges.
 	subdomainsTotalCount int
 	portsTotalCount      int
 	vulnsTotalCount      int
@@ -45,27 +78,43 @@ type QueryConsole struct {
 	endpointsTotalCount  int
 	roiTotalCount        int
 
-	// Cache for technology strings
-	techCache map[string]string
-
-	// Debounce timer for filtering
+	// Debounce timer for filtering.
 	filterTimer *time.Timer
 
-	// Filtered data displayed in current tables
-	filteredSubdomains []database.Subdomain
-	filteredPorts      []database.Port
-	filteredVulns      []database.Vulnerability
-	filteredURLs       []database.URL
-	filteredEndpoints  []database.Endpoint
-	filteredROI        []database.URLROI
+	// Async query cancellation tracking.
+	queryMu     sync.Mutex
+	queryCancel context.CancelFunc
+	querySeq    uint64
 
-	// Reference list of loaded scans
+	// Reference list of loaded scans.
 	scans []database.Scan
+
+	// Hitboxes [startX, endX) for clickable category tabs.
+	tabBounds [6][2]int
+
+	// Clipboard copy hooks, OSC 52 buffer, and status notification state.
+	copyFunc     func(text string) error
+	timerMu      sync.Mutex
+	statusTimer  *time.Timer
+	statusSeq    uint64
+	oscMu        sync.Mutex
+	screen       tcell.Screen
+	pendingOSC52 string
+	appRunning   atomic.Bool
 }
 
-// StartQueryConsole launches the interactive TUI console
+// StartQueryConsole launches the interactive TUI console with the default page size (100).
 func StartQueryConsole(presetScanID int64) error {
-	// Configure global transparent theme with Catppuccin color borders
+	return StartQueryConsoleWithOptions(presetScanID, 100)
+}
+
+// StartQueryConsoleWithOptions launches the interactive TUI console with an explicit page size.
+func StartQueryConsoleWithOptions(presetScanID int64, pageSize int) error {
+	if pageSize <= 0 {
+		pageSize = 100
+	}
+
+	// Configure global transparent theme with Catppuccin color borders.
 	tview.Styles.PrimitiveBackgroundColor = tcell.ColorDefault
 	tview.Styles.ContrastBackgroundColor = tcell.ColorDefault
 	tview.Styles.MoreContrastBackgroundColor = tcell.ColorDefault
@@ -78,7 +127,7 @@ func StartQueryConsole(presetScanID int64) error {
 		ActiveTab:    0,
 		ScanID:       presetScanID,
 		showLiveOnly: true,
-		pageSize:     100,
+		pageSize:     pageSize,
 	}
 
 	q.initViews()
@@ -90,10 +139,21 @@ func StartQueryConsole(presetScanID int64) error {
 
 	q.updateBorderColors()
 
-	if err := q.App.SetRoot(q.buildRootLayout(), true).EnableMouse(true).Run(); err != nil {
-		return err
-	}
-	return nil
-}
+	q.App.SetAfterDrawFunc(func(screen tcell.Screen) {
+		q.oscMu.Lock()
+		q.screen = screen
+		pending := q.pendingOSC52
+		q.pendingOSC52 = ""
+		q.oscMu.Unlock()
+		if pending != "" && screen != nil {
+			screen.SetClipboard([]byte(pending))
+		}
+	})
 
-// initViews initializes TUI layout components
+	q.appRunning.Store(true)
+	err := q.App.SetRoot(q.buildRootLayout(), true).EnableMouse(true).Run()
+	q.appRunning.Store(false)
+	q.cancelActiveQuery()
+	q.stopTimers()
+	return err
+}

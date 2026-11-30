@@ -29,13 +29,13 @@ chaathan-flow/
 │   ├── company_flow/          3-step company recon workflow
 │   ├── flowkit/               Shared generic step-execution contract (StepResult/StepFunc/ExecuteStep)
 │   ├── orchestrate/           Signal handling, infra bootstrap (runner/toolbox/notifier)
-│   ├── database/              SQLite persistence split per entity (scans/subdomains/urls/vulns/ports/endpoints/gfmatches/roi/metadata/status/records)
+│   ├── database/              SQLite persistence split per entity (scans/subdomains/urls/vulns/ports/endpoints/gfmatches/roi/query_pages/metadata/status/records)
 │   ├── ingest/                Tool-output parsing (parser.go) separated from DB persistence (persist.go)
 │   ├── report/                Report assembly and multi-format export
 │   ├── scan/                  Scan state, resume, step definitions
 │   ├── setup/                 External tool installation and verification
 │   ├── tools/                 Tool registry and wrappers, split by category (recon/http/js/fuzzing/vuln) + names.go constants
-│   ├── tui/                   Bubble Tea dashboard and query console (query_data/query_layout/query_render)
+│   ├── tui/                   Bubble Tea dashboard and query console (query_console/query_data/query_layout/query_render/clipboard)
 │   ├── proxy_scraping/        Automated proxy scraping and IP rotation (mubeng)
 │   ├── runner/                External command execution, retry, docker mode
 │   ├── config/                YAML config loading and defaults

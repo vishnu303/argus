@@ -3,9 +3,12 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"net"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -15,6 +18,38 @@ import (
 
 // DB is the global database connection
 var DB *sql.DB
+
+// dataVersion is incremented on scan data mutations and DB lifecycle transitions
+// so per-connection temp caches automatically refresh without manual invalidation.
+var dataVersion atomic.Uint64
+
+func bumpDataVersion() {
+	dataVersion.Add(1)
+}
+
+// CurrentDataVersion returns the monotonic mutation counter used for cache validation.
+func CurrentDataVersion() uint64 {
+	return dataVersion.Load()
+}
+
+// NormalizeHostKey normalizes a host, host:port, or URL string to a lowercase hostname/IP.
+func NormalizeHostKey(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, "://") {
+		if parsed, err := neturl.Parse(host); err == nil {
+			host = parsed.Hostname()
+		}
+	}
+	if strings.Contains(host, ":") {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	return strings.TrimSpace(host)
+}
 
 // ErrDBNotInitialized is returned when a database operation is attempted but the database has not been initialized.
 var ErrDBNotInitialized = fmt.Errorf("database not initialized")
@@ -125,6 +160,7 @@ func Initialize(dbPath string) error {
 
 	// Best-effort database file permissions Chmod to 0600
 	_ = os.Chmod(dbPath, 0600)
+	bumpDataVersion()
 
 	return nil
 }
@@ -159,6 +195,7 @@ func createTables() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		scan_id INTEGER NOT NULL,
 		host TEXT NOT NULL,
+		norm_host TEXT,
 		port INTEGER NOT NULL,
 		protocol TEXT DEFAULT 'tcp',
 		service TEXT,
@@ -229,6 +266,7 @@ func createTables() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		scan_id INTEGER NOT NULL,
 		host TEXT NOT NULL,
+		norm_host TEXT,
 		url TEXT,
 		template_id TEXT,
 		name TEXT NOT NULL,
@@ -245,6 +283,7 @@ func createTables() error {
 		scan_id INTEGER NOT NULL,
 		url TEXT NOT NULL,
 		host TEXT,
+		norm_host TEXT,
 		method TEXT,
 		source TEXT,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -288,17 +327,108 @@ func createTables() error {
 
 // migrateSchema applies incremental schema changes for existing databases.
 func migrateSchema() error {
-	// Add confirmed column to gf_matches (added in JS Deep Analysis upgrade).
-	// ALTER TABLE ADD COLUMN is idempotent-safe: ignore "duplicate column" errors.
-	_, err := DB.Exec(`ALTER TABLE gf_matches ADD COLUMN confirmed TEXT NOT NULL DEFAULT 'unverified'`)
-	if err != nil && !strings.Contains(err.Error(), "duplicate column") {
+	alters := []string{
+		`ALTER TABLE gf_matches ADD COLUMN confirmed TEXT NOT NULL DEFAULT 'unverified'`,
+		`ALTER TABLE ports ADD COLUMN norm_host TEXT`,
+		`ALTER TABLE vulnerabilities ADD COLUMN norm_host TEXT`,
+		`ALTER TABLE endpoints ADD COLUMN norm_host TEXT`,
+	}
+	for _, stmt := range alters {
+		if _, err := DB.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+
+	if err := backfillNormalizedHosts(); err != nil {
 		return err
+	}
+
+	postMigrationIndexes := `
+	CREATE INDEX IF NOT EXISTS idx_ports_scan_norm_host ON ports(scan_id, norm_host);
+	CREATE INDEX IF NOT EXISTS idx_vulns_scan_norm_host ON vulnerabilities(scan_id, norm_host);
+	CREATE INDEX IF NOT EXISTS idx_vulns_scan_sev_id ON vulnerabilities(scan_id, severity, id);
+	CREATE INDEX IF NOT EXISTS idx_endpoints_scan_norm_host ON endpoints(scan_id, norm_host);
+	`
+	_, err := DB.Exec(postMigrationIndexes)
+	return err
+}
+
+func backfillNormalizedHosts() error {
+	if _, err := DB.Exec(`UPDATE ports SET norm_host = LOWER(TRIM(host)) WHERE norm_host IS NULL`); err != nil {
+		return err
+	}
+	if _, err := DB.Exec(`UPDATE endpoints SET norm_host = LOWER(TRIM(IFNULL(host, ''))) WHERE norm_host IS NULL`); err != nil {
+		return err
+	}
+	return backfillVulnNormalizedHosts()
+}
+
+type vulnIDHost struct {
+	id   int64
+	host string
+}
+
+func backfillVulnNormalizedHosts() error {
+	const chunkSize = 2000
+	var lastID int64
+	for {
+		rows, err := DB.Query(`SELECT id, host FROM vulnerabilities WHERE norm_host IS NULL AND id > ? ORDER BY id LIMIT ?`, lastID, chunkSize)
+		if err != nil {
+			return err
+		}
+		var batch []vulnIDHost
+		for rows.Next() {
+			var ih vulnIDHost
+			if err := rows.Scan(&ih.id, &ih.host); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			batch = append(batch, ih)
+			lastID = ih.id
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		if len(batch) == 0 {
+			break
+		}
+		if err := applyVulnNormHostBatch(batch); err != nil {
+			return err
+		}
+		if len(batch) < chunkSize {
+			break
+		}
 	}
 	return nil
 }
 
+func applyVulnNormHostBatch(batch []vulnIDHost) error {
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`UPDATE vulnerabilities SET norm_host = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, ih := range batch {
+		if _, err := stmt.Exec(NormalizeHostKey(ih.host), ih.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // Close closes the database connection
 func Close() error {
+	bumpDataVersion()
 	if DB != nil {
 		return DB.Close()
 	}

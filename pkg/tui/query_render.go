@@ -1,15 +1,45 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
+	"github.com/vishnu303/chaathan/pkg/database"
 )
 
-// renderTabTable delegates rendering logic to specific tab helpers
+func tabBaseTitle(tabIndex int) string {
+	titles := [6]string{
+		"SUBDOMAINS FINDINGS",
+		"OPEN PORTS",
+		"DISCOVERED VULNERABILITIES",
+		"CRAWLED URLS",
+		"API ENDPOINTS",
+		"TESTING ROI TARGETS",
+	}
+	if tabIndex < 0 || tabIndex >= len(titles) {
+		return "FINDINGS"
+	}
+	return titles[tabIndex]
+}
+
+func (q *QueryConsole) renderLoadingState(tabIndex int) {
+	table := q.Tables[tabIndex]
+	if table == nil {
+		return
+	}
+	table.Clear()
+	table.SetTitle(fmt.Sprintf(" %s (Loading...) ", tabBaseTitle(tabIndex)))
+	table.SetCell(0, 0, tview.NewTableCell(" Loading results...").SetTextColor(tcell.GetColor(ColorYellow)).SetSelectable(false))
+}
+
+// renderTabTable delegates rendering logic to specific tab helpers.
 func (q *QueryConsole) renderTabTable(tabIdx int, table *tview.Table, filter string, start, end, count, totalPages int) {
 	switch tabIdx {
 	case 0:
@@ -27,7 +57,7 @@ func (q *QueryConsole) renderTabTable(tabIdx int, table *tview.Table, filter str
 	}
 }
 
-// formatTitle returns a structured standard title for findings tables
+// formatTitle returns a structured standard title for findings tables.
 func (q *QueryConsole) formatTitle(baseTitle string, tabIdx int, count, totalPages, start, end int, extra string) string {
 	if count == 0 {
 		if extra != "" {
@@ -42,7 +72,20 @@ func (q *QueryConsole) formatTitle(baseTitle string, tabIdx int, count, totalPag
 	return fmt.Sprintf(" %s (Page %d/%d, showing %d-%d of %d%s) ", baseTitle, q.currentPage[tabIdx]+1, totalPages, start+1, end, count, extraStr)
 }
 
-// setTableHeader sets structured header cells for tables
+func (q *QueryConsole) tableExtra(tabIdx int, baseExtra, filter string) string {
+	var parts []string
+	if baseExtra != "" {
+		parts = append(parts, baseExtra)
+	}
+	if q.sortModes[tabIdx] != "" {
+		parts = append(parts, "Sort: "+q.sortLabelForTab(tabIdx))
+	}
+	if filter != "" {
+		parts = append(parts, "Filtered")
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (q *QueryConsole) setTableHeader(table *tview.Table, headers []string, expansionCol int) {
 	for col, h := range headers {
 		cell := tview.NewTableCell(" " + h + " ").
@@ -58,22 +101,18 @@ func (q *QueryConsole) setTableHeader(table *tview.Table, headers []string, expa
 func (q *QueryConsole) renderSubdomainsTable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"DOMAIN", "LIVE", "IP ADDRESS", "SOURCE"}, 0)
 
-	extra := "All"
+	base := "All"
 	if q.showLiveOnly {
-		extra = "Live Only"
+		base = "Live Only"
 	}
-	if filter != "" {
-		extra += ", Filtered"
-	}
-	table.SetTitle(q.formatTitle("SUBDOMAINS FINDINGS", 0, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("SUBDOMAINS FINDINGS", 0, count, totalPages, start, end, q.tableExtra(0, base, filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredSubdomains[start:end]
-	for _, s := range sliced {
+	for _, s := range q.pageSubdomains {
 		liveText := "no"
 		liveColor := tcell.GetColor(ColorSubtle)
 		if s.IsLive {
@@ -91,19 +130,14 @@ func (q *QueryConsole) renderSubdomainsTable(table *tview.Table, filter string, 
 func (q *QueryConsole) renderPortsTable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"HOST", "PORT", "PROTOCOL", "SERVICE"}, 0)
 
-	extra := ""
-	if filter != "" {
-		extra = "Filtered"
-	}
-	table.SetTitle(q.formatTitle("OPEN PORTS", 1, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("OPEN PORTS", 1, count, totalPages, start, end, q.tableExtra(1, "", filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredPorts[start:end]
-	for _, p := range sliced {
+	for _, p := range q.pagePorts {
 		portStr := fmt.Sprintf("%d", p.Port)
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+p.Host).SetTextColor(tcell.ColorWhite))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+portStr).SetTextColor(tcell.GetColor(ColorYellow)).SetAlign(tview.AlignRight))
@@ -116,22 +150,18 @@ func (q *QueryConsole) renderPortsTable(table *tview.Table, filter string, start
 func (q *QueryConsole) renderVulnsTable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"SEVERITY", "HOST", "VULNERABILITY NAME", "TEMPLATE"}, 2)
 
-	extra := "All Severities"
+	base := "All Severities"
 	if q.vulnSeverityFilter != "" {
-		extra = strings.ToUpper(q.vulnSeverityFilter)
+		base = strings.ToUpper(q.vulnSeverityFilter)
 	}
-	if filter != "" {
-		extra += ", Filtered"
-	}
-	table.SetTitle(q.formatTitle("DISCOVERED VULNERABILITIES", 2, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("DISCOVERED VULNERABILITIES", 2, count, totalPages, start, end, q.tableExtra(2, base, filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredVulns[start:end]
-	for _, v := range sliced {
+	for _, v := range q.pageVulns {
 		var badge string
 		var badgeColor tcell.Color
 		switch strings.ToLower(v.Severity) {
@@ -163,19 +193,14 @@ func (q *QueryConsole) renderVulnsTable(table *tview.Table, filter string, start
 func (q *QueryConsole) renderURLsTable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"STATUS", "SOURCE", "URL", "TITLE", "TECH"}, 2)
 
-	extra := ""
-	if filter != "" {
-		extra = "Filtered"
-	}
-	table.SetTitle(q.formatTitle("CRAWLED URLS", 3, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("CRAWLED URLS", 3, count, totalPages, start, end, q.tableExtra(3, "", filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredURLs[start:end]
-	for _, u := range sliced {
+	for _, u := range q.pageURLs {
 		statusStr := fmt.Sprintf("%d", u.StatusCode)
 		statusColor := tcell.GetColor(ColorSubtle)
 		if u.StatusCode >= 200 && u.StatusCode < 300 {
@@ -188,7 +213,7 @@ func (q *QueryConsole) renderURLsTable(table *tview.Table, filter string, start,
 
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+statusStr).SetTextColor(statusColor).SetAlign(tview.AlignCenter))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+u.Source).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+u.URL).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+u.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
 		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+u.Title).SetTextColor(tcell.GetColor(ColorBlue)))
 
 		var techStr string
@@ -208,19 +233,14 @@ func (q *QueryConsole) renderURLsTable(table *tview.Table, filter string, start,
 func (q *QueryConsole) renderEndpointsTable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"METHOD", "SOURCE", "URL"}, 2)
 
-	extra := ""
-	if filter != "" {
-		extra = "Filtered"
-	}
-	table.SetTitle(q.formatTitle("API ENDPOINTS", 4, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("API ENDPOINTS", 4, count, totalPages, start, end, q.tableExtra(4, "", filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredEndpoints[start:end]
-	for _, e := range sliced {
+	for _, e := range q.pageEndpoints {
 		methodColor := tcell.GetColor(ColorSubtle)
 		method := e.Method
 		if method == "" {
@@ -237,7 +257,7 @@ func (q *QueryConsole) renderEndpointsTable(table *tview.Table, filter string, s
 
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+method).SetTextColor(methodColor).SetAlign(tview.AlignCenter))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+e.Source).SetTextColor(tcell.GetColor(ColorLavender)))
-		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+e.URL).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+e.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
 		rowIdx++
 	}
 }
@@ -245,19 +265,14 @@ func (q *QueryConsole) renderEndpointsTable(table *tview.Table, filter string, s
 func (q *QueryConsole) renderROITable(table *tview.Table, filter string, start, end, count, totalPages int) {
 	q.setTableHeader(table, []string{"SCORE", "CONF", "STATUS", "URL", "ATTACK SURFACES"}, 3)
 
-	extra := ""
-	if filter != "" {
-		extra = "Filtered"
-	}
-	table.SetTitle(q.formatTitle("TESTING ROI TARGETS", 5, count, totalPages, start, end, extra))
+	table.SetTitle(q.formatTitle("TESTING ROI TARGETS", 5, count, totalPages, start, end, q.tableExtra(5, "", filter)))
 
 	if count == 0 {
 		return
 	}
 
 	rowIdx := 1
-	sliced := q.filteredROI[start:end]
-	for _, r := range sliced {
+	for _, r := range q.pageROI {
 		scoreStr := fmt.Sprintf("%d", r.Score)
 		statusStr := fmt.Sprintf("%d", r.StatusCode)
 		surfaces := strings.Join(r.AttackSurfaces, ", ")
@@ -291,119 +306,143 @@ func (q *QueryConsole) renderROITable(table *tview.Table, filter string, start, 
 		table.SetCell(rowIdx, 0, tview.NewTableCell(" "+scoreStr).SetTextColor(scoreColor).SetAlign(tview.AlignRight))
 		table.SetCell(rowIdx, 1, tview.NewTableCell(" "+r.Confidence).SetTextColor(confColor).SetAlign(tview.AlignCenter))
 		table.SetCell(rowIdx, 2, tview.NewTableCell(" "+statusStr).SetTextColor(statusColor).SetAlign(tview.AlignCenter))
-		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+r.URL).SetTextColor(tcell.ColorWhite))
+		table.SetCell(rowIdx, 3, tview.NewTableCell(" "+r.URL).SetTextColor(tcell.ColorWhite).SetMaxWidth(80))
 		table.SetCell(rowIdx, 4, tview.NewTableCell(" "+surfaces).SetTextColor(tcell.GetColor(ColorGreen)))
 		rowIdx++
 	}
 }
 
-// updateFooter writes contextual instructions and matching statistics to the footer widget
+// updateFooter writes contextual instructions and matching statistics to the footer widget.
 func (q *QueryConsole) updateFooter(tabIndex int) {
-	var total, shown int
-	switch tabIndex {
-	case 0:
-		total = q.subdomainsTotalCount
-		shown = len(q.subdomains)
-	case 1:
-		total = q.portsTotalCount
-		shown = len(q.ports)
-	case 2:
-		total = q.vulnsTotalCount
-		shown = len(q.vulns)
-	case 3:
-		total = q.urlsTotalCount
-		shown = len(q.urls)
-	case 4:
-		total = q.endpointsTotalCount
-		shown = len(q.endpoints)
-	case 5:
-		total = q.roiTotalCount
-		shown = len(q.roi)
+	if q.FooterText == nil {
+		return
 	}
-
-	isTruncated := total > shown
+	q.timerMu.Lock()
+	q.statusSeq++
+	q.timerMu.Unlock()
 
 	helpKeys := fmt.Sprintf(
-		" [%s]Tab[-] Focus Panel  |  [%s]1-6/[/]/[-] Tabs  |  [%s]/[-] Filter  |  [%s][,] [.][-] Page  |  [%s]R[-] Reload  |  [%s]Q/Ctrl+C[-] Exit",
-		ColorActive, ColorActive, ColorActive, ColorActive, ColorActive, ColorActive,
+		" [%s]1-6/[/][-] Tabs  |  [%s]/[-] Filter  |  [%s],/./</> /g/G/:[-] Page  |  [%s]O[-] Sort: %s  |  [%s]E[-] Export  |  [%s]C/Click[-] Copy  |  [%s]R[-] Reload  |  [%s]Q[-] Exit",
+		ColorActive, ColorActive, ColorActive, ColorActive, q.sortLabelForTab(tabIndex), ColorActive, ColorActive, ColorActive, ColorActive,
 	)
 
 	statusStr := "Off"
 	if q.showLiveOnly {
 		statusStr = "On"
 	}
-	helpKeys += fmt.Sprintf("  |  [%s]L[-] Live Only: %s", ColorActive, statusStr)
+	helpKeys += fmt.Sprintf("  |  [%s]L[-] Live: %s", ColorActive, statusStr)
 
 	if tabIndex == 2 {
 		vulnStatusStr := "All"
 		if q.vulnSeverityFilter != "" {
 			vulnStatusStr = strings.ToUpper(q.vulnSeverityFilter)
 		}
-		helpKeys += fmt.Sprintf("  |  [%s]S[-] Severity: %s", ColorActive, vulnStatusStr)
+		helpKeys += fmt.Sprintf("  |  [%s]S[-] Sev: %s", ColorActive, vulnStatusStr)
 	}
 
-	var footerMsg string
-	if isTruncated {
-		footerMsg = fmt.Sprintf("%s  |  [#f38ba8::b]⚠️ WARNING: Truncated - showing first %d of %d items[-]", helpKeys, shown, total)
-	} else {
-		footerMsg = helpKeys
-	}
-	q.FooterText.SetText(footerMsg)
+	q.FooterText.SetText(helpKeys)
 }
 
-// showDetailsPopup opens detailed overlay modal cards
-func (q *QueryConsole) showDetailsPopup(tabIndex int, dataIndex int) {
-	var title, text string
-
-	pageSize := q.pageSize
-	if pageSize <= 0 {
-		pageSize = 100
+func (q *QueryConsole) setFooterStatus(msg string) {
+	if q.FooterText != nil {
+		q.FooterText.SetText(msg)
+		q.scheduleFooterRestore()
 	}
+}
 
+func buildDetailsModalText(body, statusLine string, hasLink bool) string {
+	var sb strings.Builder
+	sb.WriteString(body)
+	sb.WriteString(fmt.Sprintf("\n\n[%s]────────────────────────────────────────────────────────────────────────────────[-]\n", ColorBorder))
+	if hasLink {
+		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] [ESC/ENTER]  |  [%s]Copy Link:[-] [C/Y/Click]  |  [%s]Scroll:[-] [Up/Down, PgUp/PgDn]", ColorActive, ColorActive, ColorActive))
+	} else {
+		sb.WriteString(fmt.Sprintf(" [%s]Close:[-] [ESC/ENTER]  |  [%s]Scroll:[-] [Up/Down, PgUp/PgDn]", ColorActive, ColorActive))
+	}
+	if statusLine != "" {
+		sb.WriteString("\n" + statusLine)
+	}
+	return sb.String()
+}
+
+func (q *QueryConsole) getDetailsContent(tabIndex, dataIndex int) (string, string) {
 	switch tabIndex {
 	case 0:
-		title, text = q.getSubdomainDetailsText(dataIndex, pageSize)
+		return q.getSubdomainDetailsText(dataIndex)
 	case 1:
-		title, text = q.getPortDetailsText(dataIndex, pageSize)
+		return q.getPortDetailsText(dataIndex)
 	case 2:
-		title, text = q.getVulnDetailsText(dataIndex, pageSize)
+		return q.getVulnDetailsText(dataIndex)
 	case 3:
-		title, text = q.getURLDetailsText(dataIndex, pageSize)
+		return q.getURLDetailsText(dataIndex)
 	case 4:
-		title, text = q.getEndpointDetailsText(dataIndex, pageSize)
+		return q.getEndpointDetailsText(dataIndex)
 	case 5:
-		title, text = q.getROIDetailsText(dataIndex, pageSize)
+		return q.getROIDetailsText(dataIndex)
+	default:
+		return "", ""
+	}
+}
+
+func (q *QueryConsole) attachDetailsModalHandlers(view *tview.TextView, tabIndex int, text, link string) {
+	copyInModal := func() {
+		if link == "" {
+			return
+		}
+		statusLine := q.copyAndFormatStatus(link)
+		view.SetText(buildDetailsModalText(text, statusLine, true))
 	}
 
+	view.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if event.Key() == tcell.KeyEscape || event.Key() == tcell.KeyEnter {
+			q.Pages.RemovePage("detail_modal")
+			if q.App != nil && q.Tables[tabIndex] != nil {
+				q.App.SetFocus(q.Tables[tabIndex])
+			}
+			return nil
+		}
+		switch event.Rune() {
+		case 'c', 'C', 'y', 'Y':
+			copyInModal()
+			return nil
+		}
+		return event
+	})
+
+	view.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if event == nil || (action != tview.MouseLeftClick && action != tview.MouseLeftDoubleClick) {
+			return action, event
+		}
+		x, y := event.Position()
+		if view.InInnerRect(x, y) && link != "" {
+			copyInModal()
+			return tview.MouseConsumed, nil
+		}
+		return action, event
+	})
+}
+
+// showDetailsPopup opens detailed overlay modal cards.
+func (q *QueryConsole) showDetailsPopup(tabIndex int, dataIndex int) {
+	title, text := q.getDetailsContent(tabIndex, dataIndex)
 	if title == "" || text == "" {
 		return
 	}
 
-	var sb strings.Builder
-	sb.WriteString(text)
-	sb.WriteString(fmt.Sprintf("\n\n[%s]────────────────────────────────────────────────────────────────────────────────[-]\n", ColorBorder))
-	sb.WriteString(fmt.Sprintf(" [%s]Close:[-] [ESC/ENTER]  |  [%s]Scroll:[-] [Up/Down, PgUp/PgDn]", ColorActive, ColorActive))
+	link := q.getRowLink(tabIndex, dataIndex)
 
-	// Create styled popup TextView
 	view := tview.NewTextView().
 		SetDynamicColors(true).
 		SetWrap(true).
-		SetText(sb.String())
+		SetText(buildDetailsModalText(text, "", link != ""))
 
 	view.SetBorder(true).
 		SetTitle(title).
 		SetTitleColor(tcell.GetColor(ColorSapphire)).
 		SetBorderColor(tcell.GetColor(ColorActive))
 
-	view.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Key() == tcell.KeyEscape || event.Key() == tcell.KeyEnter {
-			q.Pages.RemovePage("detail_modal")
-			return nil
-		}
-		return event
-	})
+	q.attachDetailsModalHandlers(view, tabIndex, text, link)
 
-	// Align to center overlay flex container (width 80, height 22)
 	modal := tview.NewFlex().
 		SetDirection(tview.FlexRow).
 		AddItem(nil, 0, 1, false).
@@ -415,14 +454,16 @@ func (q *QueryConsole) showDetailsPopup(tabIndex int, dataIndex int) {
 		AddItem(nil, 0, 1, false)
 
 	q.Pages.AddPage("detail_modal", modal, true, true)
+	if q.App != nil {
+		q.App.SetFocus(view)
+	}
 }
 
-func (q *QueryConsole) getSubdomainDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[0]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredSubdomains) {
+func (q *QueryConsole) getSubdomainDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pageSubdomains) {
 		return "", ""
 	}
-	s := q.filteredSubdomains[actualIndex]
+	s := q.pageSubdomains[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Domain Context:[-]\n\n", ColorLavender))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Hostname:", s.Domain))
@@ -433,12 +474,11 @@ func (q *QueryConsole) getSubdomainDetailsText(dataIndex, pageSize int) (string,
 	return " SUBDOMAIN DETAILS ", sb.String()
 }
 
-func (q *QueryConsole) getPortDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[1]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredPorts) {
+func (q *QueryConsole) getPortDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pagePorts) {
 		return "", ""
 	}
-	p := q.filteredPorts[actualIndex]
+	p := q.pagePorts[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Open Port Context:[-]\n\n", ColorLavender))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "IP/Host:", p.Host))
@@ -448,12 +488,11 @@ func (q *QueryConsole) getPortDetailsText(dataIndex, pageSize int) (string, stri
 	return " PORT DETAILS ", sb.String()
 }
 
-func (q *QueryConsole) getVulnDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[2]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredVulns) {
+func (q *QueryConsole) getVulnDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pageVulns) {
 		return "", ""
 	}
-	v := q.filteredVulns[actualIndex]
+	v := q.pageVulns[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Discovery Finding:[-]\n\n", ColorRed))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Target Name:", v.Name))
@@ -475,12 +514,11 @@ func (q *QueryConsole) getVulnDetailsText(dataIndex, pageSize int) (string, stri
 	return " VULNERABILITY DETAILS ", sb.String()
 }
 
-func (q *QueryConsole) getURLDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[3]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredURLs) {
+func (q *QueryConsole) getURLDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pageURLs) {
 		return "", ""
 	}
-	u := q.filteredURLs[actualIndex]
+	u := q.pageURLs[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]Web Resource details:[-]\n\n", ColorLavender))
 	sb.WriteString(fmt.Sprintf("  %-16s %s\n", "Complete URL:", u.URL))
@@ -502,12 +540,11 @@ func (q *QueryConsole) getURLDetailsText(dataIndex, pageSize int) (string, strin
 	return " URL DETAILS ", sb.String()
 }
 
-func (q *QueryConsole) getEndpointDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[4]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredEndpoints) {
+func (q *QueryConsole) getEndpointDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pageEndpoints) {
 		return "", ""
 	}
-	e := q.filteredEndpoints[actualIndex]
+	e := q.pageEndpoints[dataIndex]
 	method := e.Method
 	if method == "" {
 		method = "GET (Default)"
@@ -521,12 +558,11 @@ func (q *QueryConsole) getEndpointDetailsText(dataIndex, pageSize int) (string, 
 	return " API ENDPOINT DETAILS ", sb.String()
 }
 
-func (q *QueryConsole) getROIDetailsText(dataIndex, pageSize int) (string, string) {
-	actualIndex := q.currentPage[5]*pageSize + dataIndex
-	if actualIndex < 0 || actualIndex >= len(q.filteredROI) {
+func (q *QueryConsole) getROIDetailsText(dataIndex int) (string, string) {
+	if dataIndex < 0 || dataIndex >= len(q.pageROI) {
 		return "", ""
 	}
-	r := q.filteredROI[actualIndex]
+	r := q.pageROI[dataIndex]
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("[%s::b]ROI Target Ranking:[-]\n\n", ColorLavender))
 	sb.WriteString(fmt.Sprintf("  %-18s %s\n", "Target URL:", r.URL))
@@ -551,4 +587,170 @@ func (q *QueryConsole) getROIDetailsText(dataIndex, pageSize int) (string, strin
 	return " ROI RATING DETAILS ", sb.String()
 }
 
-// loadScanCounts loads counts of findings and updates category headers
+func (q *QueryConsole) attachTableClickHandler(tabIdx int, table *tview.Table) {
+	if table == nil {
+		return
+	}
+	table.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if event == nil || (action != tview.MouseLeftClick && action != tview.MouseLeftDoubleClick) {
+			return action, event
+		}
+		x, y := event.Position()
+		if !table.InInnerRect(x, y) {
+			return action, event
+		}
+		row, _ := table.CellAt(x, y)
+		if row > 0 {
+			q.copyRowLink(tabIdx, row-1)
+			if action == tview.MouseLeftDoubleClick {
+				return tview.MouseLeftClick, event
+			}
+		}
+		return action, event
+	})
+}
+
+func formatPortLink(p database.Port) string {
+	return database.FormatPortTarget(p)
+}
+
+func (q *QueryConsole) getRowLink(tabIndex int, dataIndex int) string {
+	if dataIndex < 0 {
+		return ""
+	}
+
+	switch tabIndex {
+	case 0:
+		if dataIndex >= len(q.pageSubdomains) {
+			return ""
+		}
+		return strings.TrimSpace(q.pageSubdomains[dataIndex].Domain)
+	case 1:
+		if dataIndex >= len(q.pagePorts) {
+			return ""
+		}
+		return formatPortLink(q.pagePorts[dataIndex])
+	case 2:
+		if dataIndex >= len(q.pageVulns) {
+			return ""
+		}
+		v := q.pageVulns[dataIndex]
+		if u := strings.TrimSpace(v.URL); u != "" {
+			return u
+		}
+		return strings.TrimSpace(v.Host)
+	case 3:
+		if dataIndex >= len(q.pageURLs) {
+			return ""
+		}
+		return strings.TrimSpace(q.pageURLs[dataIndex].URL)
+	case 4:
+		if dataIndex >= len(q.pageEndpoints) {
+			return ""
+		}
+		return strings.TrimSpace(q.pageEndpoints[dataIndex].URL)
+	case 5:
+		if dataIndex >= len(q.pageROI) {
+			return ""
+		}
+		return strings.TrimSpace(q.pageROI[dataIndex].URL)
+	default:
+		return ""
+	}
+}
+
+func (q *QueryConsole) copySelectedRowLink() {
+	if q.ActiveTab < 0 || q.ActiveTab >= len(q.Tables) {
+		return
+	}
+	table := q.Tables[q.ActiveTab]
+	if table == nil {
+		return
+	}
+	row, _ := table.GetSelection()
+	if row <= 0 {
+		return
+	}
+	q.copyRowLink(q.ActiveTab, row-1)
+}
+
+func (q *QueryConsole) copyRowLink(tabIndex int, dataIndex int) {
+	link := q.getRowLink(tabIndex, dataIndex)
+	if link == "" {
+		return
+	}
+	q.copyAndFormatStatus(link)
+}
+
+func (q *QueryConsole) copyAndFormatStatus(link string) string {
+	var sysErr error
+	var usedOSC52 bool
+
+	if q.copyFunc != nil {
+		sysErr = q.copyFunc(link)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		sysErr = copyToSystemClipboard(ctx, link)
+		cancel()
+		usedOSC52 = q.queueOSC52(link)
+	}
+
+	preview := tview.Escape(truncateText(link, 80))
+	var msg string
+	switch {
+	case sysErr == nil:
+		msg = fmt.Sprintf(" [%s::b]✓ Copied:[-] %s", ColorGreen, preview)
+	case usedOSC52:
+		msg = fmt.Sprintf(" [%s::b]✓ Copied (OSC 52):[-] %s", ColorGreen, preview)
+	default:
+		msg = fmt.Sprintf(" [%s::b]✗ Copy failed (%s):[-] %s", ColorRed, tview.Escape(sysErr.Error()), preview)
+	}
+
+	q.setFooterStatus(msg)
+	return msg
+}
+
+func (q *QueryConsole) queueOSC52(text string) bool {
+	if text == "" {
+		return false
+	}
+	q.oscMu.Lock()
+	defer q.oscMu.Unlock()
+	if q.screen == nil {
+		return false
+	}
+	if _, isSim := q.screen.(tcell.SimulationScreen); !isSim {
+		if runtime.GOOS == "windows" || strings.Contains(strings.ToLower(os.Getenv("TERM")), "linux") {
+			return false
+		}
+	}
+	q.pendingOSC52 = text
+	return true
+}
+
+func (q *QueryConsole) scheduleFooterRestore() {
+	if !q.appRunning.Load() || q.App == nil {
+		return
+	}
+	q.timerMu.Lock()
+	defer q.timerMu.Unlock()
+	if q.statusTimer != nil {
+		q.statusTimer.Stop()
+	}
+	q.statusSeq++
+	seq := q.statusSeq
+	q.statusTimer = time.AfterFunc(3*time.Second, func() {
+		if !q.appRunning.Load() || q.App == nil {
+			return
+		}
+		q.App.QueueUpdateDraw(func() {
+			q.timerMu.Lock()
+			sameSeq := q.statusSeq == seq
+			q.timerMu.Unlock()
+			if !sameSeq || !q.appRunning.Load() {
+				return
+			}
+			q.updateFooter(q.ActiveTab)
+		})
+	})
+}

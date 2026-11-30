@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -25,6 +26,7 @@ func CreateScan(target, scanType, resultDir, config string) (*Scan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get new scan ID: %w", err)
 	}
+	bumpDataVersion()
 	return &Scan{
 		ID:        id,
 		Target:    target,
@@ -47,7 +49,20 @@ func UpdateScanStatus(scanID int64, status string) error {
 		query = `UPDATE scans SET status = ? WHERE id = ?`
 	}
 	_, err := DB.Exec(query, status, scanID)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
+}
+
+// GetLatestScanID returns the ID of the most recent scan, or sql.ErrNoRows if none exist.
+func GetLatestScanID() (int64, error) {
+	if DB == nil {
+		return 0, ErrDBNotInitialized
+	}
+	var id int64
+	err := DB.QueryRow(`SELECT id FROM scans ORDER BY started_at DESC, id DESC LIMIT 1`).Scan(&id)
+	return id, err
 }
 
 func GetScan(scanID int64) (*Scan, error) {
@@ -135,6 +150,38 @@ func GetScansByTarget(target string) ([]Scan, error) {
 
 // Stats
 
+// TUIScanCounts holds index-only per-category totals for the TUI tab badges.
+type TUIScanCounts struct {
+	Subdomains int
+	Ports      int
+	Vulns      int
+	URLs       int
+	Endpoints  int
+}
+
+// GetTUIScanCounts fetches category counts using index-only COUNT(*) queries without
+// scanning subdomain liveness flags or grouping vulnerabilities.
+func GetTUIScanCounts(ctx context.Context, scanID int64) (*TUIScanCounts, error) {
+	if DB == nil {
+		return nil, ErrDBNotInitialized
+	}
+	counts := &TUIScanCounts{}
+	err := DB.QueryRowContext(
+		ctx,
+		`SELECT
+			(SELECT COUNT(*) FROM subdomains      WHERE scan_id = ?),
+			(SELECT COUNT(*) FROM ports           WHERE scan_id = ?),
+			(SELECT COUNT(*) FROM vulnerabilities WHERE scan_id = ?),
+			(SELECT COUNT(*) FROM urls            WHERE scan_id = ?),
+			(SELECT COUNT(*) FROM endpoints       WHERE scan_id = ?)`,
+		scanID, scanID, scanID, scanID, scanID,
+	).Scan(&counts.Subdomains, &counts.Ports, &counts.Vulns, &counts.URLs, &counts.Endpoints)
+	if err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
 type ScanStats struct {
 	TotalSubdomains int            `json:"total_subdomains"`
 	LiveSubdomains  int            `json:"live_subdomains"`
@@ -207,7 +254,11 @@ func DeleteScan(scanID int64) error {
 		return fmt.Errorf("failed to delete scan: %w", err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 // DeleteScansByTarget deletes all scans and related data for a specific target

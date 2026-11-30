@@ -12,10 +12,13 @@ func AddVulnerability(scanID int64, rec VulnRecord) error {
 		return ErrDBNotInitialized
 	}
 	_, err := DB.Exec(
-		`INSERT OR IGNORE INTO vulnerabilities (scan_id, host, url, template_id, name, severity, description, matcher, evidence)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		scanID, rec.Host, rec.URL, rec.TemplateID, rec.Name, rec.Severity, rec.Description, rec.Matcher, rec.Evidence,
+		`INSERT OR IGNORE INTO vulnerabilities (scan_id, host, norm_host, url, template_id, name, severity, description, matcher, evidence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		scanID, rec.Host, NormalizeHostKey(rec.Host), rec.URL, rec.TemplateID, rec.Name, rec.Severity, rec.Description, rec.Matcher, rec.Evidence,
 	)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }
 
@@ -34,8 +37,8 @@ func AddVulnerabilitiesBatch(scanID int64, items []Vulnerability) (int, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.Prepare(
-		`INSERT OR IGNORE INTO vulnerabilities (scan_id, host, url, template_id, name, severity, description, matcher, evidence)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO vulnerabilities (scan_id, host, norm_host, url, template_id, name, severity, description, matcher, evidence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return 0, err
@@ -44,7 +47,7 @@ func AddVulnerabilitiesBatch(scanID int64, items []Vulnerability) (int, error) {
 
 	count := 0
 	for _, v := range items {
-		if _, execErr := stmt.Exec(scanID, v.Host, v.URL, v.TemplateID, v.Name, v.Severity, v.Description, v.Matcher, v.Evidence); execErr != nil {
+		if _, execErr := stmt.Exec(scanID, v.Host, NormalizeHostKey(v.Host), v.URL, v.TemplateID, v.Name, v.Severity, v.Description, v.Matcher, v.Evidence); execErr != nil {
 			continue
 		}
 		count++
@@ -52,6 +55,7 @@ func AddVulnerabilitiesBatch(scanID int64, items []Vulnerability) (int, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	bumpDataVersion()
 	return count, nil
 }
 

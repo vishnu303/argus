@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-	"os"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -19,8 +23,11 @@ var queryCmd = &cobra.Command{
 	Short: "Query scan results",
 	Long:  `Search and filter results from completed scans. Starts the interactive TUI console by default, or accepts subcommands for non-interactive text/JSON exports.`,
 	Args:  cobra.MaximumNArgs(1),
+	PersistentPostRun: func(cmd *cobra.Command, args []string) {
+		resetQueryFlags()
+	},
 	Run: func(cmd *cobra.Command, args []string) {
-		var presetScanID int64 = 0
+		var presetScanID int64
 		if len(args) > 0 {
 			var ok bool
 			presetScanID, ok = parseScanIDArg(args[0])
@@ -29,7 +36,7 @@ var queryCmd = &cobra.Command{
 			}
 		}
 
-		if err := tui.StartQueryConsole(presetScanID); err != nil {
+		if err := tui.StartQueryConsoleWithOptions(presetScanID, queryPageSize); err != nil {
 			logger.Error("Failed to start TUI query console: %v", err)
 		}
 	},
@@ -37,43 +44,43 @@ var queryCmd = &cobra.Command{
 
 var querySubdomainsCmd = &cobra.Command{
 	Use:   "subdomains [scan_id]",
-	Short: "List subdomains from a scan",
-	Args:  cobra.ExactArgs(1),
+	Short: "List subdomains from a scan (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQuerySubdomains,
 }
 
 var queryPortsCmd = &cobra.Command{
 	Use:   "ports [scan_id]",
-	Short: "List open ports from a scan",
-	Args:  cobra.ExactArgs(1),
+	Short: "List open ports from a scan (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQueryPorts,
 }
 
 var queryVulnsCmd = &cobra.Command{
 	Use:   "vulns [scan_id]",
-	Short: "List vulnerabilities from a scan",
-	Args:  cobra.ExactArgs(1),
+	Short: "List vulnerabilities from a scan (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQueryVulns,
 }
 
 var queryUrlsCmd = &cobra.Command{
 	Use:   "urls [scan_id]",
-	Short: "List URLs from a scan",
-	Args:  cobra.ExactArgs(1),
+	Short: "List URLs from a scan (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQueryUrls,
 }
 
 var queryEndpointsCmd = &cobra.Command{
 	Use:   "endpoints [scan_id]",
-	Short: "List endpoints from a scan",
-	Args:  cobra.ExactArgs(1),
+	Short: "List endpoints from a scan (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQueryEndpoints,
 }
 
 var queryROICmd = &cobra.Command{
 	Use:   "roi [scan_id]",
-	Short: "Rank URLs by likely testing ROI",
-	Args:  cobra.ExactArgs(1),
+	Short: "Rank URLs by likely testing ROI (defaults to latest scan)",
+	Args:  cobra.MaximumNArgs(1),
 	Run:   runQueryROI,
 }
 
@@ -83,27 +90,55 @@ var (
 	queryOutputJSON bool
 	queryGrep       string
 	queryLimit      int
+	queryROILimit   int
+	queryOffset     int
+	queryRaw        bool
 	queryOutputFile string
 	queryScope      bool
+	queryPageSize   int
 )
 
+func resetQueryFlags() {
+	queryLiveOnly = false
+	querySeverity = ""
+	queryOutputJSON = false
+	queryGrep = ""
+	queryLimit = 0
+	queryROILimit = 20
+	queryOffset = 0
+	queryRaw = false
+	queryOutputFile = ""
+	queryScope = false
+	queryPageSize = 100
+}
+
+func bindUniformQueryFlags(cmd *cobra.Command, limitVar *int, defaultLimit int, limitDesc string) {
+	cmd.Flags().BoolVar(&queryLiveOnly, "live", false, "Filter to live/reachable targets only")
+	cmd.Flags().StringVar(&queryGrep, "grep", "", "Filter results by pattern (pushed to SQL)")
+	cmd.Flags().IntVar(limitVar, "limit", defaultLimit, limitDesc)
+	cmd.Flags().IntVar(&queryOffset, "offset", 0, "Skip first N matching rows")
+	cmd.Flags().BoolVar(&queryRaw, "raw", false, "Output raw targets only, one per line")
+	cmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
+	cmd.Flags().StringVarP(&queryOutputFile, "output", "o", "", "Write output to a file")
+}
+
 func init() {
-	// Common flags
-	querySubdomainsCmd.Flags().BoolVar(&queryLiveOnly, "live", false, "Show only live subdomains")
-	querySubdomainsCmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
-	querySubdomainsCmd.Flags().StringVar(&queryGrep, "grep", "", "Filter results by pattern")
+	queryCmd.Flags().IntVar(&queryPageSize, "page-size", 100, "Number of rows per page in interactive TUI console")
+
+	for _, sub := range []*cobra.Command{
+		querySubdomainsCmd,
+		queryPortsCmd,
+		queryVulnsCmd,
+		queryUrlsCmd,
+		queryEndpointsCmd,
+	} {
+		bindUniformQueryFlags(sub, &queryLimit, 0, "Maximum number of results to show (0 = all)")
+	}
 
 	queryVulnsCmd.Flags().StringVar(&querySeverity, "severity", "", "Filter by severity (critical,high,medium,low,info)")
-	queryVulnsCmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
 
-	queryPortsCmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
-	queryUrlsCmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
-	queryEndpointsCmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
-	queryROICmd.Flags().BoolVar(&queryOutputJSON, "json", false, "Output as JSON")
-	queryROICmd.Flags().IntVar(&queryLimit, "limit", 20, "Maximum number of ranked URLs to show")
-	queryROICmd.Flags().StringVar(&queryGrep, "grep", "", "Filter ROI targets by pattern")
-	queryROICmd.Flags().StringVarP(&queryOutputFile, "output", "o", "", "Write ROI results to a file (best with --json)")
-	queryROICmd.Flags().BoolVar(&queryScope, "scope", false, "Output as plain URLs only (scope file for downstream tools)")
+	bindUniformQueryFlags(queryROICmd, &queryROILimit, 20, "Maximum number of ranked URLs to show (0 = all)")
+	queryROICmd.Flags().BoolVar(&queryScope, "scope", false, "Output plain URLs only (alias for --raw)")
 
 	queryCmd.AddCommand(querySubdomainsCmd)
 	queryCmd.AddCommand(queryPortsCmd)
@@ -114,376 +149,455 @@ func init() {
 	rootCmd.AddCommand(queryCmd)
 }
 
-func runQuerySubdomains(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
+func resolveQueryScanID(args []string) (int64, bool) {
+	if len(args) > 0 {
+		return parseScanIDArg(args[0])
+	}
+	id, err := database.GetLatestScanID()
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			logger.Info("No scans found.")
+			return 0, false
+		}
+		logger.Error("Failed to find latest scan: %v", err)
+		return 0, false
+	}
+	return id, true
+}
+
+func buildCLIQueryOpts(limit int) database.PageQueryOptions {
+	if limit < 0 {
+		limit = 0
+	}
+	offset := queryOffset
+	if offset < 0 {
+		offset = 0
+	}
+	return database.PageQueryOptions{
+		LiveOnly: queryLiveOnly,
+		Severity: querySeverity,
+		Filter:   queryGrep,
+		Limit:    limit,
+		Offset:   offset,
+	}
+}
+
+type streamTableSpec[T any] struct {
+	emptyMsg    string
+	resultLabel string
+	headers     []string
+	stream      func(ctx context.Context, scanID int64, opts database.PageQueryOptions, fn func(T) error) error
+	rawLine     func(T) string
+	writeRow    func(w *tabwriter.Writer, item T)
+}
+
+func runStreamTableCmd[T any](args []string, spec streamTableSpec[T]) {
+	scanID, ok := resolveQueryScanID(args)
 	if !ok {
 		return
 	}
-
-	var subs []database.Subdomain
-	var err error
-
-	if queryLiveOnly {
-		subs, err = database.GetLiveSubdomains(scanID)
-	} else {
-		subs, err = database.GetSubdomains(scanID)
-	}
-
-	if err != nil {
-		logger.Error("Failed to query subdomains: %v", err)
-		return
-	}
-
-	// Apply grep filter
-	if queryGrep != "" {
-		var filtered []database.Subdomain
-		for _, s := range subs {
-			if strings.Contains(s.Domain, queryGrep) {
-				filtered = append(filtered, s)
-			}
-		}
-		subs = filtered
-	}
+	opts := buildCLIQueryOpts(queryLimit)
+	ctx := context.Background()
 
 	if queryOutputJSON {
-		writeJSONOrPrint(subs, "")
-		return
-	}
-
-	if len(subs) == 0 {
-		logger.Info("No subdomains found.")
-		return
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	logger.TableHeader(w, "DOMAIN", "LIVE", "IP", "SOURCE")
-	for _, s := range subs {
-		live := logger.Dim + "-" + logger.Reset
-		if s.IsLive {
-			live = logger.BrightGreen + "yes" + logger.Reset
+		err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+			return streamJSONArray(out, func(emit func(any) error) error {
+				return spec.stream(ctx, scanID, opts, func(item T) error {
+					return emit(item)
+				})
+			})
+		})
+		if err != nil {
+			logger.Error("Failed to stream JSON %s: %v", spec.resultLabel, err)
 		}
-		logger.TableRow(w, s.Domain, live, s.IPAddress, s.Source)
+		return
 	}
-	w.Flush()
 
-	logger.Print("\n")
-	logger.Result(len(subs), "subdomains")
+	if queryRaw {
+		err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+			bw := bufio.NewWriterSize(out, 32*1024)
+			if err := spec.stream(ctx, scanID, opts, func(item T) error {
+				if line := strings.TrimSpace(spec.rawLine(item)); line != "" {
+					_, writeErr := bw.WriteString(line + "\n")
+					return writeErr
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			return bw.Flush()
+		})
+		if err != nil {
+			logger.Error("Failed to output %s: %v", spec.resultLabel, err)
+		}
+		return
+	}
+
+	count := 0
+	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		headerPrinted := false
+		if err := spec.stream(ctx, scanID, opts, func(item T) error {
+			if !headerPrinted {
+				logger.TableHeader(w, spec.headers...)
+				headerPrinted = true
+			}
+			spec.writeRow(w, item)
+			count++
+			if count%500 == 0 {
+				return w.Flush()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return w.Flush()
+	})
+	if err != nil {
+		logger.Error("Failed to query %s: %v", spec.resultLabel, err)
+		return
+	}
+	if count == 0 {
+		if queryOutputFile == "" {
+			logger.Info("%s", spec.emptyMsg)
+		}
+		return
+	}
+	if queryOutputFile == "" {
+		logger.Print("\n")
+		logger.Result(count, "%s", spec.resultLabel)
+	}
+}
+
+func runQuerySubdomains(cmd *cobra.Command, args []string) {
+	runStreamTableCmd(args, streamTableSpec[database.Subdomain]{
+		emptyMsg:    "No subdomains found.",
+		resultLabel: "subdomains",
+		headers:     []string{"DOMAIN", "LIVE", "IP", "SOURCE"},
+		stream:      database.StreamSubdomains,
+		rawLine:     func(s database.Subdomain) string { return s.Domain },
+		writeRow: func(w *tabwriter.Writer, s database.Subdomain) {
+			live := logger.Dim + "-" + logger.Reset
+			if s.IsLive {
+				live = logger.BrightGreen + "yes" + logger.Reset
+			}
+			logger.TableRow(w, s.Domain, live, s.IPAddress, s.Source)
+		},
+	})
 }
 
 func runQueryPorts(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
-	if !ok {
-		return
-	}
-
-	ports, err := database.GetPorts(scanID)
-	if err != nil {
-		logger.Error("Failed to query ports: %v", err)
-		return
-	}
-
-	if queryOutputJSON {
-		writeJSONOrPrint(ports, "")
-		return
-	}
-
-	if len(ports) == 0 {
-		logger.Info("No open ports found.")
-		return
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	logger.TableHeader(w, "HOST", "PORT", "PROTOCOL", "SERVICE")
-	for _, p := range ports {
-		logger.TableRow(w, p.Host, fmt.Sprintf("%d", p.Port), p.Protocol, p.Service)
-	}
-	w.Flush()
-
-	logger.Print("\n")
-	logger.Result(len(ports), "open ports")
+	runStreamTableCmd(args, streamTableSpec[database.Port]{
+		emptyMsg:    "No open ports found.",
+		resultLabel: "open ports",
+		headers:     []string{"HOST", "PORT", "PROTOCOL", "SERVICE"},
+		stream:      database.StreamPorts,
+		rawLine:     database.FormatPortTarget,
+		writeRow: func(w *tabwriter.Writer, p database.Port) {
+			logger.TableRow(w, p.Host, fmt.Sprintf("%d", p.Port), p.Protocol, p.Service)
+		},
+	})
 }
 
 func runQueryVulns(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
+	scanID, ok := resolveQueryScanID(args)
 	if !ok {
 		return
 	}
-
-	var vulns []database.Vulnerability
-	var err error
-
-	if querySeverity != "" {
-		vulns, err = database.GetVulnerabilitiesBySeverity(scanID, querySeverity)
-	} else {
-		vulns, err = database.GetVulnerabilities(scanID)
-	}
-
-	if err != nil {
-		logger.Error("Failed to query vulnerabilities: %v", err)
-		return
-	}
+	opts := buildCLIQueryOpts(queryLimit)
+	ctx := context.Background()
 
 	if queryOutputJSON {
-		writeJSONOrPrint(vulns, "")
+		err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+			return streamJSONArray(out, func(emit func(any) error) error {
+				return database.StreamVulnerabilities(ctx, scanID, opts, func(v database.Vulnerability) error {
+					return emit(v)
+				})
+			})
+		})
+		if err != nil {
+			logger.Error("Failed to stream JSON vulnerabilities: %v", err)
+		}
 		return
 	}
 
-	if len(vulns) == 0 {
-		logger.Info("No vulnerabilities found.")
+	if queryRaw {
+		writeVulnsRaw(ctx, scanID, opts)
 		return
 	}
 
-	// Group by severity for display (critical → info, then any others)
-	sevOrder := []string{"critical", "high", "medium", "low", "info"}
-	groups := make(map[string][]database.Vulnerability)
-	for _, v := range vulns {
-		groups[v.Severity] = append(groups[v.Severity], v)
-	}
-	ordered := make([]string, 0, len(groups))
-	for _, sev := range sevOrder {
-		if len(groups[sev]) > 0 {
-			ordered = append(ordered, sev)
-		}
-	}
-	known := make(map[string]bool, len(sevOrder))
-	for _, sev := range sevOrder {
-		known[sev] = true
-	}
-	for sev := range groups {
-		if !known[sev] {
-			ordered = append(ordered, sev)
-		}
-	}
+	writeVulnsGrouped(ctx, scanID, opts)
+}
 
-	logger.Print("\n")
-	for _, sev := range ordered {
-		logger.Print("  %s%s%s %s(%d)%s\n",
-			logger.SevColor(sev)+logger.Bold, strings.ToUpper(sev), logger.Reset,
-			logger.Dim, len(groups[sev]), logger.Reset)
-		for _, v := range groups[sev] {
+func writeVulnsRaw(ctx context.Context, scanID int64, opts database.PageQueryOptions) {
+	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+		bw := bufio.NewWriterSize(out, 32*1024)
+		if err := database.StreamVulnerabilities(ctx, scanID, opts, func(v database.Vulnerability) error {
+			target := strings.TrimSpace(v.URL)
+			if target == "" {
+				target = strings.TrimSpace(v.Host)
+			}
+			if target == "" {
+				return nil
+			}
+			_, writeErr := bw.WriteString(target + "\n")
+			return writeErr
+		}); err != nil {
+			return err
+		}
+		return bw.Flush()
+	})
+	if err != nil {
+		logger.Error("Failed to output vulnerabilities: %v", err)
+	}
+}
+
+func writeVulnsGrouped(ctx context.Context, scanID int64, opts database.PageQueryOptions) {
+	sevCounts := make(map[string]int)
+	var sevOrderSeen []string
+	total := 0
+	lastSev := ""
+
+	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+		bw := bufio.NewWriterSize(out, 32*1024)
+		err := database.StreamVulnerabilities(ctx, scanID, opts, func(v database.Vulnerability) error {
+			sev := strings.ToLower(strings.TrimSpace(v.Severity))
+			if sev == "" {
+				sev = "info"
+			}
+			if sev != lastSev {
+				lastSev = sev
+				sevOrderSeen = append(sevOrderSeen, sev)
+				if _, wErr := fmt.Fprintf(bw, "\n  %s%s%s\n",
+					logger.SevColor(sev)+logger.Bold, strings.ToUpper(sev), logger.Reset,
+				); wErr != nil {
+					return wErr
+				}
+			}
+			sevCounts[sev]++
+			total++
+
 			details := v.Host
 			if v.URL != "" {
 				details += " · " + v.URL
 			}
-			logger.Print("  %s●%s %s%s%s %s%s%s\n",
+			if _, wErr := fmt.Fprintf(bw, "  %s●%s %s%s%s %s%s%s\n",
 				logger.SevColor(sev), logger.Reset,
 				logger.Bold, v.Name, logger.Reset,
-				logger.Dim, details, logger.Reset)
+				logger.Dim, details, logger.Reset,
+			); wErr != nil {
+				return wErr
+			}
+			if total%250 == 0 {
+				return bw.Flush()
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		logger.Print("\n")
+		if total > 0 {
+			if _, wErr := bw.WriteString("\n"); wErr != nil {
+				return wErr
+			}
+		}
+		return bw.Flush()
+	})
+	if err != nil {
+		logger.Error("Failed to query vulnerabilities: %v", err)
+		return
 	}
+	if total == 0 {
+		if queryOutputFile == "" {
+			logger.Info("No vulnerabilities found.")
+		}
+		return
+	}
+	if queryOutputFile == "" {
+		printVulnSummary(sevCounts, sevOrderSeen)
+	}
+}
 
-	// Summary
-	counts, _ := database.CountVulnerabilities(scanID)
+func printVulnSummary(sevCounts map[string]int, sevOrderSeen []string) {
 	logger.Section("Summary")
 	printed := make(map[string]bool)
-	for _, sev := range sevOrder {
-		if counts[sev] > 0 {
-			logger.ResultSev(sev, counts[sev], "%s", sev)
+	for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+		if sevCounts[sev] > 0 {
+			logger.ResultSev(sev, sevCounts[sev], "%s", sev)
 			printed[sev] = true
 		}
 	}
-	for sev, count := range counts {
-		if !printed[sev] && count > 0 {
-			logger.ResultSev(sev, count, "%s", sev)
+	for _, sev := range sevOrderSeen {
+		if !printed[sev] && sevCounts[sev] > 0 {
+			logger.ResultSev(sev, sevCounts[sev], "%s", sev)
+			printed[sev] = true
 		}
 	}
 }
 
 func runQueryUrls(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
-	if !ok {
-		return
-	}
-
-	urls, err := database.GetURLs(scanID)
-	if err != nil {
-		logger.Error("Failed to query URLs: %v", err)
-		return
-	}
-
-	if queryOutputJSON {
-		writeJSONOrPrint(urls, "")
-		return
-	}
-
-	if len(urls) == 0 {
-		logger.Info("No URLs found.")
-		return
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	logger.TableHeader(w, "URL", "STATUS", "TITLE", "SOURCE")
-	for _, u := range urls {
-		title := u.Title
-		if len(title) > 40 {
-			title = title[:37] + "..."
-		}
-		logger.TableRow(w, utils.TruncateURL(u.URL, 60), fmt.Sprintf("%d", u.StatusCode), title, u.Source)
-	}
-	w.Flush()
-
-	logger.Print("\n")
-	logger.Result(len(urls), "URLs")
+	runStreamTableCmd(args, streamTableSpec[database.URL]{
+		emptyMsg:    "No URLs found.",
+		resultLabel: "URLs",
+		headers:     []string{"URL", "STATUS", "TITLE", "SOURCE"},
+		stream:      database.StreamURLs,
+		rawLine:     func(u database.URL) string { return u.URL },
+		writeRow: func(w *tabwriter.Writer, u database.URL) {
+			title := u.Title
+			if len(title) > 40 {
+				title = title[:37] + "..."
+			}
+			logger.TableRow(w, utils.TruncateURL(u.URL, 60), fmt.Sprintf("%d", u.StatusCode), title, u.Source)
+		},
+	})
 }
 
 func runQueryEndpoints(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
-	if !ok {
-		return
-	}
-
-	endpoints, err := database.GetEndpoints(scanID)
-	if err != nil {
-		logger.Error("Failed to query endpoints: %v", err)
-		return
-	}
-
-	if queryOutputJSON {
-		writeJSONOrPrint(endpoints, "")
-		return
-	}
-
-	if len(endpoints) == 0 {
-		logger.Info("No endpoints found.")
-		return
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	logger.TableHeader(w, "ENDPOINT", "METHOD", "SOURCE")
-	for _, e := range endpoints {
-		logger.TableRow(w, utils.TruncateURL(e.URL, 80), e.Method, e.Source)
-	}
-	w.Flush()
-
-	logger.Print("\n")
-	logger.Result(len(endpoints), "endpoints")
+	runStreamTableCmd(args, streamTableSpec[database.Endpoint]{
+		emptyMsg:    "No endpoints found.",
+		resultLabel: "endpoints",
+		headers:     []string{"ENDPOINT", "METHOD", "SOURCE"},
+		stream:      database.StreamEndpoints,
+		rawLine:     func(e database.Endpoint) string { return e.URL },
+		writeRow: func(w *tabwriter.Writer, e database.Endpoint) {
+			logger.TableRow(w, utils.TruncateURL(e.URL, 80), e.Method, e.Source)
+		},
+	})
 }
 
 func runQueryROI(cmd *cobra.Command, args []string) {
-	scanID, ok := parseScanIDArg(args[0])
+	scanID, ok := resolveQueryScanID(args)
 	if !ok {
 		return
 	}
+	opts := buildCLIQueryOpts(queryROILimit)
+	ctx := context.Background()
 
-	targets, err := database.GetRankedURLs(scanID, 0)
+	if queryOutputJSON {
+		err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+			return streamJSONArray(out, func(emit func(any) error) error {
+				return database.StreamROI(ctx, scanID, opts, func(t database.URLROI) error {
+					return emit(t)
+				})
+			})
+		})
+		if err != nil {
+			logger.Error("Failed to compute ROI targets: %v", err)
+		}
+		return
+	}
+
+	if queryRaw || queryScope {
+		count := 0
+		err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+			bw := bufio.NewWriterSize(out, 32*1024)
+			if err := database.StreamROI(ctx, scanID, opts, func(t database.URLROI) error {
+				count++
+				_, writeErr := bw.WriteString(t.URL + "\n")
+				return writeErr
+			}); err != nil {
+				return err
+			}
+			return bw.Flush()
+		})
+		if err != nil {
+			logger.Error("Failed to compute ROI targets: %v", err)
+			return
+		}
+		if queryOutputFile == "" && count == 0 {
+			logger.Info("No ROI-ranked URLs found.")
+		}
+		return
+	}
+
+	const maxDetailCards = 100
+	var detailSample []database.URLROI
+	count := 0
+
+	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		headerPrinted := false
+		if err := database.StreamROI(ctx, scanID, opts, func(t database.URLROI) error {
+			if !headerPrinted {
+				logger.TableHeader(w, "SCORE", "N-SCORE", "CONF", "STATUS", "URL", "SURFACES")
+				headerPrinted = true
+			}
+			writeROITableRow(w, t)
+			count++
+			if len(detailSample) < maxDetailCards {
+				detailSample = append(detailSample, t)
+			}
+			if count%500 == 0 {
+				return w.Flush()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return w.Flush()
+	})
 	if err != nil {
 		logger.Error("Failed to compute ROI targets: %v", err)
 		return
 	}
-
-	targets = filterROITargets(targets)
-
-	if queryLimit > 0 && len(targets) > queryLimit {
-		targets = targets[:queryLimit]
-	}
-
-	if len(targets) == 0 {
-		logger.Info("No ROI-ranked URLs found.")
-		return
-	}
-
-	if queryScope {
-		printROIScope(targets)
-		return
-	}
-
-	if queryOutputJSON {
-		writeJSONOrPrint(targets, queryOutputFile)
-		return
-	}
-
-	printROITable(targets)
-	printROIDetails(targets)
-
-	logger.Info("Showing %d ranked targets (max 3 per host)", len(targets))
-}
-
-// filterROITargets applies the --grep pattern filter to ROI targets
-func filterROITargets(targets []database.URLROI) []database.URLROI {
-	if queryGrep == "" {
-		return targets
-	}
-	var filtered []database.URLROI
-	pattern := strings.ToLower(queryGrep)
-	for _, t := range targets {
-		if strings.Contains(strings.ToLower(t.URL), pattern) ||
-			strings.Contains(strings.ToLower(t.Title), pattern) ||
-			strings.Contains(strings.ToLower(strings.Join(t.InterestingTerms, " ")), pattern) {
-			filtered = append(filtered, t)
+	if count == 0 {
+		if queryOutputFile == "" {
+			logger.Info("No ROI-ranked URLs found.")
 		}
-	}
-	return filtered
-}
-
-// printROIScope outputs raw URLs only, one per line (scope file mode)
-func printROIScope(targets []database.URLROI) {
-	var sb strings.Builder
-	for _, t := range targets {
-		sb.WriteString(t.URL)
-		sb.WriteByte('\n')
-	}
-	if queryOutputFile != "" {
-		if err := os.WriteFile(queryOutputFile, []byte(sb.String()), 0644); err != nil {
-			logger.Error("Failed to write scope file: %v", err)
-			return
-		}
-		logger.Success("Scope file saved: %s (%d URLs)", queryOutputFile, len(targets))
 		return
 	}
-	fmt.Print(sb.String())
-}
 
-// printROITable renders the ROI summary table
-func printROITable(targets []database.URLROI) {
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	logger.TableHeader(w, "SCORE", "N-SCORE", "CONF", "STATUS", "URL", "SURFACES")
-	for _, t := range targets {
-		surfaces := "-"
-		if len(t.AttackSurfaces) > 0 {
-			surfaces = strings.Join(t.AttackSurfaces, ",")
-			if len(surfaces) > 30 {
-				surfaces = surfaces[:27] + "..."
+	if queryOutputFile == "" {
+		if count <= maxDetailCards {
+			for _, t := range detailSample {
+				printROIDetailCard(t)
 			}
 		}
-		nScore := fmt.Sprintf("%d", t.NormalizedScore)
-		switch {
-		case t.NormalizedScore >= 70:
-			nScore = logger.BrightGreen + nScore + logger.Reset
-		case t.NormalizedScore >= 40:
-			nScore = logger.BrightYellow + nScore + logger.Reset
-		}
-		logger.TableRow(w,
-			fmt.Sprintf("%d", t.Score),
-			nScore,
-			t.Confidence,
-			fmt.Sprintf("%d", t.StatusCode),
-			utils.TruncateURL(t.URL, 65),
-			surfaces,
-		)
+		logger.Info("Showing %d ranked targets (max 3 per host)", count)
 	}
-	w.Flush()
 }
 
-// printROIDetails renders the per-target detail sections
-func printROIDetails(targets []database.URLROI) {
-	for _, t := range targets {
-		logger.Section("ROI %d (N:%d %s) - %s", t.Score, t.NormalizedScore, t.Confidence, t.URL)
-		if t.Title != "" {
-			logger.Print("  %sTitle:%s %s\n", logger.Dim, logger.Reset, t.Title)
+func writeROITableRow(w *tabwriter.Writer, t database.URLROI) {
+	surfaces := "-"
+	if len(t.AttackSurfaces) > 0 {
+		surfaces = strings.Join(t.AttackSurfaces, ",")
+		if len(surfaces) > 30 {
+			surfaces = surfaces[:27] + "..."
 		}
-		if len(t.AttackSurfaces) > 0 {
-			logger.Print("  %sAttack surfaces:%s %s\n", logger.Dim, logger.Reset, strings.Join(t.AttackSurfaces, ", "))
-		}
-		if len(t.Tech) > 0 {
-			logger.Print("  %sTech:%s %s\n", logger.Dim, logger.Reset, strings.Join(t.Tech, ", "))
-		}
-		if len(t.Reasons) > 0 {
-			logger.Print("  %sWhy it ranked:%s\n", logger.Dim, logger.Reset)
-			for _, reason := range t.Reasons {
-				logger.Print("    %s▸%s %s\n", logger.Dim, logger.Reset, reason)
-			}
-		}
-		logger.Print("\n")
 	}
+	nScore := fmt.Sprintf("%d", t.NormalizedScore)
+	switch {
+	case t.NormalizedScore >= 70:
+		nScore = logger.BrightGreen + nScore + logger.Reset
+	case t.NormalizedScore >= 40:
+		nScore = logger.BrightYellow + nScore + logger.Reset
+	}
+	logger.TableRow(w,
+		fmt.Sprintf("%d", t.Score),
+		nScore,
+		t.Confidence,
+		fmt.Sprintf("%d", t.StatusCode),
+		utils.TruncateURL(t.URL, 65),
+		surfaces,
+	)
+}
+
+func printROIDetailCard(t database.URLROI) {
+	logger.Section("ROI %d (N:%d %s) - %s", t.Score, t.NormalizedScore, t.Confidence, t.URL)
+	if t.Title != "" {
+		logger.Print("  %sTitle:%s %s\n", logger.Dim, logger.Reset, t.Title)
+	}
+	if len(t.AttackSurfaces) > 0 {
+		logger.Print("  %sAttack surfaces:%s %s\n", logger.Dim, logger.Reset, strings.Join(t.AttackSurfaces, ", "))
+	}
+	if len(t.Tech) > 0 {
+		logger.Print("  %sTech:%s %s\n", logger.Dim, logger.Reset, strings.Join(t.Tech, ", "))
+	}
+	if len(t.Reasons) > 0 {
+		logger.Print("  %sWhy it ranked:%s\n", logger.Dim, logger.Reset)
+		for _, reason := range t.Reasons {
+			logger.Print("    %s▸%s %s\n", logger.Dim, logger.Reset, reason)
+		}
+	}
+	logger.Print("\n")
 }

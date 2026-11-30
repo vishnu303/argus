@@ -23,7 +23,7 @@ func AddEndpoints(scanID int64, items []Endpoint) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO endpoints (scan_id, url, host, method, source) VALUES (?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO endpoints (scan_id, url, host, norm_host, method, source) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -44,11 +44,15 @@ func AddEndpoints(scanID int64, items []Endpoint) error {
 			}
 		}
 
-		if _, err := stmt.Exec(scanID, e.URL, host, e.Method, e.Source); err != nil {
+		if _, err := stmt.Exec(scanID, e.URL, host, NormalizeHostKey(host), e.Method, e.Source); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 func GetEndpoints(scanID int64) ([]Endpoint, error) {

@@ -47,6 +47,9 @@ func AddURL(scanID int64, rec URLRecord) error {
 		rec.Title, rec.Title,
 		rec.Tech, rec.Tech,
 	)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }
 
@@ -115,6 +118,7 @@ func AddURLsBatch(scanID int64, records []URLRecord) (int, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	bumpDataVersion()
 	return count, nil
 }
 

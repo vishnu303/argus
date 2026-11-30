@@ -37,9 +37,10 @@ To ensure consistency across CLI outputs and report outputs, maintain a strict b
 
 To allow manual findings exploration, the top-level command `chaathan query` launches a full-screen interactive TUI dashboard.
 - **Rules:**
-  1. **Dual Execution Modes:** The parent command `chaathan query [scan_id]` defaults to launching the interactive TUI dashboard (implemented in `pkg/tui/query_console.go`), while explicit subcommands (e.g. `chaathan query subdomains`) run in standard non-interactive terminal print mode.
-  2. **Filter and Search:** The TUI table views must dynamically search and filter rows in memory based on user input in the filter field.
-  3. **Detail Popup Overlay:** Keyboard `Enter` triggers a center-aligned details pop-up modal showing all structured fields, ensuring long strings are properly wrapped.
+  1. **Dual Execution Modes:** The parent command `chaathan query [scan_id] [--page-size N]` defaults to launching the interactive TUI dashboard (implemented across `pkg/tui/query_console.go`, `query_data.go`, `query_layout.go`, and `query_render.go`), while explicit subcommands (`subdomains`, `ports`, `vulns`, `urls`, `endpoints`, `roi`) accept an optional `[scan_id]` (defaulting to `database.GetLatestScanID()`), expose uniform SQL-backed flags (`--live`, `--grep`, `--limit`, `--offset`, `--raw`, `--json`, `-o`/`--output`), and stream output via `Stream*` + `streamJSONArray` for O(1) memory footprint.
+  2. **SQL-Backed Filter, Sort, Cursor Pagination & Async Queries:** All 6 TUI table views query via `pkg/database/query_pages.go` (`Query*PageWithOpts`) using indexed `norm_host` joins for `liveOnly`, index-only `GetTUIScanCounts` badge queries, lazy `temp._live_hosts` initialization, filtered `totalCount` caching, O(log N) keyset cursor pagination (`.`/`,`), deep page jumps (`g`, `G`, `<`, `>`, `:`), sort mode cycling (`o`/`O`), and async cancellable `QueryContext` execution when the TUI event loop is active.
+  3. **Detail Popup Overlay:** Keyboard `Enter` triggers a center-aligned details pop-up modal showing all structured fields, ensuring long strings are properly wrapped even when URL table cells use display `SetMaxWidth(80)`.
+  4. **Click-to-Copy & Bulk Export:** Left-clicking any data row (or pressing `c`/`y`, or clicking/pressing `c`/`y` inside the detail modal) across all 6 tabs copies that row's full target link via host clipboard utilities (`pkg/tui/clipboard.go`) and OSC 52 fallback. Pressing `e`/`E` opens a bulk export modal that streams all filtered links for the active tab to disk via `database.StreamFilteredLinks` and `bufio.Writer`. Category tabs in the tab bar are also directly clickable.
 
 ---
 

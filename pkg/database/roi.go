@@ -2,6 +2,7 @@ package database
 
 import (
 	"cmp"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -66,114 +67,30 @@ type mergedMetadata struct {
 	ParamCount          int
 }
 
-// roiData holds every dataset GetRankedURLs needs to score URLs.
-type roiData struct {
-	urls         []URL
-	endpoints    []Endpoint
-	vulns        []Vulnerability
-	ports        []Port
-	hostMetadata []HostMetadata
-	urlMetadata  []URLMetadata
-	gfMatches    map[string][]GFMatchResult
-}
-
-// roiIndex holds lookup tables built from roiData for O(1) access during scoring.
-type roiIndex struct {
-	hostMetadata    map[string]HostMetadata
-	urlMetadata     map[string]URLMetadata
+type roiScoringContext struct {
+	hostMetadataMap map[string]HostMetadata
+	urlMetadataMap  map[string]URLMetadata
 	endpointsByHost map[string]*endpointStats
 	exactVulnsByURL map[string]map[string]int
 	hostVulnsByHost map[string]map[string]int
 	portsByHost     map[string]int
+	gfMatches       map[string][]GFMatchResult
 }
 
-// TODO(roi-scaling): GetRankedURLs loads the full scan into memory;
-// for >100k-URL scans this should be rewritten to stream via rows.Next() and score incrementally.
-// GetRankedURLs computes ROI scores from persisted scan data without requiring
-// extra storage, so existing scans can be ranked immediately.
-func GetRankedURLs(scanID int64, limit int) ([]URLROI, error) {
-	if DB == nil {
-		return nil, ErrDBNotInitialized
-	}
-
-	data, err := loadROIData(scanID)
+func loadROIEndpointStats(scanID int64) (map[string]*endpointStats, error) {
+	rows, err := DB.Query(`SELECT url, source FROM endpoints WHERE scan_id = ?`, scanID)
 	if err != nil {
 		return nil, err
 	}
-
-	idx := buildROIIndex(data)
-
-	results := make([]URLROI, 0, len(data.urls))
-	for _, u := range data.urls {
-		results = append(results, scoreURL(u, idx, data.gfMatches))
-	}
-
-	return dedupeAndRank(results, limit), nil
-}
-
-// loadROIData fetches every dataset needed for ROI scoring.
-func loadROIData(scanID int64) (*roiData, error) {
-	urls, err := GetURLs(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	endpoints, err := GetEndpoints(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	vulns, err := GetVulnerabilities(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	ports, err := GetPorts(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	hostMetadata, err := GetHostMetadata(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	urlMetadata, err := GetURLMetadata(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	gfMatches, err := GetGFMatchesByScan(scanID)
-	if err != nil {
-		return nil, err
-	}
-
-	return &roiData{
-		urls:         urls,
-		endpoints:    endpoints,
-		vulns:        vulns,
-		ports:        ports,
-		hostMetadata: hostMetadata,
-		urlMetadata:  urlMetadata,
-		gfMatches:    gfMatches,
-	}, nil
-}
-
-// buildROIIndex builds lookup tables keyed by host or normalized URL.
-func buildROIIndex(data *roiData) *roiIndex {
-	hostMetadataMap := make(map[string]HostMetadata, len(data.hostMetadata))
-	for _, meta := range data.hostMetadata {
-		hostMetadataMap[strings.ToLower(strings.TrimSpace(meta.Host))] = meta
-	}
-
-	urlMetadataMap := make(map[string]URLMetadata, len(data.urlMetadata))
-	for _, meta := range data.urlMetadata {
-		urlMetadataMap[normalizeComparableURL(meta.URL)] = meta
-	}
+	defer rows.Close()
 
 	endpointsByHost := make(map[string]*endpointStats)
-	for _, ep := range data.endpoints {
-		host := extractHost(ep.URL)
+	for rows.Next() {
+		var rawURL, src string
+		if err := rows.Scan(&rawURL, &src); err != nil {
+			return nil, err
+		}
+		host := extractHost(rawURL)
 		if host == "" {
 			continue
 		}
@@ -183,19 +100,36 @@ func buildROIIndex(data *roiData) *roiIndex {
 			endpointsByHost[host] = stats
 		}
 		stats.Total++
-		stats.BySource[strings.ToLower(strings.TrimSpace(ep.Source))]++
+		stats.BySource[strings.ToLower(strings.TrimSpace(src))]++
 	}
+	return endpointsByHost, rows.Err()
+}
+
+func loadROIVulnCounts(scanID int64) (map[string]map[string]int, map[string]map[string]int, error) {
+	rows, err := DB.Query(`SELECT host, url, severity FROM vulnerabilities WHERE scan_id = ?`, scanID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
 
 	exactVulnsByURL := make(map[string]map[string]int)
 	hostVulnsByHost := make(map[string]map[string]int)
-	for _, vuln := range data.vulns {
-		sev := normalizeSeverity(vuln.Severity)
+	for rows.Next() {
+		var vHost, vSeverity string
+		var vURL sql.NullString
+		if err := rows.Scan(&vHost, &vURL, &vSeverity); err != nil {
+			return nil, nil, err
+		}
+		sev := normalizeSeverity(vSeverity)
 		if sev == "" {
 			sev = "info"
 		}
-
-		if vuln.URL != "" {
-			normURL := normalizeComparableURL(vuln.URL)
+		var rawURL string
+		if vURL.Valid {
+			rawURL = vURL.String
+		}
+		if rawURL != "" {
+			normURL := normalizeComparableURL(rawURL)
 			if normURL != "" {
 				if exactVulnsByURL[normURL] == nil {
 					exactVulnsByURL[normURL] = make(map[string]int)
@@ -204,9 +138,9 @@ func buildROIIndex(data *roiData) *roiIndex {
 			}
 		}
 
-		host := extractHost(vuln.URL)
+		host := extractHost(rawURL)
 		if host == "" {
-			host = extractHost(vuln.Host)
+			host = extractHost(vHost)
 		}
 		if host != "" {
 			if hostVulnsByHost[host] == nil {
@@ -215,34 +149,227 @@ func buildROIIndex(data *roiData) *roiIndex {
 			hostVulnsByHost[host][sev]++
 		}
 	}
+	return exactVulnsByURL, hostVulnsByHost, rows.Err()
+}
+
+func loadROIPortsByHost(scanID int64) (map[string]int, error) {
+	rows, err := DB.Query(`SELECT host FROM ports WHERE scan_id = ?`, scanID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 
 	portsByHost := make(map[string]int)
-	for _, p := range data.ports {
-		host := strings.ToLower(strings.TrimSpace(p.Host))
-		if host == "" {
-			continue
+	for rows.Next() {
+		var rawHost string
+		if err := rows.Scan(&rawHost); err != nil {
+			return nil, err
 		}
-		portsByHost[host]++
+		host := strings.ToLower(strings.TrimSpace(rawHost))
+		if host != "" {
+			portsByHost[host]++
+		}
+	}
+	return portsByHost, rows.Err()
+}
+
+func loadROIHostMetadataMap(scanID int64) (map[string]HostMetadata, error) {
+	rows, err := DB.Query(
+		`SELECT scan_id, host, base_url, headers_json, has_csp, has_cache_headers,
+		        login_surface, response_bytes, ssl_expired, ssl_self_signed,
+		        ssl_mismatch, weak_tls, has_js_secrets,
+		        cors_wildcard, has_insecure_cookies, has_session_cookie,
+		        has_dangerous_methods, created_at, updated_at
+		 FROM host_metadata WHERE scan_id = ?`,
+		scanID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]HostMetadata)
+	for rows.Next() {
+		var meta HostMetadata
+		var baseURLNull, headersJSONNull sql.NullString
+		if err := rows.Scan(
+			&meta.ScanID, &meta.Host, &baseURLNull, &headersJSONNull,
+			&meta.HasCSP, &meta.HasCacheHeaders, &meta.LoginSurface,
+			&meta.ResponseBytes, &meta.SSLExpired, &meta.SSLSelfSigned,
+			&meta.SSLMismatch, &meta.WeakTLS, &meta.HasJSSecrets,
+			&meta.CORSWildcard, &meta.HasInsecureCookies, &meta.HasSessionCookie,
+			&meta.HasDangerousMethods, &meta.CreatedAt, &meta.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if baseURLNull.Valid {
+			meta.BaseURL = baseURLNull.String
+		}
+		if headersJSONNull.Valid {
+			meta.HeadersJSON = headersJSONNull.String
+		}
+		out[strings.ToLower(strings.TrimSpace(meta.Host))] = meta
+	}
+	return out, rows.Err()
+}
+
+func loadROIURLMetadataMap(scanID int64) (map[string]URLMetadata, error) {
+	rows, err := DB.Query(
+		`SELECT scan_id, url, host, headers_json, has_csp, has_cache_headers,
+		        login_surface, response_bytes, form_count, has_file_upload,
+		        hidden_input_count, param_count, created_at, updated_at
+		 FROM url_metadata WHERE scan_id = ?`,
+		scanID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]URLMetadata)
+	for rows.Next() {
+		var meta URLMetadata
+		var hostNull, headersJSONNull sql.NullString
+		if err := rows.Scan(
+			&meta.ScanID, &meta.URL, &hostNull, &headersJSONNull,
+			&meta.HasCSP, &meta.HasCacheHeaders, &meta.LoginSurface,
+			&meta.ResponseBytes, &meta.FormCount, &meta.HasFileUpload,
+			&meta.HiddenInputCount, &meta.ParamCount, &meta.CreatedAt, &meta.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if hostNull.Valid {
+			meta.Host = hostNull.String
+		}
+		if headersJSONNull.Valid {
+			meta.HeadersJSON = headersJSONNull.String
+		}
+		out[normalizeComparableURL(meta.URL)] = meta
+	}
+	return out, rows.Err()
+}
+
+func loadROIScoringContext(scanID int64) (*roiScoringContext, error) {
+	endpointsByHost, err := loadROIEndpointStats(scanID)
+	if err != nil {
+		return nil, err
+	}
+	exactVulnsByURL, hostVulnsByHost, err := loadROIVulnCounts(scanID)
+	if err != nil {
+		return nil, err
+	}
+	portsByHost, err := loadROIPortsByHost(scanID)
+	if err != nil {
+		return nil, err
+	}
+	hostMetadataMap, err := loadROIHostMetadataMap(scanID)
+	if err != nil {
+		return nil, err
+	}
+	urlMetadataMap, err := loadROIURLMetadataMap(scanID)
+	if err != nil {
+		return nil, err
+	}
+	gfMatches, err := GetGFMatchesByScan(scanID)
+	if err != nil {
+		return nil, err
 	}
 
-	return &roiIndex{
-		hostMetadata:    hostMetadataMap,
-		urlMetadata:     urlMetadataMap,
+	return &roiScoringContext{
+		hostMetadataMap: hostMetadataMap,
+		urlMetadataMap:  urlMetadataMap,
 		endpointsByHost: endpointsByHost,
 		exactVulnsByURL: exactVulnsByURL,
 		hostVulnsByHost: hostVulnsByHost,
 		portsByHost:     portsByHost,
-	}
+		gfMatches:       gfMatches,
+	}, nil
 }
 
-// scoreURL computes the ROI score, reasons, and confidence for a single URL.
-func scoreURL(u URL, idx *roiIndex, gfMatches map[string][]GFMatchResult) URLROI {
+// GetRankedURLs computes ROI scores from persisted scan data in bounded keyset chunks
+// so large scans can be ranked on low-RAM hosts without materializing all tables.
+func GetRankedURLs(scanID int64, limit int) ([]URLROI, error) {
+	if DB == nil {
+		return nil, ErrDBNotInitialized
+	}
+
+	ctx, err := loadROIScoringContext(scanID)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []URLROI
+	var lastID int64
+	const chunkSize = 2000
+
+	for {
+		chunk, err := fetchURLChunk(scanID, lastID, chunkSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		for _, u := range chunk {
+			results = append(results, scoreURLWithContext(u, ctx))
+			lastID = u.ID
+		}
+		if len(chunk) < chunkSize {
+			break
+		}
+	}
+
+	return dedupeAndRank(results, limit), nil
+}
+
+func fetchURLChunk(scanID, lastID int64, chunkSize int) ([]URL, error) {
+	rows, err := DB.Query(
+		`SELECT id, scan_id, url, host, status_code, content_type, title, tech, source, created_at
+		 FROM urls WHERE scan_id = ? AND id > ? ORDER BY id LIMIT ?`,
+		scanID, lastID, chunkSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	chunk := make([]URL, 0, chunkSize)
+	for rows.Next() {
+		var u URL
+		var hostNull sql.NullString
+		var statusCode sql.NullInt64
+		var contentType, title, tech sql.NullString
+		if err := rows.Scan(&u.ID, &u.ScanID, &u.URL, &hostNull, &statusCode, &contentType, &title, &tech, &u.Source, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		if hostNull.Valid {
+			u.Host = hostNull.String
+		}
+		if statusCode.Valid {
+			u.StatusCode = int(statusCode.Int64)
+		}
+		if contentType.Valid {
+			u.ContentType = contentType.String
+		}
+		if title.Valid {
+			u.Title = title.String
+		}
+		if tech.Valid {
+			u.Tech = tech.String
+		}
+		chunk = append(chunk, u)
+	}
+	return chunk, rows.Err()
+}
+
+// scoreURLWithContext computes the ROI score, reasons, and confidence for a single URL.
+func scoreURLWithContext(u URL, ctx *roiScoringContext) URLROI {
 	host := extractHost(u.URL)
 	techs := parseTechList(u.Tech)
-	endpointData := idx.endpointsByHost[host]
-	exactCounts := cloneStringIntMap(idx.exactVulnsByURL[normalizeComparableURL(u.URL)])
-	hostCounts := subtractSeverityMaps(idx.hostVulnsByHost[host], exactCounts)
-	meta := mergeMetadata(idx.urlMetadata[normalizeComparableURL(u.URL)], idx.hostMetadata[host])
+	endpointData := ctx.endpointsByHost[host]
+	exactCounts := cloneStringIntMap(ctx.exactVulnsByURL[normalizeComparableURL(u.URL)])
+	hostCounts := subtractSeverityMaps(ctx.hostVulnsByHost[host], exactCounts)
+	meta := mergeMetadata(ctx.urlMetadataMap[normalizeComparableURL(u.URL)], ctx.hostMetadataMap[host])
 
 	roi := URLROI{
 		URL:             u.URL,
@@ -273,7 +400,7 @@ func scoreURL(u URL, idx *roiIndex, gfMatches map[string][]GFMatchResult) URLROI
 	scoreStatusCode(u.StatusCode, addPoints, signalCategories)
 	scoreTech(techs, addPoints, signalCategories)
 	scoreEndpoints(&roi, endpointData, addPoints, signalCategories)
-	scorePorts(&roi, idx.portsByHost[host], addPoints, signalCategories)
+	scorePorts(&roi, ctx.portsByHost[host], addPoints, signalCategories)
 	scoreVulns(exactCounts, hostCounts, addPoints, signalCategories)
 	scoreParameters(&roi, u.URL, addPoints)
 	scoreKeywords(&roi, u.URL+" "+u.Title, addPoints)
@@ -292,7 +419,7 @@ func scoreURL(u URL, idx *roiIndex, gfMatches map[string][]GFMatchResult) URLROI
 	}
 
 	scoreNonStandardPort(u.URL, addPoints)
-	scoreGFMatches(gfMatches[u.URL], addPoints, signalCategories)
+	scoreGFMatches(ctx.gfMatches[u.URL], addPoints, signalCategories)
 	scoreResponseBytes(meta, &roi, addPoints)
 	applyPenalties(&roi, u)
 
@@ -304,7 +431,7 @@ func scoreURL(u URL, idx *roiIndex, gfMatches map[string][]GFMatchResult) URLROI
 	// Compute confidence and attack surfaces from the signals collected
 	roi.SignalCount = len(signalCategories)
 	roi.Confidence = computeConfidence(signalCategories)
-	roi.AttackSurfaces = computeAttackSurfaces(&roi, meta, gfMatches[u.URL])
+	roi.AttackSurfaces = computeAttackSurfaces(&roi, meta, ctx.gfMatches[u.URL])
 
 	return roi
 }

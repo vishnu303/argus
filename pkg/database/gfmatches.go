@@ -57,7 +57,11 @@ func InsertGFMatches(scanID int64, matches []GFMatch) error {
 			return fmt.Errorf("failed to insert gf match for %q pattern %q: %w", urlStr, patternStr, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 // GFMatchResult holds a pattern match with its validation status.
@@ -122,5 +126,9 @@ func MarkHostsJSSecrets(scanID int64, hosts []string) error {
 			return fmt.Errorf("failed to flag JS secrets for %q: %w", host, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }

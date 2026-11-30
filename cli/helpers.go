@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/json"
-	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/vishnu303/chaathan/pkg/logger"
 	"github.com/vishnu303/chaathan/utils"
@@ -29,22 +31,77 @@ func parseDaysArg(arg string) (int, bool) {
 	return days, true
 }
 
-// writeJSONOrPrint writes indented JSON to a file if filePath is specified, otherwise prints to stdout.
-func writeJSONOrPrint(v interface{}, filePath string) {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		logger.Error("Failed to marshal JSON: %v", err)
-		return
+// withOutputWriter opens filePath (creating parent directories if needed) or passes os.Stdout
+// directly into fn, flushing and closing buffered file writes cleanly.
+func withOutputWriter(filePath string, fn func(io.Writer) error) error {
+	if filePath == "" {
+		return fn(os.Stdout)
 	}
-	if filePath != "" {
-		if err := os.WriteFile(filePath, data, 0644); err != nil {
-			logger.Error("Failed to write JSON output: %v", err)
-			return
+	if dir := filepath.Dir(filePath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
 		}
-		logger.Success("Results saved to: %s", filePath)
-		return
 	}
-	fmt.Println(string(data))
+	f, err := os.Create(filePath)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 32*1024)
+	runErr := fn(bw)
+	flushErr := bw.Flush()
+	closeErr := f.Close()
+	if runErr != nil {
+		return runErr
+	}
+	if flushErr != nil {
+		return flushErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	logger.Success("Results saved to: %s", filePath)
+	return nil
+}
+
+// streamJSONArray writes elements streamed from streamFn as an indented JSON array
+// without materializing the full result set in memory.
+func streamJSONArray(out io.Writer, streamFn func(emit func(any) error) error) error {
+	bw := bufio.NewWriterSize(out, 32*1024)
+	if _, err := bw.WriteString("[\n"); err != nil {
+		return err
+	}
+	first := true
+	err := streamFn(func(item any) error {
+		b, err := json.MarshalIndent(item, "  ", "  ")
+		if err != nil {
+			return err
+		}
+		if !first {
+			if _, err := bw.WriteString(",\n"); err != nil {
+				return err
+			}
+		}
+		first = false
+		if _, err := bw.WriteString("  "); err != nil {
+			return err
+		}
+		if _, err := bw.Write(b); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !first {
+		if _, err := bw.WriteString("\n"); err != nil {
+			return err
+		}
+	}
+	if _, err := bw.WriteString("]\n"); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // overrideConfigOverrides applies CLI-specific overrides to the global configuration.

@@ -21,18 +21,22 @@ func AddPorts(scanID int64, items []Port) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO ports (scan_id, host, port, protocol, service) VALUES (?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO ports (scan_id, host, norm_host, port, protocol, service) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
 	for _, p := range items {
-		if _, err := stmt.Exec(scanID, p.Host, p.Port, p.Protocol, p.Service); err != nil {
+		if _, err := stmt.Exec(scanID, p.Host, NormalizeHostKey(p.Host), p.Port, p.Protocol, p.Service); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
 }
 
 func GetPorts(scanID int64) ([]Port, error) {
