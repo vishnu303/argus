@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/test/pkg/runner/runnerfaketest"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/test/pkg/runner/runnerfaketest"
 )
 
 func TestToolBoxOptionsAndHelpers(t *testing.T) {
@@ -173,19 +173,31 @@ func TestRunAmassIntel(t *testing.T) {
 	ctx := context.Background()
 	err := tb.RunAmassIntel(ctx, "company_name", "root_domains.txt")
 	if err != nil {
-		t.Fatalf("unexpected error running RunAmassIntel: %v", err)
+		t.Fatalf("unexpected error running RunAmassIntel for org: %v", err)
 	}
 
 	if dr.LastCmd != "amass" {
 		t.Errorf("expected command 'amass', got %q", dr.LastCmd)
 	}
 
-	// Verify arguments: intel, -whois, -d, company_name, -o, root_domains.txt, -timeout, 45
 	argsJoined := strings.Join(dr.LastArgs, " ")
-	expectedArgs := []string{"intel", "-whois", "-d company_name", "-o root_domains.txt", "-timeout 45"}
-	for _, expected := range expectedArgs {
+	for _, expected := range []string{"intel", "-org company_name", "-o root_domains.txt", "-timeout 45"} {
 		if !strings.Contains(argsJoined, expected) {
-			t.Errorf("expected arguments to contain %q, got %q", expected, argsJoined)
+			t.Errorf("expected org arguments to contain %q, got %q", expected, argsJoined)
+		}
+	}
+	if strings.Contains(argsJoined, "-whois") {
+		t.Errorf("did not expect -whois for non-domain org input, got %q", argsJoined)
+	}
+
+	// Domain inputs should use reverse whois (-whois -d <domain>).
+	if err := tb.RunAmassIntel(ctx, "example.com", "root_domains.txt"); err != nil {
+		t.Fatalf("unexpected error running RunAmassIntel for domain: %v", err)
+	}
+	domainArgsJoined := strings.Join(dr.LastArgs, " ")
+	for _, expected := range []string{"intel", "-whois", "-d example.com", "-o root_domains.txt", "-timeout 45"} {
+		if !strings.Contains(domainArgsJoined, expected) {
+			t.Errorf("expected domain arguments to contain %q, got %q", expected, domainArgsJoined)
 		}
 	}
 }
@@ -400,14 +412,14 @@ func TestAppendCommonMatrix(t *testing.T) {
 	tb.WithGeneral(&config.GeneralConfig{UserAgent: "test_ua", Proxy: "http://proxy"})
 	tb.WithCustomAuth("cookie_val", []string{"X-Test: header_val"})
 
-	args := tb.AppendCommonTestHelper([]string{"initial"}, true, true, "-H", "-cookie", "-proxy")
+	args := tb.AppendCommonTestHelper([]string{"initial"}, true, true, "-H", "-H", "-proxy")
 	argsJoined := strings.Join(args, " ")
 
 	expected := []string{
 		"-H User-Agent: test_ua",
 		"-tls-impersonate",
 		"-H X-Test: header_val",
-		"-cookie cookie_val",
+		"-H Cookie: cookie_val",
 		"-proxy http://proxy",
 	}
 
@@ -581,4 +593,66 @@ func TestScannerRunsUseNoRetry(t *testing.T) {
 			t.Error("expected NoRetry set on nuclei WAF run")
 		}
 	})
+}
+
+func TestHttpxFlagsAndTLSImpersonationOrder(t *testing.T) {
+	ctx := context.Background()
+	dr := &runnerfaketest.DummyRunner{}
+	tb := tools.New(dr)
+	tb.Config.Httpx.FollowRedirects = true
+	tb.WithCustomAuth("sid=abc", []string{"X-Test: 1"})
+
+	checkHttpxArgs := func(name string, runFn func() error, wantRedirects bool) {
+		t.Helper()
+		if err := runFn(); err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		joined := strings.Join(dr.LastArgs, " ")
+		if strings.Contains(joined, " -cookie ") {
+			t.Errorf("%s: invalid -cookie flag present in %q", name, joined)
+		}
+		if !strings.Contains(joined, "-tls-impersonate chrome -H X-Test: 1 -H Cookie: sid=abc") {
+			t.Errorf("%s: expected '-tls-impersonate chrome' before '-H' headers & cookies, got %q", name, joined)
+		}
+		if wantRedirects && !strings.Contains(joined, "-follow-redirects") {
+			t.Errorf("%s: expected -follow-redirects when FollowRedirects=true, got %q", name, joined)
+		}
+	}
+
+	checkHttpxArgs("RunHttpx", func() error { return tb.RunHttpx(ctx, "in.txt", "out.json") }, true)
+	checkHttpxArgs("RunHttpxURLCheck", func() error { return tb.RunHttpxURLCheck(ctx, "in.txt", "out.txt") }, true)
+	checkHttpxArgs("RunHttpxFingerprint", func() error { return tb.RunHttpxFingerprint(ctx, "in.txt", "out.json") }, true)
+}
+
+func TestRunUncoverRejectsInvalidCensysFormat(t *testing.T) {
+	dr := &runnerfaketest.DummyRunner{}
+	tb := tools.New(dr)
+	tb.APIKeys = &config.APIKeysConfig{Censys: "single_token_without_colon"}
+
+	if err := tb.RunUncover(context.Background(), "target.com", "out.txt"); err == nil {
+		t.Fatal("expected error when Censys key lacks id:secret separator")
+	}
+}
+
+func TestRunSubfinderWritesAndCleansProviderConfig(t *testing.T) {
+	dr := &runnerfaketest.DummyRunner{}
+	tb := tools.New(dr)
+	tb.ResultDir = t.TempDir()
+	tb.APIKeys = &config.APIKeysConfig{VirusTotal: "vt_test_key"}
+
+	if err := tb.RunSubfinder(context.Background(), "example.com", filepath.Join(tb.ResultDir, "sub.txt")); err != nil {
+		t.Fatalf("RunSubfinder: %v", err)
+	}
+	var pcPath string
+	for i, arg := range dr.LastArgs {
+		if arg == "-pc" && i+1 < len(dr.LastArgs) {
+			pcPath = dr.LastArgs[i+1]
+		}
+	}
+	if pcPath == "" {
+		t.Fatalf("expected -pc provider-config flag in subfinder args, got %v", dr.LastArgs)
+	}
+	if _, err := os.Stat(pcPath); !os.IsNotExist(err) {
+		t.Errorf("expected temporary subfinder provider config %q to be removed after run, stat err=%v", pcPath, err)
+	}
 }

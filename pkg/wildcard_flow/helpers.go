@@ -1,17 +1,18 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 const (
@@ -39,21 +40,17 @@ func (c *Ctx) resumeOrSkip(stepName, stepHeader string) (bool, bool) {
 	return false, false
 }
 
-// markStepCompleteIfNoFailure marks the step as completed in the StateManager only if it hasn't failed.
+// markStepCompleteIfNoFailure marks the step as completed in the StateManager
+// only if it did not fail during this run and the scan has not been cancelled.
+// Historical FailedSteps entries from an earlier run are cleared by MarkStepComplete.
 func (c *Ctx) markStepCompleteIfNoFailure(stepName string) {
-	if c.StateMgr == nil || c.State == nil {
+	if c.StateMgr == nil || c.State == nil || c.cancelled() {
 		return
 	}
-	hasFailure := false
-	for _, fs := range c.State.FailedSteps {
-		if fs.Name == stepName {
-			hasFailure = true
-			break
-		}
+	if c.stepFailedThisRun != nil && c.stepFailedThisRun[stepName] {
+		return
 	}
-	if !hasFailure {
-		_ = c.StateMgr.MarkStepComplete(c.State, stepName)
-	}
+	_ = c.StateMgr.MarkStepComplete(c.State, stepName)
 }
 
 // markStepFailedSafe marks a step failed only when state tracking is active.
@@ -67,12 +64,17 @@ func (c *Ctx) markStepFailedSafe(stepName string, stepErr error) {
 	if c.cancelled() {
 		return
 	}
+	if c.stepFailedThisRun == nil {
+		c.stepFailedThisRun = make(map[string]bool)
+	}
+	c.stepFailedThisRun[stepName] = true
 	_ = c.StateMgr.MarkStepFailed(c.State, stepName, stepErr)
 }
 
-// markStepCompleteSafe marks a step complete only when state tracking is active.
+// markStepCompleteSafe marks a step complete only when state tracking is active
+// and the scan has not been cancelled.
 func (c *Ctx) markStepCompleteSafe(stepName string) {
-	if c.StateMgr == nil || c.State == nil {
+	if c.StateMgr == nil || c.State == nil || c.cancelled() {
 		return
 	}
 	_ = c.StateMgr.MarkStepComplete(c.State, stepName)
@@ -130,19 +132,175 @@ func drainSkipSignal(c *Ctx) {
 // File helpers
 // ─────────────────────────────────────────────────────────────
 
-// hostInScope reports whether a hostname is inside the scan scope. When no
-// scope filter is configured, only the target domain and its subdomains
-// qualify; with no domain at all nothing can be anchored, so everything
-// passes (the wildcard flow always sets c.Domain).
+// hostInScope reports whether a hostname is inside the scan scope. Explicit
+// out-of-scope rules and IP exclusions always reject matching targets. When
+// explicit in-scope patterns are configured, they define what is allowed;
+// otherwise (the default empty in_scope config), only the target domain and its
+// subdomains qualify. With neither ScopeFilter nor Domain set, everything
+// passes (used only by unit fixtures).
 func (c *Ctx) hostInScope(host string) bool {
+	if c == nil {
+		return true
+	}
+	host = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if host == "" {
+		return false
+	}
 	if c.ScopeFilter != nil {
-		return c.ScopeFilter.IsInScope(host) && !c.ScopeFilter.IsOutOfScope(host)
+		if c.ScopeFilter.IsOutOfScope(host) || c.ScopeFilter.IsIPExcluded(host) {
+			return false
+		}
+		if c.ScopeFilter.HasExplicitInScope() {
+			return c.ScopeFilter.IsInScope(host)
+		}
 	}
 	if c.Domain == "" {
 		return true
 	}
-	host = strings.ToLower(host)
-	return host == c.Domain || strings.HasSuffix(host, "."+c.Domain)
+	domain := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(c.Domain, ".")))
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+func (c *Ctx) portAllowed(port int) bool {
+	if c == nil || c.ScopeFilter == nil || port <= 0 {
+		return true
+	}
+	return c.ScopeFilter.IsPortAllowed(port)
+}
+
+func (c *Ctx) ipAllowed(ip string) bool {
+	if c == nil || c.ScopeFilter == nil {
+		return true
+	}
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return true
+	}
+	return !c.ScopeFilter.IsIPExcluded(ip)
+}
+
+func (c *Ctx) urlInScope(u *url.URL) bool {
+	if u == nil || u.Hostname() == "" || !c.hostInScope(u.Hostname()) {
+		return false
+	}
+	port := effectiveURLPort(u)
+	return c.portAllowed(port)
+}
+
+func effectiveURLPort(u *url.URL) int {
+	if u == nil {
+		return 0
+	}
+	if p := u.Port(); p != "" {
+		if port, err := strconv.Atoi(p); err == nil && port > 0 {
+			return port
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
+	}
+}
+
+// withScopedTempFile filters src line-by-line using keep and returns either src
+// (when c is nil and no filter is needed) or a temporary file path with cleanup.
+func withScopedTempFile(src string, keep func(string) bool) (string, func(), error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp("", "argus-scoped-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	scanner := utils.NewLargeScanner(in)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if keep(line) {
+			if _, wErr := fmt.Fprintln(tmp, line); wErr != nil {
+				tmp.Close()
+				cleanup()
+				return "", func() {}, wErr
+			}
+		}
+	}
+	if sErr := scanner.Err(); sErr != nil {
+		tmp.Close()
+		cleanup()
+		return "", func() {}, sErr
+	}
+	if cErr := tmp.Close(); cErr != nil {
+		cleanup()
+		return "", func() {}, cErr
+	}
+	return tmpPath, cleanup, nil
+}
+
+// filterHttpxFileToScope returns a scoped temp copy of an httpx JSONL file
+// respecting host, IP exclusion, and AllowedPorts rules.
+func (c *Ctx) filterHttpxFileToScope(src string) (string, func(), error) {
+	if c == nil || (c.ScopeFilter == nil && c.Domain == "") {
+		return src, func() {}, nil
+	}
+	return withScopedTempFile(src, func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return false
+		}
+		var rec struct {
+			URL  string `json:"url"`
+			Host string `json:"host"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+			return false
+		}
+		u, err := url.Parse(strings.TrimSpace(rec.URL))
+		if err != nil || !c.urlInScope(u) {
+			return false
+		}
+		if ip := strings.TrimSpace(rec.Host); net.ParseIP(ip) != nil && !c.ipAllowed(ip) {
+			return false
+		}
+		return true
+	})
+}
+
+// filterUncoverFileToScope returns a scoped temp copy of an uncover JSONL file.
+func (c *Ctx) filterUncoverFileToScope(src string) (string, func(), error) {
+	if c == nil || (c.ScopeFilter == nil && c.Domain == "") {
+		return src, func() {}, nil
+	}
+	return withScopedTempFile(src, func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return false
+		}
+		var rec struct {
+			Host string `json:"host"`
+			IP   string `json:"ip"`
+			Port int    `json:"port"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+			return false
+		}
+		if !c.ipAllowed(rec.IP) || !c.portAllowed(rec.Port) {
+			return false
+		}
+		target := strings.TrimSpace(rec.Host)
+		if target == "" {
+			target = strings.TrimSpace(rec.IP)
+		}
+		return target != "" && c.hostInScope(target)
+	})
 }
 
 // isDefaultSchemePort reports whether port is the well-known port for scheme.
@@ -182,11 +340,8 @@ func collectLiveHostTargetsFromHttpx(c *Ctx, inputFile, outputFile string) int {
 	var order []string
 	seenURLs := make(map[string]bool)
 
-	scanner := bufio.NewScanner(file)
-	// 4 MB max line buffer — httpx JSONL can exceed 1 MB when extensive
-	// tech detection, header data, or TLS info is emitted.
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
+	scanner := utils.NewLargeScanner(file)
+	// Keep 4 MB buffer for httpx JSONL lines that embed extensive tech/header data.
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -208,7 +363,7 @@ func collectLiveHostTargetsFromHttpx(c *Ctx, inputFile, outputFile string) int {
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
-		if !c.hostInScope(u.Hostname()) {
+		if !c.urlInScope(u) {
 			continue
 		}
 
@@ -277,10 +432,11 @@ func dedupeHostURLsFile(filePath string) {
 // hostnames (one per line) to outputFile. Returns the number written.
 // This converts Uncover's JSON format into a plain-text list that can be
 // merged into all_subdomains.txt by stepDNSConsolidation (Step 6).
-func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string) int {
+func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string, c *Ctx) int {
 	type uncoverLine struct {
 		Host string `json:"host"`
 		IP   string `json:"ip"`
+		Port int    `json:"port"`
 	}
 
 	f, err := os.Open(uncoverJSON)
@@ -295,9 +451,10 @@ func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string) in
 	}
 	defer out.Close()
 
+	targetDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(targetDomain), "."))
 	seen := make(map[string]bool)
 	count := 0
-	scanner := bufio.NewScanner(f)
+	scanner := utils.NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -307,11 +464,14 @@ func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string) in
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			continue
 		}
+		if c != nil && (!c.ipAllowed(rec.IP) || !c.portAllowed(rec.Port)) {
+			continue
+		}
 		host := rec.Host
 		if host == "" {
 			host = rec.IP
 		}
-		host = strings.ToLower(strings.TrimSpace(host))
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 		if host == "" || seen[host] {
 			continue
 		}
@@ -319,7 +479,11 @@ func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string) in
 		if utils.ValidateDomain(host) != nil {
 			continue
 		}
-		if targetDomain != "" && host != targetDomain && !strings.HasSuffix(host, "."+targetDomain) {
+		if c != nil {
+			if !c.hostInScope(host) {
+				continue
+			}
+		} else if targetDomain != "" && host != targetDomain && !strings.HasSuffix(host, "."+targetDomain) {
 			continue
 		}
 		seen[host] = true
@@ -327,6 +491,99 @@ func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string) in
 		count++
 	}
 	return count
+}
+
+func (c *Ctx) filterURLTextFileToScope(src string) (string, func(), error) {
+	if c == nil || (c.ScopeFilter == nil && c.Domain == "") {
+		return src, func() {}, nil
+	}
+	return withScopedTempFile(src, func(line string) bool {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			return false
+		}
+		u, err := url.Parse(fields[0])
+		if err != nil {
+			return false
+		}
+		return c.urlInScope(u)
+	})
+}
+
+func (c *Ctx) filterEndpointsFileToScope(src string) (string, func(), error) {
+	if c == nil || (c.ScopeFilter == nil && c.Domain == "") {
+		return src, func() {}, nil
+	}
+	return withScopedTempFile(src, func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return false
+		}
+		rawURL := trimmed
+		if parts := strings.Fields(trimmed); len(parts) >= 2 && utils.IsHTTPMethod(parts[0]) {
+			rawURL = parts[1]
+		}
+		if strings.HasPrefix(rawURL, "/") {
+			return true
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			if strings.Contains(rawURL, "://") {
+				return false
+			}
+			// Check schemeless host:port/path or relative endpoints cleanly.
+			if u2, err2 := url.Parse("https://" + rawURL); err2 == nil && u2.Hostname() != "" && strings.Contains(u2.Hostname(), ".") {
+				return c.urlInScope(u2)
+			}
+			return true
+		}
+		return c.urlInScope(u)
+	})
+}
+
+func (c *Ctx) filterNaabuFileInPlace(filePath string) {
+	if c == nil || c.ScopeFilter == nil || !utils.FileExists(filePath) {
+		return
+	}
+	_ = utils.FilterFileLines(filePath, func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return false
+		}
+		var host, ip string
+		var port int
+		if strings.HasPrefix(trimmed, "{") {
+			var rec struct {
+				Host string `json:"host"`
+				IP   string `json:"ip"`
+				Port int    `json:"port"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+				return false
+			}
+			ip = rec.IP
+			port = rec.Port
+			host = rec.Host
+			if host == "" {
+				host = ip
+			}
+		} else {
+			h, pStr, err := net.SplitHostPort(trimmed)
+			if err != nil {
+				return false
+			}
+			p, err := strconv.Atoi(pStr)
+			if err != nil {
+				return false
+			}
+			host = h
+			port = p
+			if net.ParseIP(h) != nil {
+				ip = h
+			}
+		}
+		return c.ipAllowed(ip) && c.portAllowed(port) && c.hostInScope(host)
+	})
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -356,9 +613,7 @@ func filterCNAMESubdomains(dnsxJSONFile, outputFile string) int {
 
 	seen := make(map[string]bool)
 	count := 0
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
+	scanner := utils.NewLargeScanner(file)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())

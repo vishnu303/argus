@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -7,8 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // moduleRegex validates Python module identifiers to prevent command injection or malformed paths.
@@ -44,9 +45,11 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	type pyTool struct{ name, pkg, cmd, module string }
 	var toInstall []pyTool
 	skippedCount := 0
+	invalidCount := 0
 	for _, t := range pyTools {
 		if !isValidPythonModule(t.module) {
 			progress.ItemFail(t.name, fmt.Sprintf("invalid module identifier: %s", t.module))
+			invalidCount++
 			continue
 		}
 		if !ctx.IsForceUpdate() && pythonToolInstalled(t.name, t.cmdName, t.module) {
@@ -65,16 +68,18 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	progress.Section("[3/6] Python Tools", detail)
 
 	if totalToInstall == 0 {
-		progress.ItemInfo("Nothing to do")
-		return 0, skippedCount, 0
+		if invalidCount == 0 {
+			progress.ItemInfo("Nothing to do")
+		}
+		return 0, skippedCount, invalidCount
 	}
 
-	tracker := progress.NewTracker(totalToInstall)
-	tracker.RunSpinner()
+	tracker := startSectionTracker(ctx, totalToInstall)
+	breakSysPkgs := pipSupportsBreakSystemPackages(ctx, pip)
 
 	for _, t := range toInstall {
 		tracker.Start(t.name)
-		args := []string{"install", "--break-system-packages", t.pkg}
+		args := pipInstallArgs(breakSysPkgs, t.pkg)
 		err := ctx.RunCommand(t.name, pip, args...)
 		if err != nil {
 			tracker.Fail(t.name, err.Error())
@@ -85,7 +90,11 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 		// urllib3.packages.six.moves, which it relies on.
 		// Force urllib3<2 to guarantee the working 1.26.x series is on disk.
 		if t.name == "sublist3r" {
-			pinErr := ctx.RunCommand(t.name+" (urllib3/requests pin)", pip, sublist3rPinArgs...)
+			pinArgs := sublist3rPinArgs
+			if !breakSysPkgs {
+				pinArgs = pipInstallArgs(false, "requests", "urllib3<2")
+			}
+			pinErr := ctx.RunCommand(t.name+" (urllib3/requests pin)", pip, pinArgs...)
 			if pinErr != nil {
 				tracker.Fail(t.name, "pin requests/urllib3 failed: "+pinErr.Error())
 				continue
@@ -103,6 +112,24 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 
 	i, _, f := tracker.Stats()
 	return i, skippedCount, f
+}
+
+// pipSupportsBreakSystemPackages probes whether the resolved pip binary
+// supports PEP 668's --break-system-packages flag (pip >= 23.0.1).
+func pipSupportsBreakSystemPackages(ctx *SetupContext, pip string) bool {
+	out, _ := exec.CommandContext(setupCtx(ctx), pip, "install", "--help").CombinedOutput()
+	return strings.Contains(string(out), "--break-system-packages")
+}
+
+// pipInstallArgs constructs arguments for `pip install`, adding
+// --break-system-packages only when supported by the host pip version.
+func pipInstallArgs(breakSysPkgs bool, pkgs ...string) []string {
+	args := make([]string, 0, len(pkgs)+2)
+	args = append(args, "install")
+	if breakSysPkgs {
+		args = append(args, "--break-system-packages")
+	}
+	return append(args, pkgs...)
 }
 
 // resolvePip returns the first available pip binary name, or "" if none found.

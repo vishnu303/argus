@@ -6,8 +6,8 @@ package company_flow
 import (
 	"path/filepath"
 
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -22,12 +22,14 @@ func stepCloudEnum(c *Ctx) flowkit.StepResult {
 
 	if !c.SkipCloudEnum {
 		logger.StepHeader("Step 3: Cloud Enumeration (Cloud Enum)")
-		cloudOut := filepath.Join(c.ResultDir, "cloud_enum")
+		cloudOut := filepath.Join(c.ResultDir, "cloud_enum.json")
 		logger.ToolStart("Cloud Enum")
 
 		if err := c.Tb.RunCloudEnum(c.GoCtx, c.Company, cloudOut); err != nil {
 			logger.ToolFail("Cloud Enum", err.Error())
-			c.Failed++
+			if !c.cancelled() {
+				c.Failed++
+			}
 			return flowkit.StepResult{Cancelled: c.cancelled(), Err: err}
 		} else {
 			logger.ToolDone("Cloud Enum")

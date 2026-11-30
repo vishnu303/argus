@@ -1,4 +1,4 @@
-module github.com/vishnu303/chaathan
+module github.com/vishnu303/argus
 
 go 1.26
 

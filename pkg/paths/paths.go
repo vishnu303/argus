@@ -1,4 +1,4 @@
-// Package paths provides centralised resolution of the Chaathan home directory
+// Package paths provides centralised resolution of the Argus home directory
 // and common sub-paths. It resolves os.UserHomeDir exactly once and fails
 // loudly so that callers never silently operate on "/" or an empty path.
 package paths
@@ -10,78 +10,81 @@ import (
 	"sync"
 )
 
-// chaathanHome is resolved once at startup via Init or lazily on first use.
+// argusHome is resolved once at startup via Init or lazily on first use.
 var (
-	chaathanHome string
-	initOnce     sync.Once
-	initErr      error
+	argusHome string
+	initOnce  sync.Once
+	initErr   error
 )
 
-// Init resolves the Chaathan home directory. It checks the CHAATHAN_HOME
-// environment variable first; if empty or unset, it defaults to ~/.chaathan.
+// Init resolves the Argus home directory. It checks the ARGUS_HOME
+// environment variable first; if empty or unset, it defaults to ~/.argus.
 // It must be called early in main() or a PersistentPreRun. Subsequent calls are no-ops.
 // Returns an error if the home directory cannot be determined.
 func Init() error {
 	initOnce.Do(func() {
-		if envHome := os.Getenv("CHAATHAN_HOME"); envHome != "" {
-			chaathanHome = filepath.Clean(envHome)
+		var candidate string
+		if envHome := os.Getenv("ARGUS_HOME"); envHome != "" {
+			candidate = filepath.Clean(envHome)
 		} else {
 			home, err := os.UserHomeDir()
 			if err != nil {
 				initErr = fmt.Errorf("cannot determine home directory: %w", err)
 				return
 			}
-			chaathanHome = filepath.Join(home, ".chaathan")
+			candidate = filepath.Join(home, ".argus")
 		}
 
-		// Guarantee home directory exists
-		if err := os.MkdirAll(chaathanHome, 0755); err != nil {
+		// Guarantee home directory exists before publishing argusHome
+		if err := os.MkdirAll(candidate, 0755); err != nil {
 			initErr = fmt.Errorf("cannot create home directory: %w", err)
+			return
 		}
+		argusHome = candidate
 	})
 	return initErr
 }
 
-// ChaathanHome returns the resolved ~/.chaathan directory.
+// ArgusHome returns the resolved ~/.argus directory.
 // Panics if Init() was never called or failed — this is intentional because
 // all callers previously used `home, _ := os.UserHomeDir()` which silently
 // produced broken paths.
-func ChaathanHome() string {
-	if chaathanHome == "" {
+func ArgusHome() string {
+	if argusHome == "" {
 		// Attempt lazy init for callers that didn't go through Init()
 		if err := Init(); err != nil {
-			panic("paths.ChaathanHome called before successful Init(): " + err.Error())
+			panic("paths.ArgusHome called before successful Init(): " + err.Error())
 		}
 	}
-	return chaathanHome
+	return argusHome
 }
 
-// StateDir returns the scan state directory (~/.chaathan/state). The caller must ensure this directory exists using os.MkdirAll.
+// StateDir returns the scan state directory (~/.argus/state). The caller must ensure this directory exists using os.MkdirAll.
 func StateDir() string {
-	return filepath.Join(ChaathanHome(), "state")
+	return filepath.Join(ArgusHome(), "state")
 }
 
-// ScansDir returns the default scans output directory (~/.chaathan/scans). The caller must ensure this directory exists using os.MkdirAll.
+// ScansDir returns the default scans output directory (~/.argus/scans). The caller must ensure this directory exists using os.MkdirAll.
 func ScansDir() string {
-	return filepath.Join(ChaathanHome(), "scans")
+	return filepath.Join(ArgusHome(), "scans")
 }
 
-// ReportsDir returns the reports directory (~/.chaathan/reports). The caller must ensure this directory exists using os.MkdirAll.
+// ReportsDir returns the reports directory (~/.argus/reports). The caller must ensure this directory exists using os.MkdirAll.
 func ReportsDir() string {
-	return filepath.Join(ChaathanHome(), "reports")
+	return filepath.Join(ArgusHome(), "reports")
 }
 
-// DatabasePath returns the default database path (~/.chaathan/chaathan.db).
+// DatabasePath returns the default database path (~/.argus/argus.db).
 func DatabasePath() string {
-	return filepath.Join(ChaathanHome(), "chaathan.db")
+	return filepath.Join(ArgusHome(), "argus.db")
 }
 
-// ConfigPath returns the default config file path (~/.chaathan/config.yaml).
+// ConfigPath returns the default config file path (~/.argus/config.yaml).
 func ConfigPath() string {
-	return filepath.Join(ChaathanHome(), "config.yaml")
+	return filepath.Join(ArgusHome(), "config.yaml")
 }
 
-// LogsDir returns the scan log directory (~/.chaathan/logs). The caller must ensure this directory exists using os.MkdirAll.
+// LogsDir returns the scan log directory (~/.argus/logs). The caller must ensure this directory exists using os.MkdirAll.
 func LogsDir() string {
-	return filepath.Join(ChaathanHome(), "logs")
+	return filepath.Join(ArgusHome(), "logs")
 }

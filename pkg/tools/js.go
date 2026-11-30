@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/utils"
 )
 
 // RunJsluiceURLs extracts URLs and API routes from a local JavaScript file

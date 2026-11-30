@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 func TestPaths(t *testing.T) {
@@ -13,14 +13,14 @@ func TestPaths(t *testing.T) {
 	tempDir := t.TempDir()
 
 	// Set the environment variable so we have a deterministic home directory
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 
 	err := paths.Init()
 	if err != nil {
 		t.Fatalf("unexpected error during paths.Init(): %v", err)
 	}
 
-	home := paths.ChaathanHome()
+	home := paths.ArgusHome()
 	if home != tempDir {
 		t.Errorf("expected home to be %q, got %q", tempDir, home)
 	}
@@ -44,7 +44,7 @@ func TestPaths(t *testing.T) {
 	}
 
 	db := paths.DatabasePath()
-	expectedDB := filepath.Join(tempDir, "chaathan.db")
+	expectedDB := filepath.Join(tempDir, "argus.db")
 	if db != expectedDB {
 		t.Errorf("expected db path %q, got %q", expectedDB, db)
 	}
@@ -67,7 +67,7 @@ func TestEnvHomeDirectoryCreation(t *testing.T) {
 
 	tempDir := t.TempDir()
 	nonExistentSubdir := filepath.Join(tempDir, "new_home_env")
-	t.Setenv("CHAATHAN_HOME", nonExistentSubdir)
+	t.Setenv("ARGUS_HOME", nonExistentSubdir)
 
 	err := paths.Init()
 	if err != nil {
@@ -78,4 +78,25 @@ func TestEnvHomeDirectoryCreation(t *testing.T) {
 	if _, err := os.Stat(nonExistentSubdir); os.IsNotExist(err) {
 		t.Errorf("expected directory %q to be created, but it does not exist", nonExistentSubdir)
 	}
+}
+
+func TestPaths_FailedMkdirAllDoesNotPublishArgusHome(t *testing.T) {
+	paths.ResetForTest()
+	defer paths.ResetForTest()
+
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGUS_HOME", filepath.Join(blocker, "child"))
+
+	if err := paths.Init(); err == nil {
+		t.Fatalf("expected paths.Init() to fail when ARGUS_HOME parent is a file")
+	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Errorf("expected ArgusHome() to panic when Init() failed rather than returning an uncreated dir")
+		}
+	}()
+	_ = paths.ArgusHome()
 }

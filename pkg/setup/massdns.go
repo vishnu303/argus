@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // installMassDNSSection clones, compiles, and installs MassDNS from source.
@@ -28,8 +28,7 @@ func installMassDNSSection(ctx *SetupContext) (installed, skipped, failed int) {
 		return 0, 0, 0
 	}
 
-	tracker := progress.NewTracker(3) // 3 stages: clone, compile, and install
-	tracker.RunSpinner()
+	tracker := startSectionTracker(ctx, 3) // 3 stages: clone, compile, and install
 
 	goPath, err := resolveGOPATH() // Resolve GOPATH and check errors
 	if err != nil {

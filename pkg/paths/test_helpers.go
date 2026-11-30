@@ -4,7 +4,7 @@ import "sync"
 
 // ResetForTest resets the paths package-level state for unit testing.
 func ResetForTest() {
-	chaathanHome = ""
+	argusHome = ""
 	initOnce = sync.Once{}
 	initErr = nil
 }

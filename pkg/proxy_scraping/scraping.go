@@ -4,17 +4,22 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/tools"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/utils"
 )
 
 // HarvestConfig controls the proxy scraping and validation.
@@ -93,7 +98,7 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 	// 1. Verify mubeng is installed
 	mubengPath, err := exec.LookPath("mubeng")
 	if err != nil {
-		return nil, fmt.Errorf("mubeng not found: install via 'chaathan setup' or 'go install github.com/mubeng/mubeng@latest'")
+		return nil, fmt.Errorf("mubeng not found: install via 'argus setup' or 'go install github.com/mubeng/mubeng@latest'")
 	}
 
 	// 2. Setup working directory
@@ -176,12 +181,14 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 	// 6. Read valid proxies
 	allValid := readProxyLines(liveProxiesPath)
 
-	// 7. Write to pool
-	proxyListFile := filepath.Join(cfg.OutputDir, "proxy_pool.txt")
+	// 7. Write to pool only when at least one valid proxy was verified.
+	proxyListFile := ""
 	if len(allValid) > 0 {
-		if err := os.WriteFile(proxyListFile, []byte(strings.Join(allValid, "\n")+"\n"), 0644); err != nil {
+		candidate := filepath.Join(cfg.OutputDir, "proxy_pool.txt")
+		if err := os.WriteFile(candidate, []byte(strings.Join(allValid, "\n")+"\n"), 0644); err != nil {
 			return nil, fmt.Errorf("cannot write proxy pool file: %w", err)
 		}
+		proxyListFile = candidate
 	}
 
 	return &HarvestResult{
@@ -235,12 +242,14 @@ func runMubengCheck(ctx, harvestCtx context.Context, cmd *exec.Cmd) error {
 // readProxyLines returns the non-empty lines of the file at path.
 // Missing or unreadable files yield an empty result.
 func readProxyLines(path string) []string {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
+
 	var lines []string
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner := utils.NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line != "" {
@@ -319,6 +328,8 @@ func collectProxySources(proxyTypes []string) []proxySource {
 	return sources
 }
 
+const maxProxySourceBytes = 10 << 20 // 10 MiB cap per upstream proxy list
+
 // fetchOneSource downloads a single proxy list and returns the parsed
 // proxy URLs. Failures yield an empty result.
 func fetchOneSource(ctx context.Context, client *http.Client, src proxySource) []string {
@@ -338,10 +349,20 @@ func fetchOneSource(ctx context.Context, client *http.Client, src proxySource) [
 		return nil
 	}
 
-	return parseProxyLines(bufio.NewScanner(resp.Body), src.protocol)
+	return parseProxyLines(utils.NewLargeScanner(io.LimitReader(resp.Body, maxProxySourceBytes)), src.protocol)
 }
 
-// parseProxyLines extracts proxy URLs from a line stream, tagging bare
+// isValidHostPort validates a host:port pair with a numeric TCP port (1..65535).
+func isValidHostPort(hp string) bool {
+	host, portStr, err := net.SplitHostPort(hp)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+// parseProxyLines extracts validated proxy URLs from a line stream, tagging bare
 // host:port entries with the given protocol.
 func parseProxyLines(scanner *bufio.Scanner, protocol string) []string {
 	var localProxies []string
@@ -350,12 +371,18 @@ func parseProxyLines(scanner *bufio.Scanner, protocol string) []string {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "<") {
 			continue
 		}
-		// Basic sanity check for host:port format
-		if strings.Contains(line, ":") && !strings.Contains(line, "://") {
-			localProxies = append(localProxies, fmt.Sprintf("%s://%s", protocol, line))
-		} else if strings.Contains(line, "://") {
-			localProxies = append(localProxies, line)
+		if strings.Contains(line, "://") {
+			if parsed, err := url.Parse(line); err == nil && parsed.Scheme != "" && isValidHostPort(parsed.Host) {
+				localProxies = append(localProxies, line)
+			}
+			continue
 		}
+		if isValidHostPort(line) {
+			localProxies = append(localProxies, fmt.Sprintf("%s://%s", protocol, line))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		logger.FileDebug("proxy source stream error (%s): %v", protocol, err)
 	}
 	return localProxies
 }

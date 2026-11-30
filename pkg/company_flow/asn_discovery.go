@@ -6,9 +6,9 @@ package company_flow
 import (
 	"path/filepath"
 
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -27,7 +27,9 @@ func stepMetabigor(c *Ctx) flowkit.StepResult {
 
 		if err := c.Tb.RunMetabigorNet(c.GoCtx, c.Company, asnOut); err != nil {
 			logger.ToolFail("Metabigor", err.Error())
-			c.Failed++
+			if !c.cancelled() {
+				c.Failed++
+			}
 			return flowkit.StepResult{Cancelled: c.cancelled(), Err: err}
 		} else {
 			count, _ := utils.CountFileLines(asnOut)

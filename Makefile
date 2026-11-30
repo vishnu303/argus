@@ -1,11 +1,11 @@
-# Chaathan - Pentesting Recon Framework
+# Argus - Pentesting Recon Framework
 # Makefile for build, install, and development tasks
 
 SHELL := /bin/bash
-BINARY_NAME := chaathan
+BINARY_NAME := argus
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 BUILD_TIME := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-GOFLAGS := -buildvcs=false -ldflags "-s -w -X github.com/vishnu303/chaathan/cli.Version=$(VERSION) -X github.com/vishnu303/chaathan/cli.BuildTime=$(BUILD_TIME)"
+GOFLAGS := -buildvcs=false -ldflags "-s -w -X github.com/vishnu303/argus/cli.Version=$(VERSION) -X github.com/vishnu303/argus/cli.BuildTime=$(BUILD_TIME)"
 INSTALL_DIR := /usr/local/bin
 GO_BIN := $(shell command -v go 2>/dev/null || echo "/usr/local/go/bin/go")
 
@@ -21,7 +21,7 @@ RESET  := \033[0m
 .PHONY: all build install uninstall clean test test-pkg vet lint setup tools-check help dev version check-go install-go
 
 help: ## Show this help message with dynamic target listings
-	@echo "Chaathan Makefile"
+	@echo "Argus Makefile"
 	@echo ""
 	@echo "Usage:"
 	@echo "  make <target>"
@@ -67,31 +67,31 @@ install-go: ## Download and install the latest Go binary globally to /usr/local/
 	(if [ -f ~/.zshrc ]; then grep -q '/usr/local/go/bin' ~/.zshrc || echo 'export PATH=$$PATH:/usr/local/go/bin' >> ~/.zshrc; fi) && \
 	echo "✅ Go installed: $$(/usr/local/go/bin/go version)"
 
-build: check-go ## Build the chaathan binary with version flags
+build: check-go ## Build the argus binary with version flags
 	@printf "$(BLUE)[BUILD]$(RESET) Building $(BINARY_NAME) $(VERSION)...\n"
 	@PATH=$$PATH:/usr/local/go/bin $(GO_BIN) build $(GOFLAGS) -o $(BINARY_NAME) .
 	@printf "$(GREEN)[BUILD]$(RESET) ✅ Built: ./$(BINARY_NAME)\n"
 
-install: build ## Build and install the chaathan binary to the system path
+install: build ## Build and install the argus binary to the system path
 	@printf "$(BLUE)[INSTALL]$(RESET) Installing to $(INSTALL_DIR)/$(BINARY_NAME)...\n"
 	@sudo mkdir -p $(INSTALL_DIR)
 	@sudo install -m 0755 $(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
 	@printf "$(GREEN)[INSTALL]$(RESET) ✅ Installed: $(INSTALL_DIR)/$(BINARY_NAME)\n"
 
-uninstall: ## Remove the chaathan binary from the system path
+uninstall: ## Remove the argus binary from the system path
 	@printf "$(RED)[UNINSTALL]$(RESET) Removing $(INSTALL_DIR)/$(BINARY_NAME)...\n"
 	@sudo rm -f $(INSTALL_DIR)/$(BINARY_NAME)
 	@printf "$(GREEN)[UNINSTALL]$(RESET) ✅ Uninstalled\n"
 
 clean: ## Remove compiled binaries and temporary build artifacts
 	@printf "$(YELLOW)[CLEAN]$(RESET) Cleaning...\n"
-	@rm -f $(BINARY_NAME) chaathan-flow chaathan-test main coverage.out
+	@rm -f $(BINARY_NAME) main coverage.out
 	@PATH=$$PATH:/usr/local/go/bin $(GO_BIN) clean
 	@printf "$(GREEN)[CLEAN]$(RESET) ✅ Clean completed\n"
 
 test: ## Run the Go unit test suite with race detection and coverage
 	@printf "$(MAGENTA)[TEST]$(RESET) Running tests...\n"
-	@PATH=$$PATH:/usr/local/go/bin $(GO_BIN) test -race -count=1 -coverpkg=github.com/vishnu303/chaathan/pkg/...,github.com/vishnu303/chaathan/utils/... -coverprofile=coverage.out ./...
+	@PATH=$$PATH:/usr/local/go/bin $(GO_BIN) test -race -count=1 -coverpkg=github.com/vishnu303/argus/pkg/...,github.com/vishnu303/argus/utils/... -coverprofile=coverage.out ./...
 	@printf "$(GREEN)[TEST]$(RESET) ✅ Tests passed\n"
 
 test-pkg: ## Run tests for a single package (usage: make test-pkg PKG=./test/pkg/wildcard_flow/...)
@@ -118,7 +118,7 @@ setup: build ## Build and execute the environment installer for third-party tool
 	@./$(BINARY_NAME) setup
 	@printf "$(GREEN)[SETUP]$(RESET) ✅ Setup complete\n"
 
-tools-check: build ## Verify the path installation status of all 30 external tools
+tools-check: build ## Verify the path installation status of all 25 external tools
 	@./$(BINARY_NAME) tools check
 
 dev: build ## Run status check command under development mode

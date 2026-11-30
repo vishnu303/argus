@@ -3,12 +3,14 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
 )
 
 var deleteCmd = &cobra.Command{
@@ -88,6 +90,12 @@ func runDeleteTarget(cmd *cobra.Command, args []string) {
 	logger.Info("  Scans: %d, Subdomains: %d, Ports: %d, URLs: %d, Vulns: %d",
 		stats["scans"], stats["subdomains"], stats["ports"], stats["urls"], stats["vulnerabilities"])
 
+	// Snapshot scans before DB deletion so ResultDir and state files remain discoverable.
+	scans, scansErr := database.GetScansByTarget(target)
+	if scansErr != nil {
+		logger.Warning("Could not inspect scan directories before delete: %v", scansErr)
+	}
+
 	// Delete from database
 	deleted, err := database.DeleteScansByTarget(target)
 	if err != nil {
@@ -95,12 +103,17 @@ func runDeleteTarget(cmd *cobra.Command, args []string) {
 		return
 	}
 
+	stateMgr := scan.NewManager(paths.StateDir())
+	for _, s := range scans {
+		_ = stateMgr.DeleteState(s.ID)
+	}
+
 	logger.Success("Deleted %d scan(s) for target: %s", deleted, target)
 
 	// Optionally delete files
 	if deleteFiles {
 		logger.Info("Deleting result files...")
-		deleteResultFiles(target)
+		deleteResultFiles(target, scans)
 	}
 
 	// Vacuum database
@@ -121,13 +134,13 @@ func runDeleteScan(cmd *cobra.Command, args []string) {
 	}
 
 	// Get scan info
-	scan, err := database.GetScan(scanID)
+	rec, err := database.GetScan(scanID)
 	if err != nil {
 		logger.Error("Scan not found: %v", err)
 		return
 	}
 
-	logger.Info("Deleting scan #%d for %s...", scanID, scan.Target)
+	logger.Info("Deleting scan #%d for %s...", scanID, rec.Target)
 
 	// Delete from database
 	if err := database.DeleteScan(scanID); err != nil {
@@ -136,11 +149,12 @@ func runDeleteScan(cmd *cobra.Command, args []string) {
 	}
 
 	logger.Success("Scan #%d deleted", scanID)
+	_ = scan.NewManager(paths.StateDir()).DeleteState(scanID)
 
 	// Optionally delete files
-	if deleteFiles && scan.ResultDir != "" {
-		logger.Info("Deleting result files: %s", scan.ResultDir)
-		if err := os.RemoveAll(scan.ResultDir); err != nil {
+	if deleteFiles && rec.ResultDir != "" {
+		logger.Info("Deleting result files: %s", rec.ResultDir)
+		if err := os.RemoveAll(rec.ResultDir); err != nil {
 			logger.Warning("Failed to delete files: %v", err)
 		} else {
 			logger.Success("Result files deleted")
@@ -157,18 +171,23 @@ func runDeleteOld(cmd *cobra.Command, args []string) {
 	logger.Info("Deleting scans older than %d days...", days)
 
 	// Delete old scans
-	deleted, err := database.PurgeOldScans(days)
+	deletedIDs, err := database.PurgeOldScansWithIDs(days)
 	if err != nil {
 		logger.Error("Failed to purge old scans: %v", err)
 		return
 	}
 
-	if deleted == 0 {
+	if len(deletedIDs) == 0 {
 		logger.Info("No scans older than %d days found.", days)
 		return
 	}
 
-	logger.Success("Deleted %d old scan(s)", deleted)
+	stateMgr := scan.NewManager(paths.StateDir())
+	for _, scanID := range deletedIDs {
+		_ = stateMgr.DeleteState(scanID)
+	}
+
+	logger.Success("Deleted %d old scan(s)", len(deletedIDs))
 
 	// Vacuum database
 	if deleteVacuum {
@@ -204,36 +223,50 @@ func runDeleteList(cmd *cobra.Command, args []string) {
 
 	logger.Info("\nTotal: %d targets", len(targets))
 	logger.Info("\nTo delete a target's data:")
-	logger.Info("  chaathan delete target <domain>")
+	logger.Info("  argus delete target <domain>")
 }
 
-func deleteResultFiles(target string) {
-	// Get all scans for this target to find result directories
-	scans, err := database.GetScansByTarget(target)
-	if err != nil {
-		logger.Warning("Could not get scan directories: %v", err)
-		return
-	}
-
-	for _, scan := range scans {
-		if scan.ResultDir != "" {
-			if _, err := os.Stat(scan.ResultDir); err == nil {
-				if err := os.RemoveAll(scan.ResultDir); err != nil {
-					logger.Warning("Failed to delete %s: %v", scan.ResultDir, err)
-				} else {
-					logger.SubStep("Deleted: %s", scan.ResultDir)
-				}
+func deleteResultFiles(target string, scans []database.Scan) {
+	seenDirs := make(map[string]bool)
+	for _, sc := range scans {
+		if sc.ResultDir == "" {
+			continue
+		}
+		cleanDir := filepath.Clean(sc.ResultDir)
+		if seenDirs[cleanDir] {
+			continue
+		}
+		seenDirs[cleanDir] = true
+		if _, err := os.Stat(cleanDir); err == nil {
+			if err := os.RemoveAll(cleanDir); err != nil {
+				logger.Warning("Failed to delete %s: %v", cleanDir, err)
+			} else {
+				logger.SubStep("Deleted: %s", cleanDir)
 			}
 		}
 	}
 
-	// Also try the default location
-	defaultDir := filepath.Join(paths.ScansDir(), target)
-	if _, err := os.Stat(defaultDir); err == nil {
-		if err := os.RemoveAll(defaultDir); err != nil {
-			logger.Warning("Failed to delete %s: %v", defaultDir, err)
-		} else {
-			logger.SubStep("Deleted: %s", defaultDir)
+	// Also try the default location strictly contained under paths.ScansDir().
+	if defaultDir, ok := safeScanSubdir(paths.ScansDir(), target); ok && !seenDirs[defaultDir] {
+		if _, err := os.Stat(defaultDir); err == nil {
+			if err := os.RemoveAll(defaultDir); err != nil {
+				logger.Warning("Failed to delete %s: %v", defaultDir, err)
+			} else {
+				logger.SubStep("Deleted: %s", defaultDir)
+			}
 		}
 	}
+}
+
+func safeScanSubdir(baseDir, target string) (string, bool) {
+	if target == "" || target == "." || target == ".." || strings.ContainsAny(target, `/\`) {
+		return "", false
+	}
+	baseClean := filepath.Clean(baseDir)
+	joined := filepath.Clean(filepath.Join(baseClean, target))
+	rel, err := filepath.Rel(baseClean, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return joined, true
 }

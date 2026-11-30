@@ -10,17 +10,17 @@ import (
 	"os/exec"
 )
 
-// ToolInfo describes one external tool that Chaathan integrates with.
+// ToolInfo describes one external tool that Argus integrates with.
 type ToolInfo struct {
 	Name        string // binary name (e.g. "subfinder")
 	Category    string // display group (e.g. "Enum", "DNS", "Vuln")
 	Description string // one-line purpose
-	Required    bool   // Required = blocks chaathan setup success if missing; does NOT mean every scan uses it (most have --skip-* flags)
+	Required    bool   // Required = blocks argus setup success if missing; does NOT mean every scan uses it (most have --skip-* flags)
 	InstallURL  string // `go install` URL — empty for non-Go tools
 }
 
 // allTools is the canonical tool catalogue. Order determines display
-// order in `chaathan tools list` and `chaathan tools check`.
+// order in `argus tools list` and `argus tools check`.
 var allTools = []ToolInfo{
 	// Subdomain Enumeration
 	{Name: "subfinder", Category: "Enum", Description: "Passive subdomain discovery", Required: true, InstallURL: "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"},

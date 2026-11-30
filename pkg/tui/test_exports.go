@@ -7,8 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 var TruncateText = truncateText
@@ -96,7 +97,8 @@ func (q *QueryConsole) CopySelectedForTest() {
 
 func (q *QueryConsole) SetShowLiveOnlyForTest(liveOnly bool) {
 	q.showLiveOnly = liveOnly
-	q.currentPage[q.ActiveTab] = 0
+	q.currentPage = [6]int{}
+	q.pageCursors = [6]database.PageCursorPair{}
 	q.pendingCursor = nil
 	q.populateTable(q.ActiveTab)
 }
@@ -172,9 +174,37 @@ func (q *QueryConsole) ExportFilteredForTest(outPath string) (int, error) {
 
 func (q *QueryConsole) SetFilterForTest(filter string) {
 	q.FilterText = filter
-	q.currentPage[q.ActiveTab] = 0
+	q.currentPage = [6]int{}
+	q.pageCursors = [6]database.PageCursorPair{}
 	q.pendingCursor = nil
 	q.populateTable(q.ActiveTab)
+}
+
+func (q *QueryConsole) GetPageCursorsForTest(tabIdx int) database.PageCursorPair {
+	return q.pageCursors[tabIdx]
+}
+
+// RunDashboardDeleteConfirmForTest opens the dashboard delete confirm modal and activates "Yes".
+func RunDashboardDeleteConfirmForTest(s database.Scan) (hasConfirm, hasError bool) {
+	d := &dashboard{
+		app:        tview.NewApplication(),
+		leftList:   tview.NewList(),
+		middleText: tview.NewTextView(),
+		rightText:  tview.NewTextView(),
+		topStats:   tview.NewTextView(),
+		pages:      tview.NewPages(),
+	}
+	d.pages.AddPage("main", d.leftList, true, true)
+	d.app.SetRoot(d.pages, true)
+	d.showDeleteConfirm(s)
+	_, front := d.pages.GetFrontPage()
+	if modal, ok := front.(*tview.Modal); ok {
+		d.app.SetFocus(modal)
+		if ih := modal.InputHandler(); ih != nil {
+			ih(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(p tview.Primitive) { d.app.SetFocus(p) })
+		}
+	}
+	return d.pages.HasPage("delete_confirm"), d.pages.HasPage("delete_error")
 }
 
 func (q *QueryConsole) BuildRootLayoutForTest() *tview.Flex {

@@ -5,14 +5,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 // Runner executes an external command, optionally with retries and a timeout.
@@ -199,7 +201,7 @@ func (r *NativeRunner) runOnce(ctx context.Context, command string, args []strin
 		logger.Command(cmdStr)
 	}
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr syncBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -237,13 +239,16 @@ func (r *DockerRunner) Run(ctx context.Context, command string, args []string, o
 }
 
 func (r *DockerRunner) runOnce(ctx context.Context, command string, args []string, options *RunOptions) (string, error) {
+	image := getDockerImage(command)
+	if image == "alpine" {
+		return "", fmt.Errorf("tool %q has no Docker image (runs as alpine stub); rerun with -m native for this step", command)
+	}
+
 	mountDir := options.Dir
 	if mountDir == "" {
 		mountDir, _ = os.Getwd()
 	}
-	translatedArgs := translatePathsForDocker(args, mountDir)
-
-	image := getDockerImage(command)
+	translatedArgs, extraMounts := translatePathsForDocker(args, mountDir)
 
 	// We do NOT use -t (tty) here because it messes up output capturing usually
 	dockerArgs := []string{"run", "--rm", "-i"}
@@ -253,6 +258,9 @@ func (r *DockerRunner) runOnce(ctx context.Context, command string, args []strin
 		dockerArgs = append(dockerArgs, "-v", fmt.Sprintf("%s:/data", options.Dir))
 	} else {
 		dockerArgs = append(dockerArgs, "-v", fmt.Sprintf("%s:/data", mountDir))
+	}
+	for _, m := range extraMounts {
+		dockerArgs = append(dockerArgs, "-v", m)
 	}
 	dockerArgs = append(dockerArgs, "-w", "/data")
 
@@ -284,7 +292,7 @@ func (r *DockerRunner) runOnce(ctx context.Context, command string, args []strin
 
 	dockerArgs = append(dockerArgs, translatedArgs...)
 
-	cmdStr := formatDockerCmdStr(dockerArgs, options)
+	cmdStr := formatDockerCmdStr(command, dockerArgs, options)
 	// Always write command to log file (file-only, no terminal noise)
 	logger.LogCommand(cmdStr)
 	if r.Verbose {
@@ -293,7 +301,7 @@ func (r *DockerRunner) runOnce(ctx context.Context, command string, args []strin
 
 	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr syncBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -354,6 +362,31 @@ func startAndWait(ctx context.Context, cmd *exec.Cmd) error {
 	}
 }
 
+// syncBuffer is a mutex-guarded bytes.Buffer so lingering child I/O copy
+// goroutines after a cancellation timeout cannot race with String()/Len().
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
 func killProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -390,10 +423,9 @@ var dockerImages = map[string]dockerImageInfo{
 	"shuffledns": {"projectdiscovery/shuffledns", true},
 
 	// Third-party tools with ENTRYPOINT
-	"amass":        {"caffix/amass", true},
-	"ffuf":         {"ffuf/ffuf", true},
-	"dalfox":       {"hahwul/dalfox", true},
-	"GoLinkFinder": {"alpine", false}, // no official image; go binary compiled from source
+	"amass":  {"caffix/amass", true},
+	"ffuf":   {"ffuf/ffuf", true},
+	"dalfox": {"hahwul/dalfox", true},
 
 	// Third-party tools WITHOUT ENTRYPOINT (need command passed)
 	"assetfinder":       {"tomnomnom/assetfinder", false},
@@ -403,7 +435,8 @@ var dockerImages = map[string]dockerImageInfo{
 	"gospider":          {"jaeles-project/gospider", false},
 	"github-subdomains": {"gwen001/github-subdomains", false},
 
-	// No official Docker image — alpine fallback (won't work without custom image)
+	// No official Docker image — alpine fallback rejected loudly by DockerRunner
+	"jsluice":    {"alpine", false}, // Go AST analyzer — no official image
 	"sublist3r":  {"alpine", false}, // Python script — no official image
 	"cloud_enum": {"alpine", false}, // Python script — no official image
 	"massdns":    {"alpine", false}, // compiled from source
@@ -437,34 +470,65 @@ func NewWithRetry(mode string, verbose bool, maxRetries int, retryDelay time.Dur
 	return &NativeRunner{Verbose: verbose, MaxRetries: maxRetries, RetryDelay: retryDelay}
 }
 
-func translatePathsForDocker(args []string, hostDir string) []string {
+func translatePathsForDocker(args []string, hostDir string) ([]string, []string) {
 	if hostDir == "" {
-		return args
+		return args, nil
 	}
-	// Normalize hostDir to forward slashes for matching
-	hostDirNormalized := strings.ReplaceAll(hostDir, "\\", "/")
+	hostDirClean := filepath.Clean(hostDir)
+	hostDirNormalized := strings.ReplaceAll(hostDirClean, "\\", "/")
 
 	translated := make([]string, len(args))
+	var extraMounts []string
+	extMap := make(map[string]string)
+
 	for i, arg := range args {
-		// Normalize arg to forward slashes for matching
 		argNormalized := strings.ReplaceAll(arg, "\\", "/")
 
 		if len(argNormalized) >= len(hostDirNormalized) {
 			argPrefix := argNormalized[:len(hostDirNormalized)]
-			if strings.EqualFold(argPrefix, hostDirNormalized) {
+			if strings.EqualFold(argPrefix, hostDirNormalized) &&
+				(len(argNormalized) == len(hostDirNormalized) || argNormalized[len(hostDirNormalized)] == '/') {
 				rel := argNormalized[len(hostDirNormalized):]
 				translated[i] = "/data" + rel
 				continue
 			}
 		}
+
+		// Mount external existing files/dirs outside mountDir (wordlists, resolvers, temp JS files) read-only.
+		if filepath.IsAbs(arg) {
+			clean := filepath.Clean(arg)
+			if containerPath, ok := extMap[clean]; ok {
+				translated[i] = containerPath
+				continue
+			}
+			if _, err := os.Stat(clean); err == nil {
+				containerPath := fmt.Sprintf("/ext/%d/%s", len(extMap), filepath.Base(clean))
+				extMap[clean] = containerPath
+				extraMounts = append(extraMounts, fmt.Sprintf("%s:%s:ro", clean, containerPath))
+				translated[i] = containerPath
+				continue
+			}
+		}
+
 		translated[i] = arg
 	}
-	return translated
+	return translated, extraMounts
 }
 
 func formatCmdStr(command string, args []string, options *RunOptions) string {
-	quotedArgs := make([]string, len(args))
-	for i, arg := range args {
+	return formatRedactedCmdStr(command, command, args, options)
+}
+
+func formatDockerCmdStr(command string, dockerArgs []string, options *RunOptions) string {
+	return formatRedactedCmdStr("DOCKER", command, dockerArgs, options)
+}
+
+const maxStdinLogBytes = 256
+
+func formatRedactedCmdStr(prefix, command string, args []string, options *RunOptions) string {
+	redacted := redactSensitiveArgs(command, args)
+	quotedArgs := make([]string, len(redacted))
+	for i, arg := range redacted {
 		if strings.Contains(arg, " ") || strings.Contains(arg, "\t") {
 			quotedArgs[i] = fmt.Sprintf("%q", arg)
 		} else {
@@ -472,22 +536,29 @@ func formatCmdStr(command string, args []string, options *RunOptions) string {
 		}
 	}
 
-	var rawCmd string
+	rawCmd := prefix
 	if len(quotedArgs) > 0 {
-		rawCmd = command + " " + strings.Join(quotedArgs, " ")
-	} else {
-		rawCmd = command
+		rawCmd = prefix + " " + strings.Join(quotedArgs, " ")
 	}
 
 	if options != nil && options.Stdin != nil {
-		stdinContent := ""
 		if r := options.Stdin(); r != nil {
-			if b, err := io.ReadAll(r); err == nil {
-				stdinContent = strings.TrimSuffix(string(b), "\n")
+			limited := io.LimitReader(r, maxStdinLogBytes+1)
+			b, err := io.ReadAll(limited)
+			if err == nil {
+				truncated := len(b) > maxStdinLogBytes
+				if truncated {
+					b = b[:maxStdinLogBytes]
+				}
+				stdinContent := strings.TrimSuffix(string(b), "\n")
+				if stdinContent == "" && !truncated {
+					return "echo '' | " + rawCmd
+				}
+				if truncated || strings.Contains(stdinContent, "\n") {
+					return fmt.Sprintf("printf %q /* truncated */ | %s", stdinContent, rawCmd)
+				}
+				return fmt.Sprintf("echo %q | %s", stdinContent, rawCmd)
 			}
-		}
-		if stdinContent != "" {
-			return fmt.Sprintf("echo %q | %s", stdinContent, rawCmd)
 		}
 		return "echo '' | " + rawCmd
 	}
@@ -495,30 +566,75 @@ func formatCmdStr(command string, args []string, options *RunOptions) string {
 	return rawCmd
 }
 
-func formatDockerCmdStr(dockerArgs []string, options *RunOptions) string {
-	quotedArgs := make([]string, len(dockerArgs))
-	for i, arg := range dockerArgs {
-		if strings.Contains(arg, " ") || strings.Contains(arg, "\t") {
-			quotedArgs[i] = fmt.Sprintf("%q", arg)
-		} else {
-			quotedArgs[i] = arg
+func redactSensitiveArgs(command string, args []string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+
+	redactNext := ""
+	for i, arg := range out {
+		if redactNext != "" {
+			out[i] = maskSecretFlagValue(redactNext, arg)
+			redactNext = ""
+			continue
 		}
-	}
 
-	rawCmd := "DOCKER " + strings.Join(quotedArgs, " ")
-
-	if options != nil && options.Stdin != nil {
-		stdinContent := ""
-		if r := options.Stdin(); r != nil {
-			if b, err := io.ReadAll(r); err == nil {
-				stdinContent = strings.TrimSuffix(string(b), "\n")
+		if k, v, hasEq := strings.Cut(arg, "="); hasEq {
+			if kind := sensitiveFlagKind(command, k); kind != "" {
+				out[i] = k + "=" + maskSecretFlagValue(kind, v)
 			}
+			continue
 		}
-		if stdinContent != "" {
-			return fmt.Sprintf("echo %q | %s", stdinContent, rawCmd)
-		}
-		return "echo '' | " + rawCmd
-	}
 
-	return rawCmd
+		if kind := sensitiveFlagKind(command, arg); kind != "" {
+			redactNext = kind
+		}
+	}
+	return out
+}
+
+func sensitiveFlagKind(command, flag string) string {
+	switch strings.ToLower(flag) {
+	case "-t":
+		if strings.EqualFold(filepath.Base(command), "github-subdomains") {
+			return "token"
+		}
+	case "-cookie", "--cookie", "-c":
+		if strings.EqualFold(flag, "-c") {
+			// -c is concurrency in nuclei/httpx/naabu/katana; only --cookie/-cookie carries cookies.
+			return ""
+		}
+		return "secret"
+	case "-h", "--header":
+		// -h is help on some CLIs; Argus tools pass HTTP headers with -H / --header.
+		if flag == "-h" {
+			return ""
+		}
+		return "header"
+	case "-proxy", "--proxy", "-http-proxy", "--http-proxy", "-x":
+		return "proxy"
+	}
+	return ""
+}
+
+func maskSecretFlagValue(kind, val string) string {
+	switch kind {
+	case "header":
+		name, _, ok := strings.Cut(val, ":")
+		if !ok {
+			return "***"
+		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower == "authorization" || lower == "cookie" || lower == "proxy-authorization" ||
+			strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "key") || strings.Contains(lower, "auth") {
+			return name + ": ***"
+		}
+		return val
+	case "proxy":
+		if u, err := url.Parse(val); err == nil && u.User != nil {
+			return u.Redacted()
+		}
+		return val
+	default:
+		return "***"
+	}
 }

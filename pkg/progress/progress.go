@@ -6,9 +6,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ── ANSI codes ───────────────────────────────────────────────────────────────
@@ -35,7 +36,7 @@ var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 // Header prints a styled header box.
 func Header(title string) {
-	w := len(title) + 4
+	w := utf8.RuneCountInString(title) + 4
 	top := "╭" + strings.Repeat("─", w) + "╮"
 	mid := "│  " + title + "  │"
 	bot := "╰" + strings.Repeat("─", w) + "╯"
@@ -127,6 +128,7 @@ type Tracker struct {
 	stoppedCh chan struct{}
 	stopOnce  sync.Once
 	spinning  bool
+	stopped   bool
 }
 
 // writefLocked writes a transient terminal frame (spinner redraws, line
@@ -160,8 +162,13 @@ func NewTracker(total int) *Tracker {
 }
 
 // RunSpinner starts the animated spinner in a background goroutine.
+// Calling RunSpinner more than once or after StopSpinner is a safe no-op.
 func (t *Tracker) RunSpinner() {
 	t.mu.Lock()
+	if t.spinning || t.stopped {
+		t.mu.Unlock()
+		return
+	}
 	t.spinning = true
 	t.mu.Unlock()
 
@@ -175,7 +182,9 @@ func (t *Tracker) RunSpinner() {
 				t.writef("\r%s", ClearLn) // erase spinner line
 				return
 			case <-ticker.C:
-				t.render()
+				if logger.IsStdoutTTY() {
+					t.render()
+				}
 			}
 		}
 	}()
@@ -184,11 +193,13 @@ func (t *Tracker) RunSpinner() {
 // StopSpinner stops the spinner goroutine and waits for it to finish.
 // It is safe to call multiple times, and safe to call without RunSpinner.
 func (t *Tracker) StopSpinner() {
-	t.stopOnce.Do(func() { close(t.stopCh) })
-
 	t.mu.Lock()
+	t.stopped = true
 	spinning := t.spinning
 	t.mu.Unlock()
+
+	t.stopOnce.Do(func() { close(t.stopCh) })
+
 	if spinning {
 		<-t.stoppedCh
 	}
@@ -201,7 +212,7 @@ func (t *Tracker) render() {
 	frame := spinnerFrames[t.frameIdx%len(spinnerFrames)]
 	t.frameIdx++
 
-	done := t.completed + t.failed
+	done := t.completed + t.skipped + t.failed
 	elapsed := time.Since(t.start)
 
 	// ── progress bar ──
@@ -257,7 +268,9 @@ func (t *Tracker) Complete(name string) {
 	}
 	t.completed++
 
-	t.writefLocked("\r%s", ClearLn)
+	if logger.IsStdoutTTY() {
+		t.writefLocked("\r%s", ClearLn)
+	}
 	t.linefLocked("    %s✓%s %-30s %s%s%s\n", Green, Reset, name, Dim, fmtShort(dur), Reset)
 }
 
@@ -271,13 +284,16 @@ func (t *Tracker) Fail(name string, errMsg string) {
 
 	short := utils.Truncate(errMsg, 35)
 
-	t.writefLocked("\r%s", ClearLn)
+	if logger.IsStdoutTTY() {
+		t.writefLocked("\r%s", ClearLn)
+	}
 	t.linefLocked("    %s✗%s %-30s %s%s%s\n", Red, Reset, name, Red+Dim, short, Reset)
 }
 
 // Skip records a skipped item (already installed).
 func (t *Tracker) Skip(name string) {
 	t.mu.Lock()
+	delete(t.active, name)
 	t.skipped++
 	t.mu.Unlock()
 }

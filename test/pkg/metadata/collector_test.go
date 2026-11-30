@@ -4,9 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/metadata"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/metadata"
 )
 
 func TestAnalyzeCookies_NoCookies(t *testing.T) {
@@ -197,5 +201,97 @@ func BenchmarkFetchSignal(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = metadata.FetchSignal(context.Background(), client, server.URL)
+	}
+}
+
+func TestPhase4_MetadataCollectorGuards(t *testing.T) {
+	// 1. DedupeByHost trims raw URLs.
+	deduped := metadata.DedupeByHost([]string{"  https://example.com/a  "})
+	if len(deduped) != 1 || deduped[0] != "https://example.com/a" {
+		t.Fatalf("expected trimmed URL from DedupeByHost, got %+v", deduped)
+	}
+
+	// 2. <format> must not match <form>, while unquoted type=hidden must be counted.
+	nonFormSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><format>login password</format><input type=hidden name=tok value=1></html>`))
+	}))
+	defer nonFormSrv.Close()
+
+	sig, ok := metadata.FetchSignal(context.Background(), nonFormSrv.Client(), nonFormSrv.URL)
+	if !ok {
+		t.Fatal("FetchSignal failed on nonFormSrv")
+	}
+	if sig.FormCount != 0 || sig.LoginSurface {
+		t.Errorf("expected <format> not counted as form/login, got FormCount=%d LoginSurface=%v", sig.FormCount, sig.LoginSurface)
+	}
+	if sig.HiddenInputCount != 1 {
+		t.Errorf("expected unquoted type=hidden counted (=1), got %d", sig.HiddenInputCount)
+	}
+
+	// 3. Initial allowHost filtering + redirect final target + OPTIONS target consistency + invalid proxy error.
+	var disallowedHits atomic.Int32
+	disallowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		disallowedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer disallowedSrv.Close()
+
+	var finalOptionsHit atomic.Bool
+	var redirectorOptionsHit atomic.Bool
+	var srvURL string
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			if r.Method == "OPTIONS" {
+				redirectorOptionsHit.Store(true)
+			}
+			http.Redirect(w, r, srvURL+"/landing", http.StatusFound)
+		case "/landing":
+			if r.Method == "OPTIONS" {
+				finalOptionsHit.Store(true)
+				w.Header().Set("Allow", "GET, DELETE")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><body>ok</body></html>`))
+		}
+	}))
+	srvURL = redirectSrv.URL
+	defer redirectSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "meta_phase4.db")
+	if err := database.Initialize(dbPath); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	defer database.Close()
+
+	scan, err := database.CreateScan("127.0.0.1", "wildcard", t.TempDir(), "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := metadata.CollectHostMetadataScoped(context.Background(), scan.ID, []string{redirectSrv.URL}, "127.0.0.1:8080", nil); err == nil {
+		t.Fatal("expected error for scheme-less proxy URL")
+	}
+
+	_, err = metadata.CollectURLMetadataScoped(
+		context.Background(),
+		scan.ID,
+		[]string{strings.Replace(disallowedSrv.URL, "127.0.0.1", "localhost", 1) + "/x", redirectSrv.URL + "/start"},
+		"",
+		func(host string) bool { return host == "127.0.0.1" },
+	)
+	if err != nil {
+		t.Fatalf("CollectURLMetadataScoped failed: %v", err)
+	}
+	if disallowedHits.Load() != 0 {
+		t.Errorf("expected disallowed host not contacted, hits=%d", disallowedHits.Load())
+	}
+	if redirectorOptionsHit.Load() || !finalOptionsHit.Load() {
+		t.Errorf("expected OPTIONS against final redirect URL only: redirector=%v final=%v", redirectorOptionsHit.Load(), finalOptionsHit.Load())
+	}
+	urlMetas, err := database.GetURLMetadata(scan.ID)
+	if err != nil || len(urlMetas) == 0 || urlMetas[len(urlMetas)-1].URL != redirectSrv.URL+"/landing" {
+		t.Errorf("expected final redirect URL persisted in url_metadata, got %+v err=%v", urlMetas, err)
 	}
 }

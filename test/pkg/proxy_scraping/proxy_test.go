@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/proxy_scraping"
+	"github.com/vishnu303/argus/pkg/proxy_scraping"
 )
 
 func TestStartRotator_InvalidConfig(t *testing.T) {
@@ -71,7 +71,7 @@ func TestFetchProxySources(t *testing.T) {
 		*proxy_scraping.Socks5Sources = origSocks5
 	}()
 
-	tempDir, err := os.MkdirTemp("", "chaathan_scraping_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_scraping_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}

@@ -9,13 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/scope"
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/scope"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 func TestPathKeyAndROIScore(t *testing.T) {
@@ -125,6 +125,7 @@ func TestCollectScopedURLs(t *testing.T) {
 	urls := []string{
 		"http://example.com/path?param=value",
 		"http://example.com/path?redirect=http://evil.com",
+		"http://sub.example.com/search?q=1",
 		"http://example.com/static.png?q=1",
 		"http://googleapis.com/path?q=1",
 		"http://otherdomain.com/another?param=1",
@@ -134,7 +135,8 @@ func TestCollectScopedURLs(t *testing.T) {
 	c := &wildcard_flow.Ctx{}
 	c.RunConfig.Domain = "example.com"
 
-	// Test Bounded (maxURLs = 2)
+	// Test Bounded (maxURLs = 2): out-of-scope otherdomain.com must be excluded,
+	// while the two distinct in-scope paths survive.
 	count := wildcard_flow.CollectScopedURLs(c, inputPath, outputPath, 2)
 	if count != 2 {
 		t.Errorf("expected 2 scoped URLs, got %d", count)
@@ -149,6 +151,9 @@ func TestCollectScopedURLs(t *testing.T) {
 		t.Fatalf("expected 2 output URLs, got %v", lines)
 	}
 
+	if strings.Contains(string(content), "otherdomain.com") {
+		t.Errorf("expected out-of-scope otherdomain.com to be excluded: %q", string(content))
+	}
 	if !strings.Contains(string(content), "redirect=http://evil.com") {
 		t.Errorf("expected output to contain higher-scoring URL: %q", string(content))
 	}
@@ -224,7 +229,7 @@ func TestScopeFilterAfterMerges(t *testing.T) {
 func TestPurgeUnconsolidatedSubdomains(t *testing.T) {
 	paths.ResetForTest()
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 	_ = paths.Init()
 
 	dbPath := filepath.Join(tempDir, "test.db")
@@ -271,7 +276,7 @@ func TestPurgeUnconsolidatedSubdomains(t *testing.T) {
 func TestMarkStepFailedSafe_CancellationNotFailure(t *testing.T) {
 	paths.ResetForTest()
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 	_ = paths.Init()
 
 	stateMgr := scan.NewManager(paths.StateDir())
@@ -307,5 +312,149 @@ func TestMarkStepFailedSafe_CancellationNotFailure(t *testing.T) {
 	c2.MarkStepFailedSafe("active_enum", errors.New("tool crashed"))
 	if !state.IsStepFailed("active_enum") {
 		t.Error("expected genuine failure to be recorded when not cancelled")
+	}
+}
+
+func TestHostInScope_DefaultDomainContainmentAndOutOfScope(t *testing.T) {
+	scFilter, err := scope.New(&config.ScopeConfig{
+		OutOfScope: []string{`excluded\.example\.com`},
+	})
+	if err != nil {
+		t.Fatalf("scope.New: %v", err)
+	}
+
+	c := &wildcard_flow.Ctx{
+		RunConfig:   wildcard_flow.RunConfig{Domain: "example.com"},
+		ScopeFilter: scFilter,
+	}
+	if !c.HostInScope("example.com") || !c.HostInScope("api.example.com") {
+		t.Error("expected domain and subdomain to be in scope")
+	}
+	if c.HostInScope("otherdomain.com") || c.HostInScope("evil-example.com") {
+		t.Error("expected unrelated domain to be rejected when in_scope is omitted")
+	}
+	if c.HostInScope("excluded.example.com") {
+		t.Error("expected out_of_scope subdomain to be rejected")
+	}
+}
+
+func TestMarkStepComplete_CancelledNeverMarksComplete(t *testing.T) {
+	paths.ResetForTest()
+	tempDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tempDir)
+	_ = paths.Init()
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(789, "example.com", "wildcard", tempDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     ctx,
+		StateMgr:  stateMgr,
+		State:     state,
+	}
+
+	c.MarkStepCompleteIfNoFailure("passive_enum")
+	c.MarkStepCompleteSafe("active_enum")
+	if state.IsStepCompleted("passive_enum") || state.IsStepCompleted("active_enum") {
+		t.Error("expected cancelled context never to mark steps complete")
+	}
+}
+
+func TestMarkStepCompleteIfNoFailure_ClearsHistoricalFailureOnResume(t *testing.T) {
+	paths.ResetForTest()
+	tempDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tempDir)
+	_ = paths.Init()
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(888, "example.com", "wildcard", tempDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatalf("CreateState: %v", err)
+	}
+
+	// Simulate Run 1 failing vuln_scanning.
+	if err := stateMgr.MarkStepFailed(state, "vuln_scanning", errors.New("run1 failure")); err != nil {
+		t.Fatalf("MarkStepFailed: %v", err)
+	}
+
+	// Same run where markStepFailedSafe recorded a failure must NOT mark complete.
+	cRun1 := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		StateMgr:  stateMgr,
+		State:     state,
+	}
+	cRun1.MarkStepFailedSafe("vuln_scanning", errors.New("still failing"))
+	cRun1.MarkStepCompleteIfNoFailure("vuln_scanning")
+	if state.IsStepCompleted("vuln_scanning") {
+		t.Fatal("same-run failed step should not be marked completed")
+	}
+
+	// Run 2 (fresh Ctx with historical FailedSteps loaded) succeeds cleanly or skips.
+	cRun2 := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		StateMgr:  stateMgr,
+		State:     state,
+	}
+	cRun2.MarkStepCompleteIfNoFailure("vuln_scanning")
+	if !state.IsStepCompleted("vuln_scanning") {
+		t.Fatal("expected resumed step without failure in current run to mark complete")
+	}
+	if state.IsStepFailed("vuln_scanning") {
+		t.Fatal("expected historical failure record to be cleared after completion on resume")
+	}
+}
+
+func TestParseX8ResultsPreservesMethodsAndMergesParams(t *testing.T) {
+	raw := `[
+		{"method":"GET","url":"https://example.com/api","found_params":[{"name":"a"}]},
+		{"method":"GET","url":"https://example.com/api","found_params":[{"name":"b"}]},
+		{"method":"POST","url":"https://example.com/api","found_params":[{"name":"c"}]}
+	]`
+	got := wildcard_flow.ParseX8Results([]byte(raw))
+	if len(got) != 2 {
+		t.Fatalf("expected 2 merged entries (GET and POST), got %d: %+v", len(got), got)
+	}
+	if got[0].Method != "GET" || len(got[0].FoundParams) != 2 {
+		t.Errorf("expected merged GET params [a, b], got %+v", got[0])
+	}
+	if got[1].Method != "POST" || len(got[1].FoundParams) != 1 || got[1].FoundParams[0].Name != "c" {
+		t.Errorf("expected preserved POST param [c], got %+v", got[1])
+	}
+}
+
+func TestExtractSubdomainsFromJS_CaseInsensitiveAndAllowedPorts(t *testing.T) {
+	subs := wildcard_flow.ExtractSubdomainsFromJS(`fetch("https://API.EXAMPLE.COM/v1")`, "example.com")
+	if len(subs) != 1 || subs[0] != "api.example.com" {
+		t.Errorf("expected uppercase JS subdomain extracted as lowercase, got %v", subs)
+	}
+
+	tmpDir := t.TempDir()
+	inFile := filepath.Join(tmpDir, "urls.txt")
+	outFile := filepath.Join(tmpDir, "out.txt")
+	_ = os.WriteFile(inFile, []byte("http://example.com/a?id=1\nhttps://example.com/b?id=2\n"), 0644)
+
+	scFilter, err := scope.New(&config.ScopeConfig{AllowedPorts: []int{443}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &wildcard_flow.Ctx{
+		RunConfig:   wildcard_flow.RunConfig{Domain: "example.com"},
+		ScopeFilter: scFilter,
+	}
+	count := wildcard_flow.CollectScopedURLs(c, inFile, outFile, 10)
+	if count != 1 {
+		t.Fatalf("expected only port-443 https URL allowed, got count=%d", count)
+	}
+	outBytes, _ := os.ReadFile(outFile)
+	if strings.Contains(string(outBytes), "http://") || !strings.Contains(string(outBytes), "https://") {
+		t.Errorf("unexpected AllowedPorts output: %q", string(outBytes))
 	}
 }

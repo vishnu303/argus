@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	neturl "net/url"
 	"os"
@@ -12,6 +13,15 @@ import (
 	"strconv"
 	"strings"
 )
+
+// NewLargeScanner returns a bufio.Scanner configured with a 4 MB token buffer
+// so oversized crawled URLs, JSONL rows, or JS bundles do not fail with
+// bufio.ErrTooLong.
+func NewLargeScanner(r io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(r)
+	s.Buffer(make([]byte, 0, 64*1024), maxScanBufferSize)
+	return s
+}
 
 // MergeAndDeduplicate merges unique non-empty lines from multiple files and writes them sorted to outputFile.
 func MergeAndDeduplicate(inputFiles []string, outputFile string) error {
@@ -27,7 +37,7 @@ func MergeAndDeduplicate(inputFiles []string, outputFile string) error {
 	result := slices.Sorted(maps.Keys(uniqueLines))
 
 	// Write to output using the shared helper
-	if err := writeLines(outputFile, result); err != nil {
+	if err := WriteLines(outputFile, result); err != nil {
 		return fmt.Errorf("failed to write output file %s: %w", outputFile, err)
 	}
 	return nil
@@ -45,7 +55,7 @@ func readFileInto(path string, dest map[string]struct{}) error {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	scanner := NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line != "" {
@@ -153,10 +163,10 @@ func readFilteredLines(filePath string, keep func(string) bool) ([]string, error
 	return kept, nil
 }
 
-// writeLines writes a slice of strings to a file using buffered I/O.
+// WriteLines writes a slice of strings to a file using buffered I/O.
 // Close errors on the success path are returned so a failed final
 // flush-to-disk is not silently dropped.
-func writeLines(filePath string, lines []string) error {
+func WriteLines(filePath string, lines []string) error {
 	f, err := os.Create(filePath)
 	if err != nil {
 		return err
@@ -204,7 +214,7 @@ func WriteToFile(filePath string, content string) error {
 // an empty string when no line survives, so callers can skip file writes.
 func FilterOutputLines(output string, keep func(line string) bool) string {
 	var kept []string
-	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner := NewLargeScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line != "" && keep(line) {
@@ -224,7 +234,7 @@ func FilterFileLines(filePath string, keep func(string) bool) error {
 	if err != nil {
 		return err
 	}
-	return writeLines(filePath, kept)
+	return WriteLines(filePath, kept)
 }
 
 // MapFileLines rewrites every non-empty line of filePath through transform
@@ -242,7 +252,7 @@ func MapFileLines(filePath string, transform func(string) string) error {
 			unique[t] = struct{}{}
 		}
 	}
-	return writeLines(filePath, slices.Sorted(maps.Keys(unique)))
+	return WriteLines(filePath, slices.Sorted(maps.Keys(unique)))
 }
 
 // readSanitizedURLLines reads a file and returns sanitized, distinct URLs.
@@ -264,27 +274,29 @@ func readSanitizedURLLines(filePath string, isAllowedHost func(string) bool) ([]
 			continue
 		}
 
-		// Unescape \\uXXXX → \uXXXX → actual character
-		line = UnescapeUnicodeURL(line)
+		// Unescape \\uXXXX → \uXXXX → actual character, then re-trim whitespace
+		// and strip trailing JS backslashes.
+		line = strings.TrimSpace(strings.TrimRight(UnescapeUnicodeURL(line), "\\"))
 
-		// Strip trailing backslashes left over from JS string extraction
-		line = strings.TrimRight(line, "\\")
-
-		// Skip non-URL lines (GoSpider tags, relative paths, bare words)
-		if !strings.HasPrefix(line, "http://") && !strings.HasPrefix(line, "https://") {
+		// Reject empty lines and any embedded CR/LF/NUL/control bytes that would
+		// split or corrupt line-oriented URL files.
+		if line == "" || strings.IndexFunc(line, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 			continue
 		}
 
-		// Apply host filter if provided
-		if isAllowedHost != nil {
-			parsed, err := neturl.Parse(line)
-			if err != nil {
-				continue
-			}
-			hostname := parsed.Hostname()
-			if hostname == "" || !isAllowedHost(hostname) {
-				continue
-			}
+		// Parse and validate URL regardless of whether isAllowedHost is set.
+		parsed, err := neturl.Parse(line)
+		if err != nil {
+			continue
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		hostname := parsed.Hostname()
+		if (scheme != "http" && scheme != "https") || hostname == "" {
+			continue
+		}
+
+		if isAllowedHost != nil && !isAllowedHost(hostname) {
+			continue
 		}
 
 		if _, ok := seen[line]; !ok {
@@ -309,7 +321,7 @@ func SanitizeURLFile(filePath string, isAllowedHost func(string) bool) error {
 		return err
 	}
 	slices.Sort(cleaned)
-	return writeLines(filePath, cleaned)
+	return WriteLines(filePath, cleaned)
 }
 
 // UnescapeUnicodeURL replaces literal \uXXXX sequences with their actual characters.

@@ -6,9 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
-	"github.com/vishnu303/chaathan/cli"
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/cli"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 func setupCLITestConfigAndDB(t *testing.T) (string, int64) {
@@ -73,7 +74,7 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 
 	// 1. Optional scan_id + --live + --raw + -o on ports
 	portsOut := filepath.Join(outDir, "ports.txt")
-	os.Args = []string{"chaathan", "--config", cfgPath, "query", "ports", "--live", "--raw", "-o", portsOut}
+	os.Args = []string{"argus", "--config", cfgPath, "query", "ports", "--live", "--raw", "-o", portsOut}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query ports failed: %v", err)
 	}
@@ -87,7 +88,7 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 
 	// 2. Optional scan_id + --grep + --limit + --offset + --json on subdomains
 	subsOut := filepath.Join(outDir, "subs.json")
-	os.Args = []string{"chaathan", "--config", cfgPath, "query", "subdomains", "--live", "--limit", "1", "--offset", "1", "--json", "-o", subsOut}
+	os.Args = []string{"argus", "--config", cfgPath, "query", "subdomains", "--live", "--limit", "1", "--offset", "1", "--json", "-o", subsOut}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query subdomains failed: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 
 	// 3. Empty streamed JSON output is valid JSON []
 	emptyOut := filepath.Join(outDir, "empty.json")
-	os.Args = []string{"chaathan", "--config", cfgPath, "query", "urls", "--grep", "nonexistent-needle", "--json", "-o", emptyOut}
+	os.Args = []string{"argus", "--config", cfgPath, "query", "urls", "--grep", "nonexistent-needle", "--json", "-o", emptyOut}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query empty urls failed: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 
 	// 4. --live + --raw on vulns
 	vulnsOut := filepath.Join(outDir, "vulns.txt")
-	os.Args = []string{"chaathan", "--config", cfgPath, "query", "vulns", "--live", "--raw", "-o", vulnsOut}
+	os.Args = []string{"argus", "--config", cfgPath, "query", "vulns", "--live", "--raw", "-o", vulnsOut}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query vulns failed: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 
 	// 5. roi with --raw + --live + --limit
 	roiOut := filepath.Join(outDir, "roi.txt")
-	os.Args = []string{"chaathan", "--config", cfgPath, "query", "roi", "--live", "--raw", "--limit", "1", "-o", roiOut}
+	os.Args = []string{"argus", "--config", cfgPath, "query", "roi", "--live", "--raw", "--limit", "1", "-o", roiOut}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query roi failed: %v", err)
 	}
@@ -148,8 +149,98 @@ func TestCLIQueryOptionalScanIDAndUniformFlags(t *testing.T) {
 	}
 
 	// 6. query --help shows --page-size
-	os.Args = []string{"chaathan", "query", "--help"}
+	os.Args = []string{"argus", "query", "--help"}
 	if err := cli.Execute(); err != nil {
 		t.Fatalf("query --help failed: %v", err)
+	}
+}
+
+func TestCLIQuery_FileOutputStripsANSIAndTruncatesUTF8(t *testing.T) {
+	cfgPath, scanID := setupCLITestConfigAndDB(t)
+	defer database.Close()
+
+	// Add multi-byte UTF-8 title/attack surface strings that exceed 40/30 bytes.
+	utfTitle := "🔐 " + strings.Repeat("é", 42)
+	if err := database.AddURL(scanID, database.URLRecord{
+		RawURL:      "https://api.new.example.com/utf8-title?id=1",
+		StatusCode:  200,
+		ContentType: "text/html",
+		Title:       utfTitle,
+		Source:      "httpx",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	outDir := t.TempDir()
+	targets := []struct {
+		name string
+		args []string
+	}{
+		{"subdomains.txt", []string{"argus", "--config", cfgPath, "query", "subdomains", "-o"}},
+		{"urls.txt", []string{"argus", "--config", cfgPath, "query", "urls", "-o"}},
+		{"vulns.txt", []string{"argus", "--config", cfgPath, "query", "vulns", "--severity", "high,low", "-o"}},
+		{"roi.txt", []string{"argus", "--config", cfgPath, "query", "roi", "-o"}},
+	}
+
+	for _, tc := range targets {
+		outFile := filepath.Join(outDir, tc.name)
+		os.Args = append(tc.args, outFile)
+		if err := cli.Execute(); err != nil {
+			t.Fatalf("%s execute failed: %v", tc.name, err)
+		}
+		raw, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.name, err)
+		}
+		text := string(raw)
+		if strings.Contains(text, "\x1b[") {
+			t.Errorf("%s: expected ANSI codes stripped in -o file output, got:\n%q", tc.name, text)
+		}
+		if !utf8.ValidString(text) {
+			t.Errorf("%s: invalid UTF-8 after truncation in:\n%q", tc.name, text)
+		}
+		if len(strings.TrimSpace(text)) == 0 {
+			t.Errorf("%s: expected non-empty query file output", tc.name)
+		}
+	}
+}
+
+func TestCLIQuery_GroupedVulnsOrderAndUnknownSeverity(t *testing.T) {
+	cfgPath, scanID := setupCLITestConfigAndDB(t)
+	defer database.Close()
+
+	// Add blank and out-of-order severities so grouped output would have interleaved without SortMode="grouped".
+	_ = database.AddVulnerability(scanID, database.VulnRecord{Host: "api.new.example.com", TemplateID: "t3", Name: "Blank Bug", Severity: ""})
+	_ = database.AddVulnerability(scanID, database.VulnRecord{Host: "api.new.example.com", TemplateID: "t4", Name: "Crit Bug", Severity: "critical"})
+	_ = database.AddVulnerability(scanID, database.VulnRecord{Host: "api.new.example.com", TemplateID: "t5", Name: "Second Low Bug", Severity: "low"})
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	outFile := filepath.Join(t.TempDir(), "grouped_vulns.txt")
+	os.Args = []string{"argus", "--config", cfgPath, "query", "vulns", "-o", outFile}
+	if err := cli.Execute(); err != nil {
+		t.Fatalf("query vulns grouped failed: %v", err)
+	}
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read grouped_vulns.txt: %v", err)
+	}
+	text := string(raw)
+	idxCrit := strings.Index(text, "\n  CRITICAL\n")
+	idxHigh := strings.Index(text, "\n  HIGH\n")
+	idxLow := strings.Index(text, "\n  LOW\n")
+	idxUnknown := strings.Index(text, "\n  UNKNOWN\n")
+	if idxCrit == -1 || idxHigh == -1 || idxLow == -1 || idxUnknown == -1 {
+		t.Fatalf("expected CRITICAL, HIGH, LOW, UNKNOWN headers, got:\n%s", text)
+	}
+	if !(idxCrit < idxHigh && idxHigh < idxLow && idxLow < idxUnknown) {
+		t.Errorf("expected canonical order CRITICAL < HIGH < LOW < UNKNOWN, got:\n%s", text)
+	}
+	if strings.Count(text, "\n  LOW\n") != 1 {
+		t.Errorf("expected single contiguous LOW header, got:\n%s", text)
 	}
 }

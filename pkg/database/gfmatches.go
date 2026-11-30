@@ -6,24 +6,18 @@ import (
 )
 
 // ─────────────────────────────────────────────────────────────
-// GF Match persistence — stores which URLs matched which gf patterns
-//
-// NOTE: The gf_matches table is currently write-dead (no production code path
-// populates it after the JS/param pipeline moved in-memory/x8). The read side
-// (GetGFMatchesByScan) and ROI scoring still consult it, so it contributes zero
-// signal until a writer is reintroduced. The table and schema are kept for
-// backwards compatibility with existing databases.
+// GF / Secret Match persistence — stores which URLs matched secret/gf patterns
 // ─────────────────────────────────────────────────────────────
 
-// GFMatch holds URL and gf pattern match details.
+// GFMatch holds URL and pattern match details.
 type GFMatch struct {
 	URL     string
 	Pattern string
 	Status  string // confirmed | invalid | unverified
 }
 
-// InsertGFMatches stores gf pattern matches for a scan.
-// It uses INSERT OR IGNORE to honor the existing UNIQUE(scan_id, url, pattern) constraint.
+// InsertGFMatches stores pattern matches for a scan and upgrades verification
+// status on conflict ("unverified" -> "confirmed"/"invalid"; "confirmed" is sticky).
 func InsertGFMatches(scanID int64, matches []GFMatch) error {
 	if DB == nil {
 		return ErrDBNotInitialized
@@ -37,7 +31,14 @@ func InsertGFMatches(scanID int64, matches []GFMatch) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO gf_matches (scan_id, url, pattern, confirmed) VALUES (?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`
+		INSERT INTO gf_matches (scan_id, url, pattern, confirmed) VALUES (?, ?, ?, ?)
+		ON CONFLICT(scan_id, url, pattern) DO UPDATE SET
+			confirmed = CASE
+				WHEN excluded.confirmed = 'confirmed' THEN 'confirmed'
+				WHEN excluded.confirmed = 'invalid' AND gf_matches.confirmed != 'confirmed' THEN 'invalid'
+				ELSE gf_matches.confirmed
+			END`)
 	if err != nil {
 		return err
 	}
@@ -87,7 +88,7 @@ func GetGFMatchesByScan(scanID int64) (map[string][]GFMatchResult, error) {
 	for rows.Next() {
 		var u, pattern, status string
 		if err := rows.Scan(&u, &pattern, &status); err != nil {
-			continue
+			return nil, err
 		}
 		result[u] = append(result[u], GFMatchResult{Pattern: pattern, Status: status})
 	}

@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
-	"github.com/vishnu303/chaathan/pkg/tools"
+	"github.com/vishnu303/argus/pkg/progress"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 // installGoToolsSection checks and installs Go-based tools sequentially.
@@ -34,14 +34,19 @@ func installGoToolsSection(ctx *SetupContext) (int, int, int) {
 
 	if len(toInstall) == 0 {
 		progress.ItemInfo("Nothing to do")
-		maybeUpdateNucleiTemplates(ctx)
+		if setupCtx(ctx).Err() == nil {
+			maybeUpdateNucleiTemplates(ctx)
+		}
 		return 0, skippedCount, 0
 	}
 
-	tracker := progress.NewTracker(len(toInstall))
-	tracker.RunSpinner()
+	tracker := startSectionTracker(ctx, len(toInstall))
 
 	for _, t := range toInstall {
+		if setupCtx(ctx).Err() != nil {
+			tracker.Fail(t.name, "cancelled")
+			break
+		}
 		tracker.Start(t.name)
 		if err := installGoTool(ctx, t.name, t.url); err != nil {
 			tracker.Fail(t.name, err.Error())
@@ -52,7 +57,9 @@ func installGoToolsSection(ctx *SetupContext) (int, int, int) {
 
 	tracker.StopSpinner()
 
-	maybeUpdateNucleiTemplates(ctx)
+	if setupCtx(ctx).Err() == nil {
+		maybeUpdateNucleiTemplates(ctx)
+	}
 
 	i, _, f := tracker.Stats()
 	return i, skippedCount, f

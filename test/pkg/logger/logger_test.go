@@ -3,6 +3,7 @@ package logger_test
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 func TestSmartStepHeaderIncrement(t *testing.T) {
@@ -82,7 +83,7 @@ func TestStepHeaderConcurrent(t *testing.T) {
 }
 
 func TestLogWriteStripsANSI(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "chaathan_logger_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_logger_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
@@ -149,7 +150,7 @@ func TestFmtDurationAndElapsed(t *testing.T) {
 }
 
 func TestLogToolFailureTruncation(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "chaathan_logger_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_logger_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
@@ -248,7 +249,7 @@ func TestTableHeaderAndRow(t *testing.T) {
 }
 
 func TestBoxAlignment(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "chaathan_logger_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_logger_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
@@ -291,5 +292,63 @@ func TestBoxAlignment(t *testing.T) {
 	}
 	if !strings.Contains(lines[3], "colored line") {
 		t.Errorf("colored content missing (ANSI should be stripped in log): %q", lines[3])
+	}
+}
+
+func TestBarNaNAndNegativeDurations(t *testing.T) {
+	bar := stripANSI(logger.Bar(math.NaN(), 10))
+	if utf8.RuneCountInString(bar) != 10 {
+		t.Errorf("Bar(NaN, 10) width = %d, want 10", utf8.RuneCountInString(bar))
+	}
+	if got := logger.FmtDuration(-5 * time.Second); got != "0s" {
+		t.Errorf("FmtDuration(-5s) = %q, want 0s", got)
+	}
+	if got := logger.FmtElapsed(-5 * time.Second); got != "[0s]" {
+		t.Errorf("FmtElapsed(-5s) = %q, want [0s]", got)
+	}
+}
+
+func TestPhase5_LogToolFailureStripsANSIAndBoxLongLineAligns(t *testing.T) {
+	tempDir := t.TempDir()
+	logPath := filepath.Join(tempDir, "phase5.log")
+	if err := logger.InitFileLog(logPath); err != nil {
+		t.Fatalf("InitFileLog: %v", err)
+	}
+	defer logger.CloseFileLog()
+
+	logger.LogToolFailure("nuclei", "\x1b[36mnuclei -u target\x1b[0m", "\x1b[31mERR failed request\x1b[0m\n", nil)
+	logger.Box("LONG TARGET", []string{
+		"https://very-long-subdomain-name.api.internal.example.com/v2/admin/settings",
+	})
+	logger.CloseFileLog()
+
+	content, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(content)
+	if strings.Contains(s, "\x1b[") || strings.Contains(s, "\033") {
+		t.Errorf("expected ANSI sequences stripped from log file, got:\n%s", s)
+	}
+	if !strings.Contains(s, "ERR failed request") {
+		t.Errorf("expected stripped stderr line in log file, got:\n%s", s)
+	}
+
+	tsRE := regexp.MustCompile(`(?m)^\[\d{2}:\d{2}:\d{2}\] `)
+	plain := tsRE.ReplaceAllString(s, "")
+	var boxLines []string
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.Contains(line, "╭") || strings.Contains(line, "│") || strings.Contains(line, "╰") {
+			boxLines = append(boxLines, line)
+		}
+	}
+	if len(boxLines) != 4 {
+		t.Fatalf("expected 4 box lines, got %d: %q", len(boxLines), boxLines)
+	}
+	wantW := utf8.RuneCountInString(boxLines[0])
+	for i, l := range boxLines {
+		if w := utf8.RuneCountInString(l); w != wantW {
+			t.Errorf("long-line box row %d width %d != top width %d: %q", i, w, wantW, l)
+		}
 	}
 }

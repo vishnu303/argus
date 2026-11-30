@@ -1,9 +1,9 @@
 ---
-name: chaathan-tooling-setup
+name: argus-tooling-setup
 description: Use when changing external tool installation, setup flows, tool checks, config-driven parameters, or failures involving host-installed recon utilities.
 ---
 
-# Chaathan Tooling & Setup
+# Argus Tooling & Setup
 
 ## When to use
 
@@ -16,20 +16,23 @@ Activate this skill when adding or updating external command dependencies, editi
 All external tools configured in the application are cataloged in the static registry `pkg/tools/registry.go`.
 - **Install Verification:** The system uses `ToolInfo.CheckStatus() (bool, string)` to determine if a tool is active, rather than executing raw `exec.LookPath` searches.
 - **Categorization Mapping:**
-  - **Subdomain Discovery:** subfinder, assetfinder, sublist3r, amass, github-subdomains.
-  - **DNS Engines:** dnsx, shuffledns, massdns.
-  - **Probing & Ports:** httpx, tlsx, naabu.
-  - **URL Gatherers:** waybackurls, gau, x8.
-  - **Crawlers:** katana, gospider, hakrawler.
-  - **Security Audits:** nuclei, dalfox.
-  - **Helpers:** anew, gf, proxy-scraper-checker, mubeng.
+  - **Enum:** subfinder, assetfinder, sublist3r, amass.
+  - **DNS:** dnsx, shuffledns, massdns.
+  - **Probe:** httpx, tlsx, naabu.
+  - **URLs:** waybackurls, gau, x8.
+  - **Crawl:** katana, gospider.
+  - **Analysis:** jsluice.
+  - **Fuzz:** ffuf.
+  - **Vuln:** nuclei, dalfox.
+  - **Recon / Cloud:** uncover, metabigor, github-subdomains, cloud_enum.
+  - **Util / Proxy:** anew, mubeng.
 
 ---
 
 ## Setup Execution Engine Rules
 
 All installers within `pkg/setup/` (e.g., `go_tools.go`, `python_tools.go`, `massdns.go`) must obey these execution standards:
-1. **Piped Output Wrappers:** Run command executions inside setup routines via `SetupContext.RunCommand` or `SetupContext.RunCommandInDir`. These helpers automatically capture standard output/error, writing them to `~/.chaathan/setup.log`.
+1. **Piped Output Wrappers:** Run command executions inside setup routines via `SetupContext.RunCommand` or `SetupContext.RunCommandInDir`. These helpers automatically capture standard output/error, writing them to `~/.argus/setup.log`.
 2. **Never hardcode paths:** Install Go tools via `go install <url>@latest`, letting Go resolve path environments. Install Python utilities via custom cloned directories or pip installations matching config paths.
 3. **Prerequisite Checkers:** System utilities (such as Python pip, git, make, gcc compiler tools) must be checked in `prereqs.go` before beginning binary compilations.
 4. **Go Runtime Provisioning:** If the host Go version is missing or older than 1.26, the setup package automatically installs Go to `~/.local/go` (no `sudo` required), validates the download archive using its official SHA256 checksum file, and registers the local path. The setup process returns a non-zero exit code on terminal failures.
@@ -56,7 +59,7 @@ External processes launched by workflow runners can spawn multi-tiered child pro
 ## Setup Failure Diagnostic Guidelines
 
 If an external installation fails:
-1. Log an explicit, actionable error explaining the missing environment requirement (e.g., `"golang is missing; install version 1.21+ manually"`).
+1. Log an explicit, actionable error explaining the missing environment requirement (e.g., `"Go runtime validation failed: Go version >= 1.26 is required"`).
 2. Never prompt for sudo access or attempt root execution commands.
 3. Do not treat optional utility install issues (e.g., a secondary scraper failing to download) as terminal errors. Let the setup run continue, logging the dependency as missing.
 
@@ -70,12 +73,12 @@ If an external installation fails:
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go test ./test/pkg/setup/..."
 
 # Compile binary verification
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o chaathan ."
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o argus ."
 ```
 
 ### Dry-run Command Checks:
 ```bash
 # Run tool diagnostics checks
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan tools check"
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan setup --help"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus tools check"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus setup --help"
 ```

@@ -33,7 +33,7 @@ const (
 	FileEndpointsInteresting = "endpoints_interesting.txt"
 	FileGFSecrets            = "gf_secrets_findings.txt"
 	FileNucleiVulns          = "nuclei_vulns.json"
-	FileNucleiURLVulns       = "nuclei_url_vulns.json"
+	FileNucleiURLVulns       = "nuclei_dast.json"
 	FileDalfoxXSS            = "dalfox_xss.jsonl"
 	FileSummary              = "SUMMARY.txt"
 )

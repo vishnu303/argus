@@ -24,6 +24,12 @@ var ValidateGoogleAPIKey = validateGoogleAPIKey
 var ExtractAWSSecretFromContext = extractAWSSecretFromContext
 var AWSErrorCode = awsErrorCode
 var SourceMapCandidates = sourceMapCandidates
+var NewJSSecretValidationClient = newJSSecretValidationClient
+var LiveCheckConsolidatedURLs = liveCheckConsolidatedURLs
+var PersistLiveURLs = persistLiveURLs
+var NewFiles = newFiles
+var ParseX8Results = parseX8Results
+var ScanSourceMapContent = scanSourceMapContent
 
 type X8Result = x8Result
 type X8FoundParameter = x8FoundParameter

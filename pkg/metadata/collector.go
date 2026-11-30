@@ -3,18 +3,65 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	neturl "net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/utils"
 )
+
+var (
+	formTagRegex     = regexp.MustCompile(`<form(?:[\s/>]|$)`)
+	fileInputRegex   = regexp.MustCompile(`type\s*=\s*(?:"file"|'file'|file(?:[\s/>]|$))`)
+	hiddenInputRegex = regexp.MustCompile(`type\s*=\s*(?:"hidden"|'hidden'|hidden(?:[\s/>]|$))`)
+)
+
+func parseProxyURL(proxy string) (*neturl.URL, error) {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		return nil, nil
+	}
+	u, err := neturl.Parse(proxy)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", proxy, err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("invalid proxy URL %q: unsupported scheme %q", proxy, u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q: missing host", proxy)
+	}
+	return u, nil
+}
+
+func filterTargetsByAllowHost(targets []string, allowHost func(string) bool) []string {
+	if allowHost == nil {
+		return targets
+	}
+	allowed := make([]string, 0, len(targets))
+	for _, raw := range targets {
+		parsed, err := neturl.Parse(strings.TrimSpace(raw))
+		if err != nil || parsed.Hostname() == "" {
+			continue
+		}
+		if allowHost(strings.ToLower(parsed.Hostname())) {
+			allowed = append(allowed, raw)
+		}
+	}
+	return allowed
+}
 
 const (
 	defaultConcurrency = 4
@@ -55,12 +102,21 @@ type httpSignal struct {
 // stores one record per host for ROI scoring. The ctx is propagated to every
 // HTTP request so the scan cancels promptly on SIGINT/SIGTERM.
 func CollectHostMetadata(ctx context.Context, scanID int64, urls []string, proxy string) (int, error) {
-	targets := DedupeByHost(urls)
+	return CollectHostMetadataScoped(ctx, scanID, urls, proxy, nil)
+}
+
+// CollectHostMetadataScoped is like CollectHostMetadata, but enforces
+// allowHost on HTTP redirects so out-of-scope targets are not followed.
+func CollectHostMetadataScoped(ctx context.Context, scanID int64, urls []string, proxy string, allowHost func(string) bool) (int, error) {
+	if _, err := parseProxyURL(proxy); err != nil {
+		return 0, err
+	}
+	targets := filterTargetsByAllowHost(DedupeByHost(urls), allowHost)
 	if len(targets) == 0 {
 		return 0, nil
 	}
 
-	results := collectSignals(ctx, targets, proxy)
+	results := collectSignals(ctx, targets, proxy, allowHost)
 	count := 0
 	for _, signal := range results {
 		err := database.UpsertHostMetadata(scanID, database.HostMetadata{
@@ -76,9 +132,11 @@ func CollectHostMetadata(ctx context.Context, scanID int64, urls []string, proxy
 			HasSessionCookie:    signal.HasSessionCookie,
 			HasDangerousMethods: signal.HasDangerousMethods,
 		})
-		if err == nil {
-			count++
+		if err != nil {
+			logger.FileDebug("metadata: UpsertHostMetadata failed for %s: %v", signal.Host, err)
+			return count, fmt.Errorf("upsert host metadata for %s: %w", signal.Host, err)
 		}
+		count++
 	}
 
 	return count, nil
@@ -88,12 +146,21 @@ func CollectHostMetadata(ctx context.Context, scanID int64, urls []string, proxy
 // and stores per-path signals for ROI scoring. The ctx is propagated to every
 // HTTP request so the scan cancels promptly on SIGINT/SIGTERM.
 func CollectURLMetadata(ctx context.Context, scanID int64, urls []string, proxy string) (int, error) {
-	targets := DedupeByURL(urls)
+	return CollectURLMetadataScoped(ctx, scanID, urls, proxy, nil)
+}
+
+// CollectURLMetadataScoped is like CollectURLMetadata, but enforces
+// allowHost on HTTP redirects so out-of-scope targets are not followed.
+func CollectURLMetadataScoped(ctx context.Context, scanID int64, urls []string, proxy string, allowHost func(string) bool) (int, error) {
+	if _, err := parseProxyURL(proxy); err != nil {
+		return 0, err
+	}
+	targets := filterTargetsByAllowHost(DedupeByURL(urls), allowHost)
 	if len(targets) == 0 {
 		return 0, nil
 	}
 
-	results := collectSignals(ctx, targets, proxy)
+	results := collectSignals(ctx, targets, proxy, allowHost)
 	count := 0
 	for _, signal := range results {
 		err := database.UpsertURLMetadata(scanID, database.URLMetadata{
@@ -108,36 +175,18 @@ func CollectURLMetadata(ctx context.Context, scanID int64, urls []string, proxy 
 			HasFileUpload:    signal.HasFileUpload,
 			HiddenInputCount: signal.HiddenInputCount,
 		})
-		if err == nil {
-			count++
+		if err != nil {
+			logger.FileDebug("metadata: UpsertURLMetadata failed for %s: %v", signal.URL, err)
+			return count, fmt.Errorf("upsert url metadata for %s: %w", signal.URL, err)
 		}
+		count++
 	}
 
 	return count, nil
 }
 
-func collectSignals(ctx context.Context, urls []string, proxy string) []httpSignal {
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSClientConfig:       utils.ModernBrowserTLSConfig(),
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 6 * time.Second,
-		IdleConnTimeout:       30 * time.Second,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   2,
-	}
-	if proxy != "" {
-		if proxyURL, err := neturl.Parse(proxy); err == nil {
-			transport.Proxy = http.ProxyURL(proxyURL)
-		}
-	}
-	client := &http.Client{
-		Timeout:   12 * time.Second,
-		Transport: transport,
-	}
+func collectSignals(ctx context.Context, urls []string, proxy string, allowHost func(string) bool) []httpSignal {
+	client := newMetadataHTTPClient(proxy, allowHost)
 
 	jobs := make(chan string)
 	results := make(chan httpSignal, defaultConcurrency*4)
@@ -194,6 +243,51 @@ func collectSignals(ctx context.Context, urls []string, proxy string) []httpSign
 	return collected
 }
 
+func newMetadataHTTPClient(proxy string, allowHost func(string) bool) *http.Client {
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       utils.ModernBrowserTLSConfig(),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   2,
+	}
+	if proxyURL, err := parseProxyURL(proxy); err == nil && proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	return &http.Client{
+		Timeout:   12 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return http.ErrUseLastResponse
+			}
+			destHost := strings.ToLower(req.URL.Hostname())
+			if allowHost != nil {
+				if !allowHost(destHost) {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			}
+			if len(via) > 0 {
+				origHost := strings.ToLower(via[0].URL.Hostname())
+				if origHost != destHost && !strings.HasSuffix(destHost, "."+origHost) {
+					return http.ErrUseLastResponse
+				}
+			}
+			return nil
+		},
+	}
+}
+
 func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpSignal, bool) {
 	parsed, err := neturl.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Hostname() == "" {
@@ -218,6 +312,17 @@ func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpS
 		return httpSignal{}, false
 	}
 
+	// Attribute signals to the final landing target after any redirects so Host,
+	// BaseURL/URL, response metadata, and the follow-up OPTIONS probe stay aligned.
+	finalURL := rawURL
+	finalHost := strings.ToLower(parsed.Hostname())
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+		if h := strings.ToLower(resp.Request.URL.Hostname()); h != "" {
+			finalHost = h
+		}
+	}
+
 	lowerBody := strings.ToLower(string(body))
 	formCount, hasFileUpload, hiddenInputCount := analyzeForms(lowerBody)
 
@@ -225,11 +330,11 @@ func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpS
 	hasInsecureCookies, hasSessionCookie := AnalyzeCookies(resp.Header["Set-Cookie"])
 
 	// OPTIONS method detection (follow-up request for dangerous methods)
-	hasDangerousMethods := checkDangerousMethods(ctx, client, rawURL)
+	hasDangerousMethods := checkDangerousMethods(ctx, client, finalURL)
 
 	return httpSignal{
-		URL:                 rawURL,
-		Host:                strings.ToLower(parsed.Hostname()),
+		URL:                 finalURL,
+		Host:                finalHost,
 		HeadersJSON:         marshalHeaders(resp.Header),
 		HasCSP:              resp.Header.Get("Content-Security-Policy") != "",
 		HasCacheHeaders:     hasCacheHeaders(resp.Header),
@@ -271,7 +376,7 @@ func hasCacheHeaders(header http.Header) bool {
 // detectLoginSurface reports whether the (lowercased) body looks like a
 // login page: a form or password input plus login-related text.
 func detectLoginSurface(lowerBody string) bool {
-	hasFormOrPasswordInput := strings.Contains(lowerBody, "<form") ||
+	hasFormOrPasswordInput := formTagRegex.MatchString(lowerBody) ||
 		strings.Contains(lowerBody, `type="password"`) ||
 		strings.Contains(lowerBody, `type='password'`) ||
 		strings.Contains(lowerBody, `type=password`)
@@ -288,12 +393,9 @@ func detectLoginSurface(lowerBody string) bool {
 // analyzeForms counts forms and hidden inputs and detects file upload
 // fields in the (lowercased) body.
 func analyzeForms(lowerBody string) (formCount int, hasFileUpload bool, hiddenInputCount int) {
-	formCount = strings.Count(lowerBody, "<form")
-	hasFileUpload = strings.Contains(lowerBody, `type="file"`) ||
-		strings.Contains(lowerBody, `type='file'`) ||
-		strings.Contains(lowerBody, "type=file")
-	hiddenInputCount = strings.Count(lowerBody, `type="hidden"`) +
-		strings.Count(lowerBody, `type='hidden'`)
+	formCount = len(formTagRegex.FindAllStringIndex(lowerBody, -1))
+	hasFileUpload = fileInputRegex.MatchString(lowerBody)
+	hiddenInputCount = len(hiddenInputRegex.FindAllStringIndex(lowerBody, -1))
 	return formCount, hasFileUpload, hiddenInputCount
 }
 
@@ -301,7 +403,8 @@ func DedupeByHost(urls []string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, raw := range urls {
-		parsed, err := neturl.Parse(strings.TrimSpace(raw))
+		raw = strings.TrimSpace(raw)
+		parsed, err := neturl.Parse(raw)
 		if err != nil || parsed.Hostname() == "" {
 			continue
 		}

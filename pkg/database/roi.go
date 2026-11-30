@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -86,8 +87,9 @@ func loadROIEndpointStats(scanID int64) (map[string]*endpointStats, error) {
 
 	endpointsByHost := make(map[string]*endpointStats)
 	for rows.Next() {
-		var rawURL, src string
-		if err := rows.Scan(&rawURL, &src); err != nil {
+		var rawURL string
+		var srcNull sql.NullString
+		if err := rows.Scan(&rawURL, &srcNull); err != nil {
 			return nil, err
 		}
 		host := extractHost(rawURL)
@@ -100,7 +102,9 @@ func loadROIEndpointStats(scanID int64) (map[string]*endpointStats, error) {
 			endpointsByHost[host] = stats
 		}
 		stats.Total++
-		stats.BySource[strings.ToLower(strings.TrimSpace(src))]++
+		if srcNull.Valid {
+			stats.BySource[strings.ToLower(strings.TrimSpace(srcNull.String))]++
+		}
 	}
 	return endpointsByHost, rows.Err()
 }
@@ -165,7 +169,7 @@ func loadROIPortsByHost(scanID int64) (map[string]int, error) {
 		if err := rows.Scan(&rawHost); err != nil {
 			return nil, err
 		}
-		host := strings.ToLower(strings.TrimSpace(rawHost))
+		host := NormalizeHostKey(rawHost)
 		if host != "" {
 			portsByHost[host]++
 		}
@@ -208,7 +212,7 @@ func loadROIHostMetadataMap(scanID int64) (map[string]HostMetadata, error) {
 		if headersJSONNull.Valid {
 			meta.HeadersJSON = headersJSONNull.String
 		}
-		out[strings.ToLower(strings.TrimSpace(meta.Host))] = meta
+		out[NormalizeHostKey(meta.Host)] = meta
 	}
 	return out, rows.Err()
 }
@@ -270,9 +274,17 @@ func loadROIScoringContext(scanID int64) (*roiScoringContext, error) {
 	if err != nil {
 		return nil, err
 	}
-	gfMatches, err := GetGFMatchesByScan(scanID)
+	rawGFMatches, err := GetGFMatchesByScan(scanID)
 	if err != nil {
 		return nil, err
+	}
+	gfMatches := make(map[string][]GFMatchResult, len(rawGFMatches))
+	for rawURL, list := range rawGFMatches {
+		key := normalizeComparableURL(rawURL)
+		if key == "" {
+			continue
+		}
+		gfMatches[key] = append(gfMatches[key], list...)
 	}
 
 	return &roiScoringContext{
@@ -338,8 +350,8 @@ func fetchURLChunk(scanID, lastID int64, chunkSize int) ([]URL, error) {
 		var u URL
 		var hostNull sql.NullString
 		var statusCode sql.NullInt64
-		var contentType, title, tech sql.NullString
-		if err := rows.Scan(&u.ID, &u.ScanID, &u.URL, &hostNull, &statusCode, &contentType, &title, &tech, &u.Source, &u.CreatedAt); err != nil {
+		var contentType, title, tech, source sql.NullString
+		if err := rows.Scan(&u.ID, &u.ScanID, &u.URL, &hostNull, &statusCode, &contentType, &title, &tech, &source, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		if hostNull.Valid {
@@ -357,6 +369,9 @@ func fetchURLChunk(scanID, lastID int64, chunkSize int) ([]URL, error) {
 		if tech.Valid {
 			u.Tech = tech.String
 		}
+		if source.Valid {
+			u.Source = source.String
+		}
 		chunk = append(chunk, u)
 	}
 	return chunk, rows.Err()
@@ -364,12 +379,14 @@ func fetchURLChunk(scanID, lastID int64, chunkSize int) ([]URL, error) {
 
 // scoreURLWithContext computes the ROI score, reasons, and confidence for a single URL.
 func scoreURLWithContext(u URL, ctx *roiScoringContext) URLROI {
+	normURL := normalizeComparableURL(u.URL)
 	host := extractHost(u.URL)
 	techs := parseTechList(u.Tech)
 	endpointData := ctx.endpointsByHost[host]
-	exactCounts := cloneStringIntMap(ctx.exactVulnsByURL[normalizeComparableURL(u.URL)])
+	exactCounts := cloneStringIntMap(ctx.exactVulnsByURL[normURL])
 	hostCounts := subtractSeverityMaps(ctx.hostVulnsByHost[host], exactCounts)
-	meta := mergeMetadata(ctx.urlMetadataMap[normalizeComparableURL(u.URL)], ctx.hostMetadataMap[host])
+	meta := mergeMetadata(ctx.urlMetadataMap[normURL], ctx.hostMetadataMap[host])
+	gfMatches := ctx.gfMatches[normURL]
 
 	roi := URLROI{
 		URL:             u.URL,
@@ -419,7 +436,7 @@ func scoreURLWithContext(u URL, ctx *roiScoringContext) URLROI {
 	}
 
 	scoreNonStandardPort(u.URL, addPoints)
-	scoreGFMatches(ctx.gfMatches[u.URL], addPoints, signalCategories)
+	scoreGFMatches(gfMatches, addPoints, signalCategories)
 	scoreResponseBytes(meta, &roi, addPoints)
 	applyPenalties(&roi, u)
 
@@ -431,7 +448,7 @@ func scoreURLWithContext(u URL, ctx *roiScoringContext) URLROI {
 	// Compute confidence and attack surfaces from the signals collected
 	roi.SignalCount = len(signalCategories)
 	roi.Confidence = computeConfidence(signalCategories)
-	roi.AttackSurfaces = computeAttackSurfaces(&roi, meta, ctx.gfMatches[u.URL])
+	roi.AttackSurfaces = computeAttackSurfaces(&roi, meta, gfMatches)
 
 	return roi
 }
@@ -489,7 +506,7 @@ func scoreEndpoints(roi *URLROI, endpointData *endpointStats, addPoints pointAdd
 	roi.EndpointCount = endpointData.Total
 	roi.KatanaCount = endpointData.BySource["katana"]
 	roi.GoSpiderCount = endpointData.BySource["gospider"]
-	roi.LinkFinderCount = endpointData.BySource["golinkfinder"]
+	roi.LinkFinderCount = endpointData.BySource["golinkfinder"] + endpointData.BySource["jsluice"]
 	roi.FfufCount = endpointData.BySource["ffuf"]
 
 	addPoints(min(20, endpointData.Total), fmt.Sprintf("%d discovered endpoints on host", endpointData.Total))
@@ -528,11 +545,11 @@ func scoreVulns(exactCounts, hostCounts map[string]int, addPoints pointAdder, si
 }
 
 func scoreParameters(roi *URLROI, rawURL string, addPoints pointAdder) {
-	if !strings.Contains(rawURL, "?") || !strings.Contains(rawURL, "=") {
+	paramCount := countURLParams(rawURL)
+	if paramCount <= 0 {
 		return
 	}
 	roi.IsParameterized = true
-	paramCount := countURLParams(rawURL)
 	addPoints(min(30, paramCount*8), fmt.Sprintf("%d URL parameters", paramCount))
 	sensitiveCount := countSensitiveParams(rawURL)
 	if sensitiveCount > 0 {
@@ -592,54 +609,63 @@ func scoreMetadata(meta mergedMetadata, addPoints pointAdder, signalCategories m
 	if !meta.HasHostData && !meta.HasURLData {
 		return
 	}
-	signalCategories["metadata"] = true
+	contributed := false
+	metaAdd := func(points int, reason string) {
+		if points > 0 {
+			contributed = true
+		}
+		addPoints(points, reason)
+	}
 	if !meta.HasCSP {
 		if meta.HasURLData {
-			addPoints(10, "selected URL metadata shows missing CSP")
+			metaAdd(10, "selected URL metadata shows missing CSP")
 		} else {
-			addPoints(8, "host metadata shows missing CSP")
+			metaAdd(8, "host metadata shows missing CSP")
 		}
 	}
 	if meta.HasCacheHeaders {
-		addPoints(6, "cache-related headers exposed")
+		metaAdd(6, "cache-related headers exposed")
 	}
 	if meta.LoginSurface {
-		addPoints(12, "authentication or login surface detected")
+		metaAdd(12, "authentication or login surface detected")
 	}
-	scoreTLSMetadata(meta, addPoints)
+	scoreTLSMetadata(meta, metaAdd)
 	if meta.HasJSSecrets {
-		addPoints(25, "host has exposed secrets in JavaScript")
+		metaAdd(25, "host has exposed secrets in JavaScript")
 	}
 	if meta.FormCount > 0 {
-		addPoints(min(15, meta.FormCount*5), fmt.Sprintf("%d HTML forms (input surfaces)", meta.FormCount))
+		metaAdd(min(15, meta.FormCount*5), fmt.Sprintf("%d HTML forms (input surfaces)", meta.FormCount))
 	}
 	if meta.HasFileUpload {
-		addPoints(20, "file upload form detected")
+		metaAdd(20, "file upload form detected")
 	}
 	if meta.HiddenInputCount > 3 {
-		addPoints(8, fmt.Sprintf("%d hidden inputs (potential IDOR/CSRF)", meta.HiddenInputCount))
+		metaAdd(8, fmt.Sprintf("%d hidden inputs (potential IDOR/CSRF)", meta.HiddenInputCount))
 	}
 
 	// Phase 4.1: CORS Misconfiguration
 	if meta.CORSWildcard {
-		addPoints(10, "CORS allows wildcard origin (*)")
+		metaAdd(10, "CORS allows wildcard origin (*)")
 	}
 
 	// Phase 4.2: Cookie Security Flags
 	if meta.HasSessionCookie && meta.HasInsecureCookies {
-		addPoints(15, "session cookie without Secure/HttpOnly flags")
+		metaAdd(15, "session cookie without Secure/HttpOnly flags")
 	} else if meta.HasInsecureCookies {
-		addPoints(6, "cookies missing security flags")
+		metaAdd(6, "cookies missing security flags")
 	}
 
 	// Phase 4.3: Dangerous HTTP Methods
 	if meta.HasDangerousMethods {
-		addPoints(15, "dangerous HTTP methods (PUT/DELETE) allowed")
+		metaAdd(15, "dangerous HTTP methods (PUT/DELETE) allowed")
 	}
 
 	// Phase 4.4: Hidden Parameters
 	if meta.ParamCount > 0 {
-		addPoints(min(25, meta.ParamCount*5), fmt.Sprintf("%d hidden params discovered by x8", meta.ParamCount))
+		metaAdd(min(25, meta.ParamCount*5), fmt.Sprintf("%d hidden params discovered by x8", meta.ParamCount))
+	}
+	if contributed {
+		signalCategories["metadata"] = true
 	}
 }
 
@@ -723,11 +749,15 @@ func scoreGFMatches(matches []GFMatchResult, addPoints pointAdder, signalCategor
 	if len(matches) == 0 {
 		return
 	}
-	signalCategories["gf_matches"] = true
+	scored := false
 	for _, m := range matches {
+		if strings.EqualFold(strings.TrimSpace(m.Status), "invalid") {
+			continue
+		}
+		scored = true
 		// Confirmed secrets get a significant boost
 		confirmedBoost := 0
-		if m.Status == "confirmed" {
+		if strings.EqualFold(strings.TrimSpace(m.Status), "confirmed") {
 			confirmedBoost = 20
 		}
 		base, known := gfPatternPoints[m.Pattern]
@@ -736,6 +766,9 @@ func scoreGFMatches(matches []GFMatchResult, addPoints pointAdder, signalCategor
 			continue
 		}
 		addPoints(base+confirmedBoost, "gf matched: "+gfPatternLabels[m.Pattern])
+	}
+	if scored {
+		signalCategories["gf_matches"] = true
 	}
 }
 
@@ -850,18 +883,29 @@ func dedupeStrings(items []string) []string {
 
 func extractHost(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "./") ||
+		strings.HasPrefix(raw, "../") || strings.HasPrefix(raw, "?") || strings.HasPrefix(raw, "#") {
 		return ""
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
+	if strings.Contains(raw, "://") {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(strings.ToLower(parsed.Hostname()))
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return ""
+	if idx := strings.IndexAny(raw, "/?#"); idx >= 0 {
+		auth := raw[:idx]
+		if !strings.Contains(auth, ":") && !strings.EqualFold(auth, "localhost") && net.ParseIP(strings.Trim(auth, "[]")) == nil {
+			return ""
+		}
+		parsed, err := url.Parse("https://" + raw)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(strings.ToLower(parsed.Hostname()))
 	}
-	host := strings.ToLower(parsed.Hostname())
-	return strings.TrimSpace(host)
+	return NormalizeHostKey(raw)
 }
 
 func normalizeComparableURL(raw string) string {
@@ -919,6 +963,7 @@ func severityScore(counts map[string]int, exact bool) (int, string) {
 		"medium":   35,
 		"low":      15,
 		"info":     5,
+		"unknown":  2,
 	}
 	if !exact {
 		weights = map[string]int{
@@ -927,10 +972,11 @@ func severityScore(counts map[string]int, exact bool) (int, string) {
 			"medium":   16,
 			"low":      8,
 			"info":     3,
+			"unknown":  1,
 		}
 	}
 
-	order := []string{"critical", "high", "medium", "low", "info"}
+	order := []string{"critical", "high", "medium", "low", "info", "unknown"}
 	total := 0
 	var parts []string
 	for _, sev := range order {
@@ -1018,10 +1064,14 @@ func mergeMetadata(urlMeta URLMetadata, hostMeta HostMetadata) mergedMetadata {
 	if responseBytes == 0 {
 		responseBytes = hostMeta.ResponseBytes
 	}
+	hasCSP := hostMeta.HasCSP
+	if urlMeta.URL != "" {
+		hasCSP = urlMeta.HasCSP
+	}
 	return mergedMetadata{
 		HasHostData:         hostMeta.Host != "",
 		HasURLData:          urlMeta.URL != "",
-		HasCSP:              urlMeta.HasCSP || hostMeta.HasCSP,
+		HasCSP:              hasCSP,
 		HasCacheHeaders:     urlMeta.HasCacheHeaders || hostMeta.HasCacheHeaders,
 		LoginSurface:        urlMeta.LoginSurface || hostMeta.LoginSurface,
 		SSLExpired:          hostMeta.SSLExpired,
@@ -1347,62 +1397,50 @@ func computeConfidence(categories map[string]bool) string {
 	}
 }
 
+var gfSurfaceTagMap = map[string]string{
+	"sqli":       "injection",
+	"sqli-error": "injection",
+	"rce":        "injection",
+	"rce-2":      "injection",
+	"ssti":       "injection",
+	"lfi":        "injection",
+	"xss":        "xss",
+	"ssrf":       "ssrf",
+	"redirect":   "redirect",
+	"idor":       "idor",
+}
+
 // computeAttackSurfaces tags a URL with the attack types it's most suitable
 // for, based on already-computed signals. This helps pentesters quickly triage
 // which tools to point at each target.
 func computeAttackSurfaces(roi *URLROI, meta mergedMetadata, gfPatterns []GFMatchResult) []string {
 	seen := make(map[string]bool)
-	add := func(tag string) {
-		if !seen[tag] {
+
+	for _, m := range gfPatterns {
+		if strings.EqualFold(strings.TrimSpace(m.Status), "invalid") {
+			continue
+		}
+		if tag, ok := gfSurfaceTagMap[m.Pattern]; ok {
 			seen[tag] = true
 		}
 	}
-
-	// Injection surfaces
-	for _, m := range gfPatterns {
-		switch m.Pattern {
-		case "sqli", "sqli-error", "rce", "rce-2", "ssti", "lfi":
-			add("injection")
-		case "xss":
-			add("xss")
-		case "ssrf":
-			add("ssrf")
-		case "redirect":
-			add("redirect")
-		case "idor":
-			add("idor")
-		}
-	}
 	if roi.IsParameterized {
-		add("injection")
+		seen["injection"] = true
 	}
-
-	// Authentication surface
-	if meta.LoginSurface || meta.HasSessionCookie {
-		add("authentication")
+	if meta.LoginSurface || meta.HasSessionCookie || meta.HasInsecureCookies {
+		seen["authentication"] = true
 	}
-	if meta.HasInsecureCookies {
-		add("authentication")
-	}
-
-	// File upload
 	if meta.HasFileUpload {
-		add("file-upload")
+		seen["file-upload"] = true
 	}
-
-	// Hidden content / discovery
 	if roi.FfufCount > 0 || meta.ParamCount > 0 || meta.HiddenInputCount > 3 {
-		add("hidden-content")
+		seen["hidden-content"] = true
 	}
-
-	// Misconfig surfaces
 	if meta.CORSWildcard || meta.HasDangerousMethods {
-		add("misconfiguration")
+		seen["misconfiguration"] = true
 	}
-
-	// XSS via forms without CSP
 	if meta.FormCount > 0 && !meta.HasCSP {
-		add("xss")
+		seen["xss"] = true
 	}
 
 	return slices.Sorted(maps.Keys(seen))

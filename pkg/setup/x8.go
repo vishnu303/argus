@@ -1,4 +1,4 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
@@ -12,7 +12,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 const (
@@ -49,14 +49,13 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 	}
 
 	// Use single tracker for the entire installation attempt
-	tracker := progress.NewTracker(1)
-	tracker.RunSpinner()
+	tracker := startSectionTracker(ctx, 1)
 	tracker.Start("installing x8")
 
 	// Try downloading precompiled binary first if on Linux AMD64
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		downloadURL := fmt.Sprintf("https://github.com/Sh1Yo/x8/releases/download/%s/x86_64-linux-x8.gz", x8Version)
-		err := downloadAndDecompressGzip(downloadURL, dst)
+		err := downloadAndDecompressGzip(ctx, downloadURL, dst)
 		if err == nil {
 			// Warn that we did not perform checksum verification but did a size sanity check
 			if ctx.Logger != nil {
@@ -99,9 +98,8 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 }
 
 // downloadAndDecompressGzip downloads a gzipped file and extracts it to destination.
-func downloadAndDecompressGzip(url, dst string) error {
-	client := setupHTTPClient(5 * time.Minute)
-	resp, err := client.Get(url)
+func downloadAndDecompressGzip(ctx *SetupContext, url, dst string) error {
+	resp, err := setupHTTPGet(setupCtx(ctx), 5*time.Minute, url)
 	if err != nil {
 		return err
 	}

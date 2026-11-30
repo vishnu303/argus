@@ -7,11 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // rewriteTransport redirects every request to a local test server so secret
@@ -235,5 +236,47 @@ func TestValidateGoogleAPIKey_Semantics(t *testing.T) {
 
 	if got := wildcard_flow.ValidateGoogleAPIKey(ctx, client, "no key here"); got != "unverified" {
 		t.Errorf("no-key context: got %q, want unverified", got)
+	}
+}
+
+func TestNewJSSecretValidationClient_StrictTLSAndProxyRouting(t *testing.T) {
+	// Under --auto-proxy, secret validation connects directly and strictly verifies TLS.
+	autoCtx := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{AutoProxy: true},
+		Proxy:     "http://127.0.0.1:9999",
+	}
+	clientAuto := wildcard_flow.NewJSSecretValidationClient(autoCtx)
+	trAuto, ok := clientAuto.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", clientAuto.Transport)
+	}
+	if trAuto.TLSClientConfig == nil || trAuto.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("expected strict TLS verification (InsecureSkipVerify=false) for secret validation")
+	}
+	probeReq, _ := http.NewRequest(http.MethodGet, "https://api.stripe.com/v1/account", nil)
+	if trAuto.Proxy != nil {
+		t.Errorf("expected trAuto.Proxy == nil under AutoProxy, got non-nil")
+	}
+
+	// Explicit --proxy without --auto-proxy is honored while keeping strict TLS verification.
+	manualCtx := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{AutoProxy: false},
+		Proxy:     "http://127.0.0.1:8080",
+	}
+	clientManual := wildcard_flow.NewJSSecretValidationClient(manualCtx)
+	trManual := clientManual.Transport.(*http.Transport)
+	if trManual.TLSClientConfig == nil || trManual.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("expected strict TLS verification even with explicit proxy")
+	}
+	if trManual.Proxy == nil {
+		t.Fatal("expected explicit proxy function to be configured when !AutoProxy")
+	}
+	pURL, err := trManual.Proxy(probeReq)
+	if err != nil {
+		t.Fatalf("trManual.Proxy: %v", err)
+	}
+	wantProxy, _ := url.Parse("http://127.0.0.1:8080")
+	if pURL == nil || pURL.String() != wantProxy.String() {
+		t.Errorf("expected explicit proxy %q, got %v", wantProxy, pURL)
 	}
 }

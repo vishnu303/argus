@@ -1,13 +1,13 @@
-# Chaathan Agent Guide
+# Argus Agent Guide
 
-Chaathan is a Go CLI pentesting orchestration framework.
+Argus is a Go CLI pentesting orchestration framework.
 
 Use this file as the primary entrypoint for any code agent.
 
 ## Repository overview
 
 ```
-chaathan-flow/
+argus/
 ├── main.go                    Entry point — init paths, defer DB close, run CLI
 ├── Makefile                   Build, install, setup, test, vet targets
 ├── cli/                       Cobra commands, flags, argument parsing
@@ -45,7 +45,7 @@ chaathan-flow/
 │   ├── logger/                Styled terminal output, colors, scan UI
 │   ├── progress/              Spinners and progress bars
 │   ├── update/                Self-update mechanism
-│   └── paths/                 Centralised ~/.chaathan directory paths
+│   └── paths/                 Centralised ~/.argus directory paths
 ├── utils/                     File I/O, parsers, export helpers, validation
 ```
 
@@ -65,7 +65,7 @@ chaathan-flow/
 gofmt -w .
 go test ./...
 golangci-lint run ./...
-go build -buildvcs=false -o chaathan .
+go build -buildvcs=false -o argus .
 ```
 
 **Focused first-pass check** — after editing a single package, run its tests before the full suite:
@@ -78,13 +78,13 @@ If developing on Windows, use WSL for all commands at the `/mnt/c/Users/vishn/de
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && gofmt -w ."
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go test ./..."
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && golangci-lint run ./..."
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o chaathan ."
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o argus ."
 ```
 
 If a change affects CLI behavior, also inspect the relevant `--help` output.
 ```bash
-./chaathan --help
-# On Windows: wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan --help"
+./argus --help
+# On Windows: wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus --help"
 ```
 ## Agent-specific notes
 

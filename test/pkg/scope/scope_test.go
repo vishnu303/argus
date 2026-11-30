@@ -3,8 +3,8 @@ package scope_test
 import (
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/scope"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/scope"
 )
 
 func TestScope_IsInScope(t *testing.T) {
@@ -251,5 +251,76 @@ func TestValidateTargetWithScopeConstraint(t *testing.T) {
 
 	if s.ValidateTarget("evil.com", "192.168.1.1", 80) {
 		t.Error("expected ValidateTarget with non-matching domain to return false")
+	}
+}
+
+func TestScope_TopLevelAlternationAnchoredAndExplicitFlag(t *testing.T) {
+	emptyScope, err := scope.New(&config.ScopeConfig{})
+	if err != nil {
+		t.Fatalf("scope.New(empty): %v", err)
+	}
+	if emptyScope.HasExplicitInScope() {
+		t.Error("expected HasExplicitInScope() = false when InScope is empty")
+	}
+
+	altScope, err := scope.New(&config.ScopeConfig{
+		InScope: []string{`foo\.com|bar\.com`},
+	})
+	if err != nil {
+		t.Fatalf("scope.New(alt): %v", err)
+	}
+	if !altScope.HasExplicitInScope() {
+		t.Error("expected HasExplicitInScope() = true when InScope is set")
+	}
+
+	tests := []struct {
+		target string
+		want   bool
+	}{
+		{"foo.com", true},
+		{"bar.com", true},
+		{"evil-foo.com", false},
+		{"bar.com.attacker.io", false},
+	}
+	for _, tc := range tests {
+		if got := altScope.IsInScope(tc.target); got != tc.want {
+			t.Errorf("IsInScope(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestScope_CaseInsensitiveTrailingDotAndIPFilter(t *testing.T) {
+	s, err := scope.New(&config.ScopeConfig{
+		InScope:    []string{`Admin\.Example\.COM`},
+		OutOfScope: []string{`Blocked\.Example\.COM`},
+		ExcludeIPs: []string{"10.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("scope.New: %v", err)
+	}
+	if !s.IsInScope("admin.example.com.") {
+		t.Error("expected case-insensitive and trailing-dot normalized match to be in scope")
+	}
+	if s.IsInScope("blocked.example.com") {
+		t.Error("expected out-of-scope match with uppercase pattern to be rejected")
+	}
+	if !s.IsIPExcluded(" 10.0.0.1 ") {
+		t.Error("expected whitespace-padded IP to be excluded")
+	}
+
+	// Empty InScope with ExcludeIPs must reject excluded bare IPs in IsInScope & FilterDomains.
+	ipOnlyScope, err := scope.New(&config.ScopeConfig{
+		ExcludeIPs: []string{"10.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("scope.New(ipOnly): %v", err)
+	}
+	if ipOnlyScope.IsInScope("10.0.0.1") {
+		t.Error("expected excluded bare IP to be rejected by IsInScope even when InScope is empty")
+	}
+	input := []string{"ok.example.com", "10.0.0.1"}
+	got := ipOnlyScope.FilterDomains(input)
+	if len(got) != 1 || got[0] != "ok.example.com" {
+		t.Errorf("FilterDomains(%v) = %v, want [ok.example.com]", input, got)
 	}
 }

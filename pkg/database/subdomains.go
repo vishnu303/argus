@@ -25,6 +25,9 @@ func AddSubdomains(scanID int64, domains []string, source string) error {
 
 	for _, domain := range domains {
 		domain = strings.ToLower(strings.TrimSpace(domain))
+		if domain == "" {
+			continue
+		}
 		if _, err := stmt.Exec(scanID, domain, source); err != nil {
 			return err
 		}
@@ -161,9 +164,12 @@ func GetSubdomains(scanID int64) ([]Subdomain, error) {
 	var subs []Subdomain
 	for rows.Next() {
 		var s Subdomain
-		var ip sql.NullString
-		if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &s.Source, &s.IsLive, &ip, &s.CreatedAt); err != nil {
+		var sourceNull, ip sql.NullString
+		if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &sourceNull, &s.IsLive, &ip, &s.CreatedAt); err != nil {
 			return nil, err
+		}
+		if sourceNull.Valid {
+			s.Source = sourceNull.String
 		}
 		if ip.Valid {
 			s.IPAddress = ip.String
@@ -193,9 +199,12 @@ func GetLiveSubdomains(scanID int64) ([]Subdomain, error) {
 	var subs []Subdomain
 	for rows.Next() {
 		var s Subdomain
-		var ip sql.NullString
-		if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &s.Source, &s.IsLive, &ip, &s.CreatedAt); err != nil {
+		var sourceNull, ip sql.NullString
+		if err := rows.Scan(&s.ID, &s.ScanID, &s.Domain, &sourceNull, &s.IsLive, &ip, &s.CreatedAt); err != nil {
 			return nil, err
+		}
+		if sourceNull.Valid {
+			s.Source = sourceNull.String
 		}
 		if ip.Valid {
 			s.IPAddress = ip.String

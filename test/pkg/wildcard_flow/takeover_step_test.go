@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/runner"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/tools"
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/tools"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // nucleiFakeRunner simulates a Nuclei run that emits a finding to the -o
@@ -42,7 +42,7 @@ func (n *nucleiFakeRunner) Run(ctx context.Context, cmd string, args []string, o
 func TestStepTakeover_FailedValidationPersistsNothing(t *testing.T) {
 	paths.ResetForTest()
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 	_ = paths.Init()
 
 	dbPath := filepath.Join(tempDir, "test.db")

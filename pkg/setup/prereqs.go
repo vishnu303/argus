@@ -1,9 +1,10 @@
-// Package setup orchestrates installation of all chaathan dependency tools.
+// Package setup orchestrates installation of all argus dependency tools.
 package setup
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/progress"
+	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // distroFamily identifies the Linux distribution family for package management.
@@ -66,7 +67,7 @@ func containsWord(s, word string) bool {
 }
 
 // installPrerequisites checks and installs system-level packages.
-func installPrerequisites(ctx *SetupContext) {
+func installPrerequisites(goCtx context.Context, ctx *SetupContext) {
 	progress.Section("[1/6] Prerequisites", "")
 
 	if runtime.GOOS != "linux" {
@@ -76,7 +77,7 @@ func installPrerequisites(ctx *SetupContext) {
 	}
 
 	// Ensure Go runtime is installed and at least 1.26
-	if _, err := EnsureGoInstalled(ctx); err != nil {
+	if _, err := ensureGoInstalledWithCtx(goCtx, ctx); err != nil {
 		progress.ItemFail("Go setup failed", err.Error())
 		return
 	}
@@ -229,7 +230,7 @@ func ensurePathSetup() {
 		filepath.Join(home, ".zshrc"),
 	}
 
-	comment := "# Chaathan PATH configuration"
+	comment := "# Argus PATH configuration"
 
 	for _, rc := range rcFiles {
 		if _, err := os.Stat(rc); os.IsNotExist(err) {

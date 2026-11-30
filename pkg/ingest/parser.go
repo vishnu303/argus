@@ -30,8 +30,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/utils"
 )
 
 // maxScanBufferSize is the buffer size limit used when scanning large output files (4MB)
@@ -101,6 +101,23 @@ func isURLInScope(urlStr, targetDomain string) bool {
 		return false
 	}
 	return isDomainInScope(u.Hostname(), targetDomain)
+}
+
+// isTargetHostInScope checks if a host or URL belongs to targetDomain, permitting
+// valid IP targets (e.g. resolved scan hosts for naabu/nuclei) and skipping scope
+// enforcement when targetDomain is empty.
+func isTargetHostInScope(hostOrURL, targetDomain string) bool {
+	if targetDomain == "" {
+		return true
+	}
+	norm := utils.NormalizeHostValue(hostOrURL)
+	if norm == "" {
+		return false
+	}
+	if net.ParseIP(norm) != nil {
+		return true
+	}
+	return isDomainInScope(norm, targetDomain)
 }
 
 // extractDomainsFromLine extracts potential domains from a line (including Amass relation lines)
@@ -180,9 +197,8 @@ type HttpxResult struct {
 	ResponseTime string   `json:"response_time"`
 }
 
-// parseHttpxFile parses httpx JSON output into URL records plus the list of
-// live subdomains referenced by those URLs.
-func parseHttpxFile(filePath, targetDomain string) ([]database.URLRecord, []string, error) {
+// parseHttpxFileWithSource parses httpx JSONL output with a caller-supplied source label.
+func parseHttpxFileWithSource(filePath, targetDomain, source string) ([]database.URLRecord, []string, error) {
 	var urlRecords []database.URLRecord
 	var liveSubs []string
 
@@ -212,7 +228,7 @@ func parseHttpxFile(filePath, targetDomain string) ([]database.URLRecord, []stri
 			ContentType: result.ContentType,
 			Title:       result.Title,
 			Tech:        tech,
-			Source:      "httpx",
+			Source:      source,
 		})
 
 		// Collect subdomain for live marking
@@ -251,7 +267,7 @@ type NucleiResultInfo struct {
 // parseNucleiFile parses nuclei JSON output into vulnerability records.
 // WAF detection findings are deduplicated by host (ignoring port) to avoid
 // reporting the same WAF multiple times for different ports on the same host.
-func parseNucleiFile(filePath string) ([]database.Vulnerability, error) {
+func parseNucleiFile(filePath, targetDomain string) ([]database.Vulnerability, error) {
 	var vulns []database.Vulnerability
 	// Deduplicate WAF findings by host+template (ignore port variants).
 	wafSeen := make(map[string]bool)
@@ -259,6 +275,14 @@ func parseNucleiFile(filePath string) ([]database.Vulnerability, error) {
 	err := scanJSONLines(filePath, func(line string) {
 		var result NucleiResult
 		if err := json.Unmarshal([]byte(line), &result); err != nil {
+			return
+		}
+
+		checkTarget := result.Host
+		if strings.TrimSpace(checkTarget) == "" {
+			checkTarget = result.MatchedAt
+		}
+		if targetDomain != "" && !isTargetHostInScope(checkTarget, targetDomain) {
 			return
 		}
 
@@ -290,13 +314,21 @@ func parseNucleiFile(filePath string) ([]database.Vulnerability, error) {
 
 		// Deduplicate WAF findings: one per host+template, ignoring port.
 		if isWAFTemplate(result.TemplateID) {
-			dedupKey := result.Host + "|" + result.TemplateID + "|" + result.Matcher
+			normHost := utils.NormalizeHostValue(result.Host)
+			if normHost == "" {
+				normHost = utils.NormalizeHostValue(result.MatchedAt)
+			}
+			if normHost == "" {
+				return
+			}
+			dedupKey := normHost + "|" + strings.ToLower(strings.TrimSpace(result.TemplateID)) + "|" + result.Matcher
 			if wafSeen[dedupKey] {
 				return
 			}
 			wafSeen[dedupKey] = true
-			// Normalize URL to host (strip port) for WAF findings.
-			matchedAt = result.Host
+			// Normalize host/URL to host (strip port) for WAF findings.
+			result.Host = normHost
+			matchedAt = normHost
 		}
 
 		vulns = append(vulns, database.Vulnerability{
@@ -342,7 +374,7 @@ func validNaabuHost(host string) bool {
 
 // parseNaabuFile parses naabu output into port records.
 // Supports both JSON output format and standard host:port/ip:port format.
-func parseNaabuFile(filePath string) ([]database.Port, error) {
+func parseNaabuFile(filePath, targetDomain string) ([]database.Port, error) {
 	var ports []database.Port
 
 	err := scanTextLines(filePath, func(line string) {
@@ -376,7 +408,7 @@ func parseNaabuFile(filePath string) ([]database.Port, error) {
 		if host == "" || port < 1 || port > 65535 {
 			return
 		}
-		if !validNaabuHost(host) {
+		if !validNaabuHost(host) || !isTargetHostInScope(host, targetDomain) {
 			return
 		}
 
@@ -409,10 +441,11 @@ func parseEndpointsFile(filePath, targetDomain, source string) ([]database.Endpo
 		seen[key] = struct{}{}
 
 		// Relative/path-only endpoints (e.g. jsluice output like
-		// "/api/v1/users") carry no host, so scope cannot apply — keep
-		// them. Absolute URLs with a host are filtered against the target.
+		// "/api/v1/users" or "api/v1/users") carry no host, so scope cannot
+		// apply — keep them. Absolute URLs or schemeless host:port/path with a
+		// host are filtered against the target.
 		if targetDomain != "" {
-			if u, err := neturl.Parse(url); err == nil && u.Hostname() != "" && !isURLInScope(url, targetDomain) {
+			if checkURL := normalizeEndpointScopeTarget(url); checkURL != "" && !isURLInScope(checkURL, targetDomain) {
 				return
 			}
 		}
@@ -420,6 +453,28 @@ func parseEndpointsFile(filePath, targetDomain, source string) ([]database.Endpo
 		endpoints = append(endpoints, database.Endpoint{URL: url, Method: method, Source: source})
 	})
 	return endpoints, err
+}
+
+func normalizeEndpointScopeTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") ||
+		strings.HasPrefix(s, "../") || strings.HasPrefix(s, "?") || strings.HasPrefix(s, "#") {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := neturl.Parse(s); err == nil && u.Hostname() != "" {
+			return s
+		}
+		return ""
+	}
+	auth := s
+	if idx := strings.IndexAny(auth, "/?#"); idx >= 0 {
+		auth = auth[:idx]
+	}
+	if strings.Contains(auth, ":") || strings.EqualFold(auth, "localhost") || net.ParseIP(strings.Trim(auth, "[]")) != nil {
+		return "https://" + s
+	}
+	return ""
 }
 
 // parseURLLines parses a file with URLs (one per line) into URL records.
@@ -560,8 +615,9 @@ func parseTlsxFile(filePath, targetDomain string) (*tlsxParseResult, error) {
 			sans = result.SubjectAN
 		}
 		for _, san := range sans {
-			san = strings.TrimPrefix(san, "*.")
 			san = strings.ToLower(strings.TrimSpace(san))
+			san = strings.TrimPrefix(san, "*.")
+			san = strings.TrimSuffix(san, ".")
 			if utils.ValidateDomain(san) != nil {
 				continue
 			}
@@ -624,23 +680,26 @@ func parseUncoverFile(filePath, targetDomain string) (*uncoverParseResult, error
 		}
 
 		// Add host as subdomain
-		host := result.Host
-		if host == "" {
-			host = result.IP
+		rawHost := result.Host
+		if rawHost == "" {
+			rawHost = result.IP
 		}
-		host = strings.ToLower(strings.TrimSpace(host))
+		host := utils.NormalizeHostValue(rawHost)
 		if host != "" && !seenHosts[host] {
 			seenHosts[host] = true
 			if utils.ValidateDomain(host) == nil && isDomainInScope(host, targetDomain) {
-				src := "uncover-" + result.Source
+				src := "uncover"
+				if s := strings.TrimSpace(result.Source); s != "" {
+					src = "uncover-" + s
+				}
 				res.SubsBySource[src] = append(res.SubsBySource[src], host)
 				res.SubCount++
 			}
 		}
 
 		// Collect port for batch insert
-		if result.Port > 0 && host != "" {
-			proto := result.Protocol
+		if result.Port >= 1 && result.Port <= 65535 && validNaabuHost(host) && isTargetHostInScope(host, targetDomain) {
+			proto := strings.TrimSpace(result.Protocol)
 			if proto == "" {
 				proto = "tcp"
 			}
@@ -710,7 +769,7 @@ func dalfoxVulnFromJSON(result DalfoxResult) (database.Vulnerability, bool) {
 	}
 
 	return database.Vulnerability{
-		Host:        targetURL,
+		Host:        utils.NormalizeHostValue(targetURL),
 		URL:         targetURL,
 		TemplateID:  templateID,
 		Name:        name,
@@ -749,7 +808,7 @@ func dalfoxVulnFromText(line string) (database.Vulnerability, bool) {
 
 // parseDalfoxFile parses dalfox output (JSONL with a text-format fallback)
 // into XSS vulnerability records.
-func parseDalfoxFile(filePath string) ([]database.Vulnerability, error) {
+func parseDalfoxFile(filePath, targetDomain string) ([]database.Vulnerability, error) {
 	var vulns []database.Vulnerability
 
 	err := scanJSONLines(filePath, func(line string) {
@@ -757,13 +816,17 @@ func parseDalfoxFile(filePath string) ([]database.Vulnerability, error) {
 		var result DalfoxResult
 		if err := json.Unmarshal([]byte(line), &result); err == nil {
 			if v, ok := dalfoxVulnFromJSON(result); ok {
-				vulns = append(vulns, v)
+				if isTargetHostInScope(v.Host, targetDomain) {
+					vulns = append(vulns, v)
+				}
 			}
 			return
 		}
 		if strings.Contains(line, "[POC]") || strings.Contains(line, "[V]") {
 			if v, ok := dalfoxVulnFromText(line); ok {
-				vulns = append(vulns, v)
+				if isTargetHostInScope(v.Host, targetDomain) {
+					vulns = append(vulns, v)
+				}
 			}
 		}
 	})

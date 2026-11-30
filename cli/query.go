@@ -7,15 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/tui"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/tui"
+	"github.com/vishnu303/argus/utils"
 )
 
 var queryCmd = &cobra.Command{
@@ -182,6 +183,18 @@ func buildCLIQueryOpts(limit int) database.PageQueryOptions {
 	}
 }
 
+func shouldColorizeQueryOutput() bool {
+	return queryOutputFile == "" && logger.IsStdoutTTY()
+}
+
+func writeQueryTableHeader(w io.Writer, colorize bool, cols ...string) {
+	if colorize {
+		logger.TableHeader(w, cols...)
+		return
+	}
+	logger.TableHeaderPlain(w, cols...)
+}
+
 type streamTableSpec[T any] struct {
 	emptyMsg    string
 	resultLabel string
@@ -234,12 +247,13 @@ func runStreamTableCmd[T any](args []string, spec streamTableSpec[T]) {
 	}
 
 	count := 0
+	colorize := shouldColorizeQueryOutput()
 	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		headerPrinted := false
 		if err := spec.stream(ctx, scanID, opts, func(item T) error {
 			if !headerPrinted {
-				logger.TableHeader(w, spec.headers...)
+				writeQueryTableHeader(w, colorize, spec.headers...)
 				headerPrinted = true
 			}
 			spec.writeRow(w, item)
@@ -277,9 +291,16 @@ func runQuerySubdomains(cmd *cobra.Command, args []string) {
 		stream:      database.StreamSubdomains,
 		rawLine:     func(s database.Subdomain) string { return s.Domain },
 		writeRow: func(w *tabwriter.Writer, s database.Subdomain) {
-			live := logger.Dim + "-" + logger.Reset
+			live := "-"
 			if s.IsLive {
-				live = logger.BrightGreen + "yes" + logger.Reset
+				live = "yes"
+			}
+			if shouldColorizeQueryOutput() {
+				if s.IsLive {
+					live = logger.BrightGreen + live + logger.Reset
+				} else {
+					live = logger.Dim + live + logger.Reset
+				}
 			}
 			logger.TableRow(w, s.Domain, live, s.IPAddress, s.Source)
 		},
@@ -354,24 +375,31 @@ func writeVulnsRaw(ctx context.Context, scanID int64, opts database.PageQueryOpt
 
 func writeVulnsGrouped(ctx context.Context, scanID int64, opts database.PageQueryOptions) {
 	sevCounts := make(map[string]int)
-	var sevOrderSeen []string
 	total := 0
 	lastSev := ""
+	colorize := shouldColorizeQueryOutput()
+	groupedOpts := opts
+	groupedOpts.SortMode = "grouped"
 
 	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
 		bw := bufio.NewWriterSize(out, 32*1024)
-		err := database.StreamVulnerabilities(ctx, scanID, opts, func(v database.Vulnerability) error {
+		err := database.StreamVulnerabilities(ctx, scanID, groupedOpts, func(v database.Vulnerability) error {
 			sev := strings.ToLower(strings.TrimSpace(v.Severity))
 			if sev == "" {
-				sev = "info"
+				sev = "unknown"
 			}
 			if sev != lastSev {
 				lastSev = sev
-				sevOrderSeen = append(sevOrderSeen, sev)
-				if _, wErr := fmt.Fprintf(bw, "\n  %s%s%s\n",
-					logger.SevColor(sev)+logger.Bold, strings.ToUpper(sev), logger.Reset,
-				); wErr != nil {
-					return wErr
+				var headErr error
+				if colorize {
+					_, headErr = fmt.Fprintf(bw, "\n  %s%s%s\n",
+						logger.SevColor(sev)+logger.Bold, strings.ToUpper(sev), logger.Reset,
+					)
+				} else {
+					_, headErr = fmt.Fprintf(bw, "\n  %s\n", strings.ToUpper(sev))
+				}
+				if headErr != nil {
+					return headErr
 				}
 			}
 			sevCounts[sev]++
@@ -381,11 +409,17 @@ func writeVulnsGrouped(ctx context.Context, scanID int64, opts database.PageQuer
 			if v.URL != "" {
 				details += " · " + v.URL
 			}
-			if _, wErr := fmt.Fprintf(bw, "  %s●%s %s%s%s %s%s%s\n",
-				logger.SevColor(sev), logger.Reset,
-				logger.Bold, v.Name, logger.Reset,
-				logger.Dim, details, logger.Reset,
-			); wErr != nil {
+			var wErr error
+			if colorize {
+				_, wErr = fmt.Fprintf(bw, "  %s●%s %s%s%s %s%s%s\n",
+					logger.SevColor(sev), logger.Reset,
+					logger.Bold, v.Name, logger.Reset,
+					logger.Dim, details, logger.Reset,
+				)
+			} else {
+				_, wErr = fmt.Fprintf(bw, "  - %s %s\n", v.Name, details)
+			}
+			if wErr != nil {
 				return wErr
 			}
 			if total%250 == 0 {
@@ -414,24 +448,28 @@ func writeVulnsGrouped(ctx context.Context, scanID int64, opts database.PageQuer
 		return
 	}
 	if queryOutputFile == "" {
-		printVulnSummary(sevCounts, sevOrderSeen)
+		printVulnSummary(sevCounts)
 	}
 }
 
-func printVulnSummary(sevCounts map[string]int, sevOrderSeen []string) {
+func printVulnSummary(sevCounts map[string]int) {
 	logger.Section("Summary")
 	printed := make(map[string]bool)
-	for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+	for _, sev := range []string{"critical", "high", "medium", "low", "info", "unknown"} {
 		if sevCounts[sev] > 0 {
 			logger.ResultSev(sev, sevCounts[sev], "%s", sev)
 			printed[sev] = true
 		}
 	}
-	for _, sev := range sevOrderSeen {
-		if !printed[sev] && sevCounts[sev] > 0 {
-			logger.ResultSev(sev, sevCounts[sev], "%s", sev)
-			printed[sev] = true
+	var extra []string
+	for sev, count := range sevCounts {
+		if !printed[sev] && count > 0 {
+			extra = append(extra, sev)
 		}
+	}
+	sort.Strings(extra)
+	for _, sev := range extra {
+		logger.ResultSev(sev, sevCounts[sev], "%s", sev)
 	}
 }
 
@@ -443,10 +481,7 @@ func runQueryUrls(cmd *cobra.Command, args []string) {
 		stream:      database.StreamURLs,
 		rawLine:     func(u database.URL) string { return u.URL },
 		writeRow: func(w *tabwriter.Writer, u database.URL) {
-			title := u.Title
-			if len(title) > 40 {
-				title = title[:37] + "..."
-			}
+			title := utils.Truncate(u.Title, 40)
 			logger.TableRow(w, utils.TruncateURL(u.URL, 60), fmt.Sprintf("%d", u.StatusCode), title, u.Source)
 		},
 	})
@@ -513,16 +548,17 @@ func runQueryROI(cmd *cobra.Command, args []string) {
 	const maxDetailCards = 100
 	var detailSample []database.URLROI
 	count := 0
+	colorize := shouldColorizeQueryOutput()
 
 	err := withOutputWriter(queryOutputFile, func(out io.Writer) error {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		headerPrinted := false
 		if err := database.StreamROI(ctx, scanID, opts, func(t database.URLROI) error {
 			if !headerPrinted {
-				logger.TableHeader(w, "SCORE", "N-SCORE", "CONF", "STATUS", "URL", "SURFACES")
+				writeQueryTableHeader(w, colorize, "SCORE", "N-SCORE", "CONF", "STATUS", "URL", "SURFACES")
 				headerPrinted = true
 			}
-			writeROITableRow(w, t)
+			writeROITableRow(w, t, colorize)
 			count++
 			if len(detailSample) < maxDetailCards {
 				detailSample = append(detailSample, t)
@@ -553,24 +589,23 @@ func runQueryROI(cmd *cobra.Command, args []string) {
 				printROIDetailCard(t)
 			}
 		}
-		logger.Info("Showing %d ranked targets (max 3 per host)", count)
+		logger.Info("Showing %d ranked targets (first 3 per host prioritized)", count)
 	}
 }
 
-func writeROITableRow(w *tabwriter.Writer, t database.URLROI) {
+func writeROITableRow(w *tabwriter.Writer, t database.URLROI, colorize bool) {
 	surfaces := "-"
 	if len(t.AttackSurfaces) > 0 {
-		surfaces = strings.Join(t.AttackSurfaces, ",")
-		if len(surfaces) > 30 {
-			surfaces = surfaces[:27] + "..."
-		}
+		surfaces = utils.Truncate(strings.Join(t.AttackSurfaces, ","), 30)
 	}
 	nScore := fmt.Sprintf("%d", t.NormalizedScore)
-	switch {
-	case t.NormalizedScore >= 70:
-		nScore = logger.BrightGreen + nScore + logger.Reset
-	case t.NormalizedScore >= 40:
-		nScore = logger.BrightYellow + nScore + logger.Reset
+	if colorize {
+		switch {
+		case t.NormalizedScore >= 70:
+			nScore = logger.BrightGreen + nScore + logger.Reset
+		case t.NormalizedScore >= 40:
+			nScore = logger.BrightYellow + nScore + logger.Reset
+		}
 	}
 	logger.TableRow(w,
 		fmt.Sprintf("%d", t.Score),

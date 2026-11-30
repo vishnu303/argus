@@ -6,13 +6,13 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 func TestConfigDefaultsAndSerialization(t *testing.T) {
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 
 	cfg := config.DefaultConfig()
 	if cfg == nil {
@@ -72,7 +72,7 @@ func TestConfigDefaultsAndSerialization(t *testing.T) {
 // applied via the apiKeyEnvMap, and bare *_email names resolve independently.
 func TestGetAPIKeyEmailStyle(t *testing.T) {
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 
 	cfg := config.DefaultConfig()
 	cfg.APIKeys.Fofa = "fofa_key"
@@ -154,7 +154,7 @@ nuclie:
 // and sparse files must inherit defaults for every field they omit.
 func TestLoadMatchesDefaultConfig(t *testing.T) {
 	tempDir := t.TempDir()
-	t.Setenv("CHAATHAN_HOME", tempDir)
+	t.Setenv("ARGUS_HOME", tempDir)
 	paths.ResetForTest()
 
 	// 1. Empty config → identical to DefaultConfig.
@@ -205,5 +205,111 @@ func TestLoadMatchesDefaultConfig(t *testing.T) {
 		if got != wantVals[name] {
 			t.Errorf("%s = %v, want default %v", name, got, wantVals[name])
 		}
+	}
+}
+
+func TestDefaultConfig_DoesNotPersistEnvSecrets(t *testing.T) {
+	t.Setenv("ARGUS_HOME", t.TempDir())
+	paths.ResetForTest()
+	t.Setenv("GITHUB_TOKEN", "ghp_env_only_secret")
+	t.Setenv("SHODAN_API_KEY", "shodan_env_only_secret")
+
+	cfg := config.DefaultConfig()
+	if cfg.APIKeys.GitHub != "" || cfg.APIKeys.Shodan != "" {
+		t.Fatalf("expected DefaultConfig().APIKeys to stay empty, got github=%q shodan=%q",
+			cfg.APIKeys.GitHub, cfg.APIKeys.Shodan)
+	}
+	if got := cfg.GetAPIKey("github"); got != "ghp_env_only_secret" {
+		t.Errorf("expected GetAPIKey('github') to fall back to env, got %q", got)
+	}
+	if got := cfg.GetAPIKey("shodan"); got != "shodan_env_only_secret" {
+		t.Errorf("expected GetAPIKey('shodan') to fall back to env, got %q", got)
+	}
+}
+
+func TestGetAPIKey_CensysAndEmailEnvPairing(t *testing.T) {
+	t.Setenv("CENSYS_API_ID", "env_id")
+	t.Setenv("CENSYS_API_SECRET", "env_secret")
+	t.Setenv("FOFA_KEY", "env_fofa_k")
+	t.Setenv("FOFA_EMAIL", "env_fofa_e")
+	t.Setenv("QUAKE_KEY", "env_qk")
+	t.Setenv("QUAKE_EMAIL", "env_qe")
+	t.Setenv("ZOOMEYE_KEY", "env_zk")
+	t.Setenv("ZOOMEYE_EMAIL", "env_ze")
+
+	cfg := &config.Config{}
+	if got := cfg.GetAPIKey("censys_id"); got != "env_id" {
+		t.Errorf("GetAPIKey('censys_id') = %q, want 'env_id'", got)
+	}
+	if got := cfg.GetAPIKey("censys_secret"); got != "env_secret" {
+		t.Errorf("GetAPIKey('censys_secret') = %q, want 'env_secret'", got)
+	}
+	if got := cfg.GetAPIKey("censys"); got != "env_id:env_secret" {
+		t.Errorf("GetAPIKey('censys') env = %q, want 'env_id:env_secret'", got)
+	}
+	if got := cfg.GetAPIKey("fofa"); got != "env_fofa_k:env_fofa_e" {
+		t.Errorf("GetAPIKey('fofa') env = %q, want 'env_fofa_k:env_fofa_e'", got)
+	}
+	if got := cfg.GetAPIKey("quake"); got != "env_qk:env_qe" {
+		t.Errorf("GetAPIKey('quake') env = %q, want 'env_qk:env_qe'", got)
+	}
+	if got := cfg.GetAPIKey("zoomeye"); got != "env_zk:env_ze" {
+		t.Errorf("GetAPIKey('zoomeye') env = %q, want 'env_zk:env_ze'", got)
+	}
+
+	// Half-config + half-env must assemble cleanly while config values take precedence.
+	cfg.APIKeys.CensysID = "cfg_id"
+	if got := cfg.GetAPIKey("censys"); got != "cfg_id:env_secret" {
+		t.Errorf("GetAPIKey('censys') mixed = %q, want 'cfg_id:env_secret'", got)
+	}
+	cfg.APIKeys.Fofa = "cfg_fk"
+	if got := cfg.GetAPIKey("fofa"); got != "cfg_fk:env_fofa_e" {
+		t.Errorf("GetAPIKey('fofa') mixed = %q, want 'cfg_fk:env_fofa_e'", got)
+	}
+
+	// Missing Censys secret must return empty rather than partial id:.
+	t.Setenv("CENSYS_API_SECRET", "")
+	if got := cfg.GetAPIKey("censys"); got != "" {
+		t.Errorf("GetAPIKey('censys') without secret = %q, want ''", got)
+	}
+}
+
+func TestResolveWordlists_PreservesMissingCustomPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ARGUS_HOME", home)
+	paths.ResetForTest()
+	defer paths.ResetForTest()
+
+	subFile := filepath.Join(home, "seclists", "Discovery", "DNS", "subdomains-top1million-5000.txt")
+	dirFile := filepath.Join(home, "seclists", "Discovery", "Web-Content", "common.txt")
+	if err := os.MkdirAll(filepath.Dir(subFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dirFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subFile, []byte("www\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dirFile, []byte("admin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	missingCustom := filepath.Join(home, "does-not-exist-custom.txt")
+	cfgPath := filepath.Join(home, "cfg.yaml")
+	yamlContent := "general:\n  wordlists:\n    directories: " + missingCustom + "\n"
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if loaded.General.Wordlists.Directories != missingCustom {
+		t.Errorf("expected explicit missing wordlist %q preserved, got %q", missingCustom, loaded.General.Wordlists.Directories)
+	}
+	if loaded.General.Wordlists.Subdomains != subFile {
+		t.Errorf("expected empty subdomains wordlist resolved via SecLists %q, got %q", subFile, loaded.General.Wordlists.Subdomains)
 	}
 }

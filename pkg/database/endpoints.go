@@ -2,8 +2,6 @@ package database
 
 import (
 	"database/sql"
-	neturl "net/url"
-	"strings"
 )
 
 // Endpoint operations
@@ -30,20 +28,7 @@ func AddEndpoints(scanID int64, items []Endpoint) error {
 	defer stmt.Close()
 
 	for _, e := range items {
-		var host string
-		if parsed, err := neturl.Parse(strings.TrimSpace(e.URL)); err == nil {
-			host = strings.ToLower(parsed.Hostname())
-		}
-		if host == "" {
-			cleaned := e.URL
-			if !strings.Contains(cleaned, "://") {
-				cleaned = "https://" + cleaned
-			}
-			if parsed, err := neturl.Parse(cleaned); err == nil {
-				host = strings.ToLower(parsed.Hostname())
-			}
-		}
-
+		host := extractHostFromURL(e.URL)
 		if _, err := stmt.Exec(scanID, e.URL, host, NormalizeHostKey(host), e.Method, e.Source); err != nil {
 			return err
 		}
@@ -72,8 +57,8 @@ func GetEndpoints(scanID int64) ([]Endpoint, error) {
 	var endpoints []Endpoint
 	for rows.Next() {
 		var e Endpoint
-		var hostNull, methodNull sql.NullString
-		if err := rows.Scan(&e.ID, &e.ScanID, &e.URL, &hostNull, &methodNull, &e.Source, &e.CreatedAt); err != nil {
+		var hostNull, methodNull, sourceNull sql.NullString
+		if err := rows.Scan(&e.ID, &e.ScanID, &e.URL, &hostNull, &methodNull, &sourceNull, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		if hostNull.Valid {
@@ -81,6 +66,9 @@ func GetEndpoints(scanID int64) ([]Endpoint, error) {
 		}
 		if methodNull.Valid {
 			e.Method = methodNull.String
+		}
+		if sourceNull.Valid {
+			e.Source = sourceNull.String
 		}
 		endpoints = append(endpoints, e)
 	}

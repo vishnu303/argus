@@ -9,8 +9,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 // Config represents the main configuration structure
@@ -484,9 +484,9 @@ func Save(cfg *Config, path string) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	header := `# Chaathan Configuration File
+	header := `# Argus Configuration File
 # Generated automatically - customize as needed
-# Documentation: https://github.com/vishnu303/chaathan
+# Documentation: https://github.com/vishnu303/argus
 
 `
 	content := header + string(data)
@@ -515,12 +515,12 @@ const (
 
 // DefaultConfig returns the default configuration
 func DefaultConfig() *Config {
-	chaathanDir := paths.ChaathanHome()
+	argusDir := paths.ArgusHome()
 
 	return &Config{
 		General: GeneralConfig{
-			OutputDir:     filepath.Join(chaathanDir, "scans"),
-			DatabasePath:  filepath.Join(chaathanDir, "chaathan.db"),
+			OutputDir:     filepath.Join(argusDir, "scans"),
+			DatabasePath:  filepath.Join(argusDir, "argus.db"),
 			Mode:          "native",
 			Verbose:       false,
 			MaxRetries:    1,
@@ -549,10 +549,9 @@ func DefaultConfig() *Config {
 				RotateEvery:   1,
 			},
 		},
-		APIKeys: APIKeysConfig{
-			GitHub: os.Getenv("GITHUB_TOKEN"),
-			Shodan: os.Getenv("SHODAN_API_KEY"),
-		},
+		// APIKeys starts empty; runtime resolution via GetAPIKey() handles env
+		// vars dynamically without writing plaintext tokens to config.yaml.
+		APIKeys: APIKeysConfig{},
 		Tools: ToolsConfig{
 			Subfinder: SubfinderConfig{
 				Threads:    DefaultThreads,
@@ -659,27 +658,29 @@ func newBool(b bool) *bool {
 	return &b
 }
 
-// resolveWordlists applies the dynamic fallback for wordlist paths: a
-// configured path is kept only if it exists on disk; otherwise the seclists
-// location is tried. Called after Load so sparse configs inherit the resolved
-// defaults untouched.
+// resolveWordlists resolves default SecLists paths only when a wordlist field
+// is left empty; explicitly configured paths are preserved and missing custom
+// paths log a warning rather than silently falling back.
 func resolveWordlists(cfg *Config) {
-	resolve := func(configuredPath, subpath string) string {
+	resolve := func(label, configuredPath, subpath string) string {
 		if configuredPath != "" {
-			if _, err := os.Stat(configuredPath); err == nil {
-				return configuredPath
+			if _, err := os.Stat(configuredPath); err != nil {
+				logger.Warning("Configured %s wordlist %q could not be accessed (%v)", label, configuredPath, err)
+			}
+			return configuredPath
+		}
+		if base := ResolveSecListsBase(); base != "" {
+			resolved := filepath.Join(base, subpath)
+			if _, err := os.Stat(resolved); err == nil {
+				return resolved
 			}
 		}
-		resolved := filepath.Join(ResolveSecListsBase(), subpath)
-		if _, err := os.Stat(resolved); err == nil {
-			return resolved
-		}
-		return configuredPath
+		return ""
 	}
 
-	cfg.General.Wordlists.Subdomains = resolve(cfg.General.Wordlists.Subdomains, filepath.Join("Discovery", "DNS", "subdomains-top1million-5000.txt"))
-	cfg.General.Wordlists.Directories = resolve(cfg.General.Wordlists.Directories, filepath.Join("Discovery", "Web-Content", "common.txt"))
-	cfg.General.Wordlists.Parameters = resolve(cfg.General.Wordlists.Parameters, filepath.Join("Discovery", "Web-Content", "burp-parameter-names.txt"))
+	cfg.General.Wordlists.Subdomains = resolve("subdomains", cfg.General.Wordlists.Subdomains, filepath.Join("Discovery", "DNS", "subdomains-top1million-5000.txt"))
+	cfg.General.Wordlists.Directories = resolve("directories", cfg.General.Wordlists.Directories, filepath.Join("Discovery", "Web-Content", "common.txt"))
+	cfg.General.Wordlists.Parameters = resolve("parameters", cfg.General.Wordlists.Parameters, filepath.Join("Discovery", "Web-Content", "burp-parameter-names.txt"))
 }
 
 // GetDefaultConfigPath returns the default config file path
@@ -694,6 +695,8 @@ var apiKeyEnvMap = map[string]string{
 	"securitytrails": "SECURITYTRAILS_KEY",
 	"virustotal":     "VT_API_KEY",
 	"chaos":          "CHAOS_KEY",
+	"censys_id":      "CENSYS_API_ID",
+	"censys_secret":  "CENSYS_API_SECRET",
 	"fofa":           "FOFA_KEY",
 	"fofa_email":     "FOFA_EMAIL",
 	"quake":          "QUAKE_KEY",
@@ -703,19 +706,56 @@ var apiKeyEnvMap = map[string]string{
 }
 
 // GetAPIKey retrieves an API key from config or environment.
-// Config values win; the environment fallback only applies to keys listed in
-// apiKeyEnvMap.
+// Config values win over environment variables per field; paired providers
+// (censys, fofa, quake, zoomeye) combine values resolved from either config or env.
 //
 // For the email-style API services (fofa, quake, zoomeye), the bare key name
 // returns "<key>:<email>" when both halves are configured; callers that need
-// the raw key alone may pass the "<svc>_email" key separately (mirroring the
-// Censys "id:secret" shorthand).
+// the raw email alone may pass "<svc>_email". Censys requires both id and secret
+// unless the combined "censys" shorthand is configured.
 func (c *Config) GetAPIKey(name string) string {
 	nameLower := strings.ToLower(name)
+	switch nameLower {
+	case "censys":
+		if c.APIKeys.Censys != "" {
+			return c.APIKeys.Censys
+		}
+		id := c.lookupFieldOrEnv(c.APIKeys.CensysID, "censys_id")
+		secret := c.lookupFieldOrEnv(c.APIKeys.CensysSecret, "censys_secret")
+		if id != "" && secret != "" {
+			return id + ":" + secret
+		}
+		return ""
+	case "fofa":
+		return joinKeyEmail(
+			c.lookupFieldOrEnv(c.APIKeys.Fofa, "fofa"),
+			c.lookupFieldOrEnv(c.APIKeys.FofaEmail, "fofa_email"),
+		)
+	case "quake":
+		return joinKeyEmail(
+			c.lookupFieldOrEnv(c.APIKeys.Quake, "quake"),
+			c.lookupFieldOrEnv(c.APIKeys.QuakeEmail, "quake_email"),
+		)
+	case "zoomeye":
+		return joinKeyEmail(
+			c.lookupFieldOrEnv(c.APIKeys.ZoomEye, "zoomeye"),
+			c.lookupFieldOrEnv(c.APIKeys.ZoomEyeEmail, "zoomeye_email"),
+		)
+	}
 	if val := c.lookupConfiguredKey(nameLower); val != "" {
 		return val
 	}
 	if envVar, exists := apiKeyEnvMap[nameLower]; exists {
+		return os.Getenv(envVar)
+	}
+	return ""
+}
+
+func (c *Config) lookupFieldOrEnv(cfgVal, envKey string) string {
+	if cfgVal != "" {
+		return cfgVal
+	}
+	if envVar, exists := apiKeyEnvMap[envKey]; exists {
 		return os.Getenv(envVar)
 	}
 	return ""
@@ -737,6 +777,10 @@ func (c *Config) lookupConfiguredKey(nameLower string) string {
 		return c.APIKeys.Chaos
 	case "censys":
 		return c.censysKey()
+	case "censys_id":
+		return c.APIKeys.CensysID
+	case "censys_secret":
+		return c.APIKeys.CensysSecret
 	case "fofa":
 		return joinKeyEmail(c.APIKeys.Fofa, c.APIKeys.FofaEmail)
 	case "fofa_email":
@@ -775,29 +819,31 @@ func joinKeyEmail(key, email string) string {
 }
 
 // ResolveSecListsBase returns the seclists installation base directory.
-// It checks ~/.chaathan/seclists first, then Arch Linux (/usr/share/seclists),
+// It checks ~/.argus/seclists first, then ~/seclists, Arch Linux (/usr/share/seclists),
 // and finally Debian/Kali (/usr/share/wordlists/seclists).
-// Returns whichever path exists, falling back to the Debian path.
+// Returns whichever path exists, or empty string if SecLists is not found.
 func ResolveSecListsBase() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "" // candidates below skip empty entries
+	var candidates []string
+	if ah := paths.ArgusHome(); ah != "" {
+		candidates = append(candidates,
+			filepath.Join(ah, "seclists"),
+			filepath.Join(ah, "SecLists"),
+		)
 	}
-	candidates := []string{
-		filepath.Join(paths.ChaathanHome(), "seclists"),
-		filepath.Join(paths.ChaathanHome(), "SecLists"),
-		filepath.Join(home, "seclists"),
-		filepath.Join(home, "SecLists"),
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "seclists"),
+			filepath.Join(home, "SecLists"),
+		)
+	}
+	candidates = append(candidates,
 		"/usr/share/seclists",
 		"/usr/share/SecLists",
 		"/usr/share/wordlists/seclists",
 		"/usr/share/wordlists/SecLists",
-	}
+	)
 
 	for _, p := range candidates {
-		if p == "" {
-			continue
-		}
 		if info, err := os.Stat(filepath.Join(p, "Discovery")); err == nil && info.IsDir() {
 			return p
 		}

@@ -3,8 +3,8 @@
 package flowkit
 
 import (
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/scan"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/scan"
 )
 
 // StepResult is the unified outcome of a workflow step.
@@ -22,7 +22,7 @@ type StepFunc[C any] func(c *C) StepResult
 // result is returned unchanged.
 func ExecuteStep[C any](c *C, name string, fn StepFunc[C], stateMgr *scan.Manager, state *scan.State) StepResult {
 	res := fn(c)
-	if res.Err != nil && !res.Cancelled && state != nil && stateMgr != nil && !state.IsStepFailed(name) {
+	if res.Err != nil && !res.Cancelled && state != nil && stateMgr != nil {
 		if markErr := stateMgr.MarkStepFailed(state, name, res.Err); markErr != nil {
 			logger.Warning("Failed to mark step %s failed: %v", name, markErr)
 		}

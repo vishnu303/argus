@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 // RotatorConfig controls the mubeng proxy rotation server.
@@ -39,7 +39,7 @@ func StartRotator(ctx context.Context, cfg RotatorConfig) (*Rotator, error) {
 	// Verify mubeng is available
 	binPath, err := exec.LookPath("mubeng")
 	if err != nil {
-		return nil, fmt.Errorf("mubeng not found: install via 'go install github.com/mubeng/mubeng@latest' or 'chaathan setup'")
+		return nil, fmt.Errorf("mubeng not found: install via 'go install github.com/mubeng/mubeng@latest' or 'argus setup'")
 	}
 
 	// Verify proxy list file exists and has content

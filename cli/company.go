@@ -11,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	cf "github.com/vishnu303/chaathan/pkg/company_flow"
-	"github.com/vishnu303/chaathan/pkg/logger"
+	cf "github.com/vishnu303/argus/pkg/company_flow"
+	"github.com/vishnu303/argus/pkg/logger"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -53,9 +53,20 @@ func init() {
 	companyCmd.Flags().BoolVar(&skipCloudEnum, "skip-cloud-enum", false, "Skip Cloud Enum cloud enumeration")
 	companyCmd.Flags().StringVar(&companyProxy, "proxy", "", "Proxy URL for target-facing tools (e.g., socks5://127.0.0.1:9050)")
 	companyCmd.Flags().IntVar(&companyRateLimit, "rate-limit", 0, "Global rate limit (requests/sec) for all tools (0 = per-tool defaults)")
-	companyCmd.Flags().BoolVar(&saveLog, "log", false, "Save scan output to ~/.chaathan/logs/ (plain text, ANSI stripped)")
+	companyCmd.Flags().BoolVar(&saveLog, "log", false, "Save scan output to ~/.argus/logs/ (plain text, ANSI stripped)")
+	companyCmd.PostRun = func(cmd *cobra.Command, args []string) { resetCompanyFlags() }
 	_ = companyCmd.MarkFlagRequired("name")
 	rootCmd.AddCommand(companyCmd)
+}
+
+func resetCompanyFlags() {
+	targetCompany = ""
+	skipCloudEnum = false
+	skipMetabigor = false
+	skipAmassIntel = false
+	companyProxy = ""
+	companyRateLimit = 0
+	saveLog = false
 }
 
 // ─────────────────────────────────────────────────────────────

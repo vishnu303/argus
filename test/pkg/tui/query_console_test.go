@@ -11,14 +11,14 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/tui"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/tui"
 )
 
 func setupQueryConsoleTestDB(t *testing.T) (int64, func()) {
 	t.Helper()
 
-	tempDir, err := os.MkdirTemp("", "chaathan_query_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_query_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
@@ -511,5 +511,86 @@ func TestClipboardCommandCandidates(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPhase5_TUIModalLockPresetWarningAndCursorInvalidation(t *testing.T) {
+	scanID, cleanup := setupQueryConsoleTestDB(t)
+	defer cleanup()
+
+	for i := 1; i <= 5; i++ {
+		dom := fmt.Sprintf("h%d.example.com", i)
+		if err := database.AddSubdomains(scanID, []string{dom}, "subfinder"); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.UpdateSubdomainLive(scanID, dom, true, "1.2.3.4"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.AddVulnerability(scanID, database.VulnRecord{
+		Host:       "h1.example.com",
+		URL:        "https://h1.example.com/x",
+		TemplateID: "t-crit",
+		Name:       "Vuln [tag]",
+		Severity:   "critical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	q := tui.NewQueryConsoleForTest(func(string) error { return nil })
+	// Missing presetScanID=9999 should warn in footer cleanly while loading scanID.
+	if err := q.LoadScansHistoryForTest(9999); err != nil {
+		t.Fatalf("LoadScansHistoryForTest: %v", err)
+	}
+	if !strings.Contains(q.FooterText.GetText(true), "Scan #9999 not found") {
+		t.Errorf("expected missing preset warning in footer, got %q", q.FooterText.GetText(true))
+	}
+
+	// Navigate to page 2 on tab 0 and populate tab 1 cursor as well, then filter and
+	// confirm stale cursors across inactive tabs are cleared while tab 0 binds to the new filter.
+	q.SwitchTabForTest(1)
+	if err := database.AddPorts(scanID, []database.Port{{Host: "h1.example.com", Port: 80, Protocol: "tcp"}}); err != nil {
+		t.Fatal(err)
+	}
+	q.SetPageSizeForTest(2)
+	if cp1 := q.GetPageCursorsForTest(1); cp1.First == nil {
+		t.Fatalf("expected tab 1 cursor populated")
+	}
+	q.SwitchTabForTest(0)
+	q.NextPageForTest()
+	if cp0 := q.GetPageCursorsForTest(0); cp0.Last == nil || cp0.Last.Str1 == "h1.example.com" {
+		t.Fatalf("expected page 2 to record non-h1 cursor on tab 0, got %+v", cp0)
+	}
+	q.SetFilterForTest("h1")
+	if cp1 := q.GetPageCursorsForTest(1); cp1.Last != nil || cp1.First != nil {
+		t.Errorf("expected SetFilterForTest to clear inactive tab 1 pageCursors, got %+v", cp1)
+	}
+	if cp0 := q.GetPageCursorsForTest(0); cp0.First == nil || cp0.First.Str1 != "h1.example.com" {
+		t.Errorf("expected tab 0 cursor rebuilt for 'h1' after filter reset, got %+v", cp0.First)
+	}
+	q.SetFilterForTest("")
+
+	// Verify TabsText non-wrapping & click blocked when detail_modal is open.
+	simScreen := tcell.NewSimulationScreen("UTF-8")
+	if err := simScreen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer simScreen.Fini()
+	simScreen.SetSize(140, 30)
+	root := q.BuildRootLayoutForTest()
+	root.SetRect(0, 0, 140, 30)
+	root.Draw(simScreen)
+
+	q.Tables[0].Select(1, 0)
+	q.Tables[0].InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(p tview.Primitive) {})
+	if !q.Pages.HasPage("detail_modal") {
+		t.Fatal("expected detail_modal to open")
+	}
+	tabsHandler := q.TabsText.MouseHandler()
+	tabsX, tabsY, _, _ := q.TabsText.GetInnerRect()
+	b := q.GetTabBoundsForTest(2)
+	tabsHandler(tview.MouseLeftClick, tcell.NewEventMouse(tabsX+b[0]+1, tabsY, tcell.ButtonPrimary, tcell.ModNone), func(p tview.Primitive) {})
+	if q.ActiveTab != 0 {
+		t.Errorf("expected tab click ignored while detail_modal is open, ActiveTab=%d", q.ActiveTab)
 	}
 }

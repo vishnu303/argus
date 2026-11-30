@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/tui"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/tui"
 )
 
 func seedTUITestData(t *testing.T, count int) (int64, string) {

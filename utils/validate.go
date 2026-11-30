@@ -8,14 +8,16 @@ import (
 	"strings"
 )
 
-// domainRegex validates a standard domain name format.
-// It is loosened slightly to permit leading underscores in domain labels
-// (e.g., _acme-challenge.example.com), which are commonly used for DNS challenges and SRV records.
-var domainRegex = regexp.MustCompile(`^(_?[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)(\.(_?[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?))*\.[a-zA-Z]{2,}$`)
+// domainLabelRegex validates standard domain labels (leading underscores are
+// permitted on non-TLD labels for DNS challenge/SRV names like _acme-challenge).
+var (
+	domainLabelRegex = regexp.MustCompile(`^_?[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?$`)
+	domainTLDRegex   = regexp.MustCompile(`^(?:[a-zA-Z]{2,}|(?i:xn--)[a-zA-Z0-9](?:[a-zA-Z0-9\-]*[a-zA-Z0-9])?)$`)
+)
 
 // ValidateDomain checks if the given string is a valid domain name.
-// Rejects empty strings, strings with path traversal, whitespace, and
-// anything that doesn't look like a real FQDN.
+// Rejects empty strings, strings with path traversal, whitespace, labels > 63 chars,
+// and anything that doesn't look like a real FQDN (including Punycode TLDs).
 func ValidateDomain(domain string) error {
 	if domain == "" {
 		return fmt.Errorf("domain cannot be empty")
@@ -23,8 +25,23 @@ func ValidateDomain(domain string) error {
 	if len(domain) > 253 {
 		return fmt.Errorf("domain too long: %d characters (max 253)", len(domain))
 	}
-	if !domainRegex.MatchString(domain) {
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
 		return fmt.Errorf("invalid domain format: %q — expected something like example.com", domain)
+	}
+	for i, label := range labels {
+		if label == "" || len(label) > 63 {
+			return fmt.Errorf("invalid domain format: %q — label %q length %d out of range (1..63)", domain, label, len(label))
+		}
+		if i == len(labels)-1 {
+			if !domainTLDRegex.MatchString(label) {
+				return fmt.Errorf("invalid domain format: %q — invalid TLD %q", domain, label)
+			}
+			continue
+		}
+		if !domainLabelRegex.MatchString(label) {
+			return fmt.Errorf("invalid domain format: %q — expected something like example.com", domain)
+		}
 	}
 	return nil
 }

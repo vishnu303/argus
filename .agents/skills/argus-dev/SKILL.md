@@ -1,9 +1,9 @@
 ---
-name: chaathan-dev
-description: Use when making code changes in the Chaathan repository — CLI commands, Go package wiring, build/test flows, or any development task. Provides navigation patterns and project-specific rules.
+name: argus-dev
+description: Use when making code changes in the Argus repository — CLI commands, Go package wiring, build/test flows, or any development task. Provides navigation patterns and project-specific rules.
 ---
 
-# Chaathan Dev Guide
+# Argus Dev Guide
 
 ## When to use
 
@@ -32,7 +32,7 @@ pkg/scope/           → Target parsing, inclusion/exclusion rules
 pkg/notify/          → Notifier client implementations (Discord, Slack, Telegram)
 pkg/logger/          → Formatted logging layout, UI panels, file logging triggers
 pkg/progress/        → Terminal progress animations and bars
-pkg/paths/           → Centralized config/data path management (~/.chaathan)
+pkg/paths/           → Centralized config/data path management (~/.argus)
 utils/               → Pure leaf package — file IO, string/host normalization, pure
                        helpers only. MUST NOT import pkg/database, pkg/logger,
                        pkg/ingest, or any other internal package. DB-coupled
@@ -112,10 +112,10 @@ func stepExampleTool(c *Ctx) bool {
    - Flags defined in `cli/` are bound to variables.
    - Transfer these variables to `RunConfig` in the `Run` call.
    - Access config parameters within step files via the embedded `Ctx` (e.g., `c.SkipAmass`).
-5. **Logs Redirection:** If `--log` is supplied, logs are written to `~/.chaathan/logs/<domain>_<scanID>_<timestamp>.log`. Ensure any custom logs redirect through `logger.Info` or `logger.Write` to mirror them correctly.
+5. **Logs Redirection:** If `--log` is supplied, logs are written to `~/.argus/logs/<domain>_<scanID>_<timestamp>.log`. Ensure any custom logs redirect through `logger.Info` or `logger.Write` to mirror them correctly.
 6. **Test Locations:** All test files (`*_test.go`) and test support/mock utilities must reside strictly within the `test/` folder hierarchy. No tests are allowed to remain in the `pkg/` or `utils/` production packages.
 7. **Config Defaults Single Source of Truth:** `config.DefaultConfig()` is the only source of defaults. Never re-introduce a second `applyDefaults`-style helper — `DefaultConfig()` is pre-seeded before YAML decode in `Load`, so sparse configs inherit defaults automatically. The `TestLoadMatchesDefaultConfig` test (in `test/pkg/config/config_test.go`) pins this invariant and must keep passing.
-8. **API Key Dispatch (`config.Config.GetAPIKey`):** Email-style engines (FOFA, Quake, ZoomEye) require both a `key` and an `*_email` half. The switch returns a combined `"<key>:<email>"` shorthand when both are set, and falls back to bare `key` if only the key is configured. The env fallback list (`apiKeyEnvMap`) must include `*_email` names for these engines so `FOFA_EMAIL` / `QUAKE_EMAIL` / `ZOOMEYE_EMAIL` work without a YAML file. `pkg/tools` uncover wiring only selects an email-style engine when both halves are present (mirrors Censys `id:secret` handling).
+8. **API Key & Wordlist Resolution (`pkg/config/config.go`):** Email-style engines (FOFA, Quake, ZoomEye) require both a `key` and an `*_email` half, and Censys requires `id` + `secret`. `GetAPIKey` combines halves resolved across config and environment (`FOFA_EMAIL`, `QUAKE_EMAIL`, `ZOOMEYE_EMAIL`, `CENSYS_API_ID`, `CENSYS_API_SECRET`) with config taking precedence per field, returning bare `key` when only `FOFA_KEY`/`QUAKE_KEY`/`ZOOMEYE_KEY` is set (empty for Censys unless both halves or the `censys` shorthand exist). `resolveWordlists` auto-detects SecLists only when a configured wordlist path is empty; explicit nonexistent custom paths are preserved with a warning rather than silently overridden.
 9. **`utils` is a Leaf Package (§3.4 inversion):** `utils/` MUST NOT import any `pkg/*` package — no `pkg/database`, no `pkg/logger`, no `pkg/ingest`. It contains only stdlib-facing helpers (file IO, string/URL/host normalization, validation, file-name constants, severity ordering). All DB-coupled parse and export logic (`Parse*Output`, `Export*`, result structs like `HttpxResult`, `NucleiResult`, `DalfoxResult`) lives in `pkg/ingest/`. Adding a back-compat shim in `utils/` that calls `pkg/ingest` would create an import cycle — do not do it; migrate callers to `pkg/ingest` directly instead.
 10. **Context Propagation Audit (§3.8):** Any function that calls a tool, performs HTTP via `net/http`, performs DNS via `net.Lookup*`, or runs an external command MUST accept `ctx context.Context` as its first parameter. Callers MUST propagate `c.GoCtx` (the scan-side context) — never invent `context.Background()` at an internal boundary to silence the linter. Use `http.NewRequestWithContext(ctx, ...)` (not bare `http.NewRequest`) whenever `ctx` is in scope. The `contextcheck` linter (enabled in `.golangci.yml`) enforces this at CI time. Pure helpers that perform only CPU work or file IO on a local path MAY omit `ctx`.
 
@@ -131,20 +131,20 @@ Run all tests, lints, and builds inside the WSL environment if developing on a W
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && gofmt -w ."
 
 # Verify unit tests with race detector and coverage package mapping
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go test -race -count=1 -coverpkg=github.com/vishnu303/chaathan/pkg/...,github.com/vishnu303/chaathan/utils/... -coverprofile=coverage.out ./..."
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go test -race -count=1 -coverpkg=github.com/vishnu303/argus/pkg/...,github.com/vishnu303/argus/utils/... -coverprofile=coverage.out ./..."
 
 # Run linter & static analysis
 wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && golangci-lint run ./..."
 
 # Build application binary
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o chaathan ."
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go build -buildvcs=false -o argus ."
 ```
 
 ### Manual CLI Verification:
 ```bash
 # Check syntax / help texts
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan --help"
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan wildcard --help"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus --help"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus wildcard --help"
 ```
 
 ## Anti-patterns to Avoid

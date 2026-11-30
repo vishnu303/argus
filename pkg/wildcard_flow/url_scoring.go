@@ -1,7 +1,6 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"cmp"
 	"container/heap"
 	"fmt"
@@ -10,13 +9,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/utils"
 )
 
-// collectROIMetadataTargetsFromFile selects high-value URLs from inputFile,
+// collectScopedROIMetadataTargetsFromFile selects high-value URLs from inputFile,
 // ranked by ROI score, capped at perHostLimit per host and totalLimit
 // overall. Highest-scoring URLs win regardless of their position in the file.
-func collectROIMetadataTargetsFromFile(inputFile, outputFile string, perHostLimit, totalLimit int) int {
+func collectScopedROIMetadataTargetsFromFile(c *Ctx, inputFile, outputFile string, perHostLimit, totalLimit int) int {
 	file, err := os.Open(inputFile)
 	if err != nil {
 		return 0
@@ -30,7 +29,7 @@ func collectROIMetadataTargetsFromFile(inputFile, outputFile string, perHostLimi
 	}
 	seen := make(map[string]bool)
 	var candidates []candidate
-	scanner := bufio.NewScanner(file)
+	scanner := utils.NewLargeScanner(file)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -38,11 +37,14 @@ func collectROIMetadataTargetsFromFile(inputFile, outputFile string, perHostLimi
 			continue
 		}
 		host := hostFromRawURL(line)
-		if host == "" {
+		if host == "" || (c != nil && !c.hostInScope(host)) {
 			continue
 		}
 		seen[line] = true
 		candidates = append(candidates, candidate{url: line, host: host, score: urlROIScore(line)})
+	}
+	if scanner.Err() != nil {
+		return 0
 	}
 	if len(candidates) == 0 {
 		return 0
@@ -103,14 +105,19 @@ func getJunkDomains() []string {
 	return utils.JunkDomains()
 }
 
-// staticExtensions are file extensions that can't have injection points.
-func getStaticExtensions() map[string]bool {
+// cachedStaticExtensions caches the lowercase set of static extensions once.
+var cachedStaticExtensions = func() map[string]bool {
 	exts := utils.StaticExtensions()
 	res := make(map[string]bool, len(exts))
 	for _, ext := range exts {
 		res[strings.ToLower(ext)] = true
 	}
 	return res
+}()
+
+// staticExtensions are file extensions that can't have injection points.
+func getStaticExtensions() map[string]bool {
+	return cachedStaticExtensions
 }
 
 // getHighValueMarkers returns path markers that identify high-value/sensitive components.
@@ -216,7 +223,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 	// third-party → don't filter".
 	filterJunk := shouldFilterJunkDomains(c)
 
-	scanner := bufio.NewScanner(file)
+	scanner := utils.NewLargeScanner(file)
 
 	if maxURLs > 0 {
 		// Bounded pipeline space: use a min-heap of size N to keep memory O(1)
@@ -226,7 +233,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if scopedURLCandidate(line, filterJunk) == "" {
+			if scopedURLCandidate(c, line, filterJunk) == "" {
 				continue
 			}
 			trackBoundedScopedURL(&pq, pathIndex, line, maxURLs)
@@ -245,7 +252,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if scopedURLCandidate(line, filterJunk) == "" {
+		if scopedURLCandidate(c, line, filterJunk) == "" {
 			continue
 		}
 		trackUnboundedScopedURL(bestPerPath, line)
@@ -265,15 +272,15 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 // shouldFilterJunkDomains reports whether 3rd-party junk domains should be
 // filtered out of the DAST URL set.
 func shouldFilterJunkDomains(c *Ctx) bool {
-	if c.Cfg != nil && c.Cfg.Tools.Dalfox.SkipThirdParty != nil && !*c.Cfg.Tools.Dalfox.SkipThirdParty {
+	if c != nil && c.Cfg != nil && c.Cfg.Tools.Dalfox.SkipThirdParty != nil && !*c.Cfg.Tools.Dalfox.SkipThirdParty {
 		return false
 	}
 	return true
 }
 
 // scopedURLCandidate returns the lowercase host when line is a parameterized,
-// non-static URL that passes junk-domain filtering, otherwise "".
-func scopedURLCandidate(line string, filterJunk bool) string {
+// non-static URL that passes scope and junk-domain filtering, otherwise "".
+func scopedURLCandidate(c *Ctx, line string, filterJunk bool) string {
 	if line == "" {
 		return ""
 	}
@@ -292,6 +299,9 @@ func scopedURLCandidate(line string, filterJunk bool) string {
 	}
 	host := strings.ToLower(parsed.Hostname())
 	if host == "" {
+		return ""
+	}
+	if c != nil && !c.urlInScope(parsed) {
 		return ""
 	}
 	// Skip 3rd-party domains (when enabled)

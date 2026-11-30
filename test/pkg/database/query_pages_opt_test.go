@@ -11,7 +11,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/argus/pkg/database"
 )
 
 func setupOptTestDB(t *testing.T) {

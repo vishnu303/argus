@@ -11,21 +11,18 @@
 package wildcard_flow
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/utils"
 )
 
 // rankJSURLs scores and sorts JS URLs by priority so high-value files are
@@ -129,9 +126,19 @@ func writeJSPartialOutput(c *Ctx, endpoints []string, secrets []secretFinding, s
 // and returns extracted endpoints. Falls back to regex extraction on failure.
 // fetchCtx (step timeout + skip signal) governs the jsluice execution.
 func runJsluiceOnContent(c *Ctx, fetchCtx context.Context, body []byte, sourceURL string) []string {
-	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("jsluice_%d_%d.js", os.Getpid(), rand.IntN(1000000)))
-	if err := os.WriteFile(tmpFile, body, 0644); err != nil {
-		return regexExtractEndpoints(string(body), sourceURL)
+	f, err := os.CreateTemp("", "jsluice_*.js")
+	if err != nil {
+		return regexExtractEndpoints(string(body), sourceURL, c)
+	}
+	tmpFile := f.Name()
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		os.Remove(tmpFile)
+		return regexExtractEndpoints(string(body), sourceURL, c)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpFile)
+		return regexExtractEndpoints(string(body), sourceURL, c)
 	}
 	defer os.Remove(tmpFile)
 
@@ -140,10 +147,10 @@ func runJsluiceOnContent(c *Ctx, fetchCtx context.Context, body []byte, sourceUR
 
 	if err := c.Tb.RunJsluiceURLs(fetchCtx, tmpFile, tmpOut); err != nil || !utils.FileExists(tmpOut) {
 		// Fallback to regex extraction
-		return regexExtractEndpoints(string(body), sourceURL)
+		return regexExtractEndpoints(string(body), sourceURL, c)
 	}
 
-	return parseJsluiceOutput(tmpOut, sourceURL)
+	return parseJsluiceOutput(tmpOut, sourceURL, c)
 }
 
 // jsluiceURLEntry represents one line of jsluice urls JSON output.
@@ -154,7 +161,7 @@ type jsluiceURLEntry struct {
 	Confidence string `json:"confidence"`
 }
 
-func parseJsluiceOutput(file, sourceURL string) []string {
+func parseJsluiceOutput(file, sourceURL string, c *Ctx) []string {
 	f, err := os.Open(file)
 	if err != nil {
 		return nil
@@ -164,7 +171,7 @@ func parseJsluiceOutput(file, sourceURL string) []string {
 	var endpoints []string
 	seen := make(map[string]bool)
 
-	scanner := bufio.NewScanner(f)
+	scanner := utils.NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -174,18 +181,31 @@ func parseJsluiceOutput(file, sourceURL string) []string {
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			continue
 		}
-		if entry.URL == "" || seen[entry.URL] {
+		if entry.URL == "" {
 			continue
 		}
-		seen[entry.URL] = true
 
-		// Resolve relative URLs against the source
+		// Resolve relative URLs cleanly against the source URL.
 		resolved := entry.URL
 		if !strings.HasPrefix(resolved, "http://") && !strings.HasPrefix(resolved, "https://") {
-			if u, err := url.Parse(sourceURL); err == nil {
-				resolved = u.Scheme + "://" + u.Host + resolved
+			base, baseErr := url.Parse(sourceURL)
+			ref, refErr := url.Parse(resolved)
+			if baseErr != nil || refErr != nil || base.Host == "" {
+				continue
 			}
+			abs := base.ResolveReference(ref)
+			if abs.Scheme != "http" && abs.Scheme != "https" {
+				continue
+			}
+			resolved = abs.String()
 		}
+		if parsed, pErr := url.Parse(resolved); pErr != nil || (c != nil && !c.urlInScope(parsed)) {
+			continue
+		}
+		if seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
 		endpoints = append(endpoints, resolved)
 	}
 	return endpoints
@@ -196,7 +216,7 @@ func parseJsluiceOutput(file, sourceURL string) []string {
 var endpointPathRe = regexp.MustCompile(`["']((?:/[a-zA-Z0-9_\-./]+){2,})["']`)
 
 // regexExtractEndpoints is the fallback when jsluice is unavailable or times out.
-func regexExtractEndpoints(content, sourceURL string) []string {
+func regexExtractEndpoints(content, sourceURL string, c *Ctx) []string {
 	matches := endpointPathRe.FindAllStringSubmatch(content, -1)
 
 	var endpoints []string
@@ -213,6 +233,9 @@ func regexExtractEndpoints(content, sourceURL string) []string {
 
 		// Resolve against source
 		if u, err := url.Parse(sourceURL); err == nil && u.Host != "" {
+			if c != nil && !c.urlInScope(u) {
+				continue
+			}
 			endpoints = append(endpoints, u.Scheme+"://"+u.Host+path)
 		} else {
 			endpoints = append(endpoints, path)
@@ -236,6 +259,13 @@ func extractEndpointsFromSourceMap(mapBody []byte) []string {
 
 	var endpoints []string
 	for _, s := range sm.Sources {
+		// Bundler pseudo-schemes and relative source-tree paths are build module
+		// identifiers, not HTTP endpoints.
+		if strings.HasPrefix(s, "webpack://") || strings.HasPrefix(s, "ng://") ||
+			strings.HasPrefix(s, "vite://") || strings.HasPrefix(s, "file://") ||
+			strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+			continue
+		}
 		lower := strings.ToLower(s)
 		if strings.Contains(lower, "/api/") || strings.Contains(lower, "/v1/") ||
 			strings.Contains(lower, "/v2/") || strings.Contains(lower, "endpoint") ||
@@ -263,7 +293,7 @@ func jsSubdomainRegex(domain string) *regexp.Regexp {
 	if re, ok := jsSubdomainReCache[domain]; ok {
 		return re
 	}
-	re := regexp.MustCompile(`[a-zA-Z0-9][-a-zA-Z0-9]*(?:\.[a-zA-Z0-9][-a-zA-Z0-9]*)*\.` + regexp.QuoteMeta(domain))
+	re := regexp.MustCompile(`(?i)[a-zA-Z0-9][-a-zA-Z0-9]*(?:\.[a-zA-Z0-9][-a-zA-Z0-9]*)*\.` + regexp.QuoteMeta(domain))
 	jsSubdomainReCache[domain] = re
 	return re
 }

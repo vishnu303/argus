@@ -10,12 +10,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	wf "github.com/vishnu303/chaathan/pkg/wildcard_flow"
-	"github.com/vishnu303/chaathan/utils"
+	cf "github.com/vishnu303/argus/pkg/company_flow"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
+	wf "github.com/vishnu303/argus/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/utils"
 )
 
 var scansCmd = &cobra.Command{
@@ -52,13 +53,36 @@ var scansDeleteCmd = &cobra.Command{
 }
 
 var (
-	listLimit  int
-	listTarget string
+	listLimit       int
+	listTarget      string
+	resumeProxy     string
+	resumeRateLimit int
+	resumeCookie    string
+	resumeHeaders   []string
+	resumeToken     string
+	resumeAutoProxy bool
 )
+
+func resetResumeFlags() {
+	resumeProxy = ""
+	resumeRateLimit = 0
+	resumeCookie = ""
+	resumeHeaders = nil
+	resumeToken = ""
+	resumeAutoProxy = false
+}
 
 func init() {
 	scansListCmd.Flags().IntVarP(&listLimit, "limit", "n", 20, "Number of scans to show")
 	scansListCmd.Flags().StringVarP(&listTarget, "target", "t", "", "Filter by target domain")
+
+	scansResumeCmd.Flags().StringVar(&resumeProxy, "proxy", "", "Proxy URL for target-facing tools (e.g., socks5://127.0.0.1:9050)")
+	scansResumeCmd.Flags().IntVar(&resumeRateLimit, "rate-limit", 0, "Global rate limit (requests/sec) for all tools (0 = per-tool defaults)")
+	scansResumeCmd.Flags().StringVar(&resumeCookie, "cookie", "", "Custom session cookie string")
+	scansResumeCmd.Flags().StringArrayVarP(&resumeHeaders, "header", "H", nil, "Custom request header (can be repeated)")
+	scansResumeCmd.Flags().StringVar(&resumeToken, "token", "", "Bearer token shorthand")
+	scansResumeCmd.Flags().BoolVar(&resumeAutoProxy, "auto-proxy", false, "Auto-scrape free proxies and rotate IPs")
+	scansResumeCmd.PostRun = func(cmd *cobra.Command, args []string) { resetResumeFlags() }
 
 	scansCmd.AddCommand(scansListCmd)
 	scansCmd.AddCommand(scansShowCmd)
@@ -233,11 +257,154 @@ func resumeScanByID(scanID int64) {
 	}
 
 	logger.Section("Resuming Scan #%d", scanID)
+	printResumeState(state)
+
+	opts := parseResumeOpts(state.Config)
+
+	switch state.Type {
+	case "wildcard":
+		resumeWildcardScan(scanID, state, opts)
+	case "company":
+		resumeCompanyScan(scanID, state, opts)
+	default:
+		logger.Error("Resume not supported for scan type: %s", state.Type)
+	}
+}
+
+type resumeOpts map[string]any
+
+func parseResumeOpts(raw []byte) resumeOpts {
+	var opts map[string]any
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		logger.Warning("Could not parse stored config: %v — resuming with default flags", err)
+		return resumeOpts{}
+	}
+	return resumeOpts(opts)
+}
+
+func (o resumeOpts) boolVal(key string) bool {
+	v, _ := o[key].(bool)
+	return v
+}
+
+func (o resumeOpts) strVal(key string) string {
+	v, _ := o[key].(string)
+	return v
+}
+
+func (o resumeOpts) intVal(key string) int {
+	if v, ok := o[key].(float64); ok {
+		return int(v)
+	}
+	return 0
+}
+
+func (o resumeOpts) hasHeaders(key string) bool {
+	if o.boolVal(key) {
+		return true
+	}
+	raw, exists := o[key]
+	if !exists {
+		return false
+	}
+	slice, ok := raw.([]any)
+	return ok && len(slice) > 0
+}
+
+func resumeWildcardScan(scanID int64, state *scan.State, opts resumeOpts) {
+	// Auth material is persisted as presence flags only (never values),
+	// so authenticated resumes need the flags supplied again.
+	hasCLIAuth := resumeCookie != "" || len(resumeHeaders) > 0 || resumeToken != ""
+	if !hasCLIAuth && (opts.boolVal("custom_cookie") || opts.boolVal("custom_token") || opts.hasHeaders("custom_headers")) {
+		logger.Warning("Original scan used --cookie/--header/--token authentication; pass them again to resume with authentication.")
+	}
+
+	effProxy := resumeProxy
+	if effProxy == "" {
+		effProxy = opts.strVal("proxy")
+	}
+	effRateLimit := resumeRateLimit
+	if effRateLimit <= 0 {
+		effRateLimit = opts.intVal("rate_limit")
+	}
+	overrideConfigOverrides(effProxy, effRateLimit)
+
+	effAutoProxy := opts.boolVal("auto_proxy") || resumeAutoProxy
+
+	// Resolve GitHub token from config file (token not stored in state for security)
+	token := ""
+	if Cfg != nil {
+		if t := Cfg.GetAPIKey("github"); t != "" {
+			token = t
+		}
+	}
+
+	if err := wf.Run(wf.RunConfig{
+		Domain:          state.Target,
+		ResultDir:       state.ResultDir,
+		Mode:            Mode,
+		Verbose:         Verbose,
+		Cfg:             Cfg,
+		SkipAmass:       opts.boolVal("skip_amass"),
+		SkipNuclei:      opts.boolVal("skip_nuclei"),
+		SkipNaabu:       opts.boolVal("skip_naabu"),
+		SkipCrawl:       opts.boolVal("skip_crawl"),
+		SkipTakeovers:   opts.boolVal("skip_takeovers"),
+		SkipDalfox:      opts.boolVal("skip_dalfox"),
+		SkipUncover:     opts.boolVal("skip_uncover"),
+		SkipTlsx:        opts.boolVal("skip_tlsx"),
+		SkipX8:          opts.boolVal("skip_x8"),
+		SkipShuffleDNS:  opts.boolVal("skip_shuffledns"),
+		SkipFingerprint: opts.boolVal("skip_fingerprint"),
+		SkipJS:          opts.boolVal("skip_js"),
+		WordlistPath:    opts.strVal("wordlist"),
+		DNSWordlistPath: opts.strVal("dns_wordlist"),
+		ResolversPath:   opts.strVal("resolvers"),
+		GitHubToken:     token,
+		ResumeScanID:    scanID,
+		GenerateReport:  true,
+		SaveLog:         opts.boolVal("save_log"),
+		CustomCookie:    resumeCookie,
+		CustomHeaders:   resumeHeaders,
+		CustomToken:     resumeToken,
+		AutoProxy:       effAutoProxy,
+	}); err != nil {
+		logger.Error("Resume failed: %v", err)
+	}
+}
+
+func resumeCompanyScan(scanID int64, state *scan.State, opts resumeOpts) {
+	effProxy := resumeProxy
+	if effProxy == "" {
+		effProxy = opts.strVal("proxy")
+	}
+	effRateLimit := resumeRateLimit
+	if effRateLimit <= 0 {
+		effRateLimit = opts.intVal("rate_limit")
+	}
+	overrideConfigOverrides(effProxy, effRateLimit)
+
+	if err := cf.Run(cf.RunConfig{
+		Company:        state.Target,
+		ResultDir:      state.ResultDir,
+		Mode:           Mode,
+		Verbose:        Verbose,
+		Cfg:            Cfg,
+		SkipMetabigor:  opts.boolVal("skip_metabigor"),
+		SkipAmassIntel: opts.boolVal("skip_amass_intel"),
+		SkipCloudEnum:  opts.boolVal("skip_cloud_enum"),
+		ResumeScanID:   scanID,
+		SaveLog:        opts.boolVal("save_log"),
+	}); err != nil {
+		logger.Error("Resume failed: %v", err)
+	}
+}
+
+func printResumeState(state *scan.State) {
 	logger.Info("Target: %s", state.Target)
 	logger.Info("Progress: %.1f%% (%d/%d steps)", state.Progress(), len(state.CompletedSteps), state.TotalSteps)
 
-	nextStep := state.GetNextStep()
-	if nextStep != nil {
+	if nextStep := state.GetNextStep(); nextStep != nil {
 		logger.Info("Next step: %s", nextStep.Description)
 	}
 
@@ -251,89 +418,6 @@ func resumeScanByID(scanID int64) {
 		for _, fs := range state.FailedSteps {
 			logger.Error("  %s: %s (retries: %d)", fs.Name, fs.Error, fs.Retries)
 		}
-	}
-
-	// Recover options from stored config JSON
-	var opts map[string]interface{}
-	if err := json.Unmarshal(state.Config, &opts); err != nil {
-		logger.Warning("Could not parse stored config: %v — resuming with default flags", err)
-		opts = map[string]interface{}{}
-	}
-	boolOpt := func(key string) bool {
-		v, _ := opts[key].(bool)
-		return v
-	}
-	strOpt := func(key string) string {
-		v, _ := opts[key].(string)
-		return v
-	}
-	sliceOpt := func(key string) []string {
-		raw, exists := opts[key]
-		if !exists {
-			return nil
-		}
-		interfaces, ok := raw.([]interface{})
-		if !ok {
-			return nil
-		}
-		var result []string
-		for _, item := range interfaces {
-			if s, ok := item.(string); ok {
-				result = append(result, s)
-			}
-		}
-		return result
-	}
-
-	switch state.Type {
-	case "wildcard":
-		// Auth material is persisted as presence flags only (never values),
-		// so authenticated resumes need the flags supplied again.
-		if boolOpt("custom_cookie") || boolOpt("custom_token") || sliceOpt("custom_headers") != nil {
-			logger.Warning("Original scan used --cookie/--header/--token authentication; pass them again to resume with authentication.")
-		}
-
-		// Resolve GitHub token from config file (token not stored in state for security)
-		token := ""
-		if Cfg != nil {
-			if t := Cfg.GetAPIKey("github"); t != "" {
-				token = t
-			}
-		}
-
-		if err := wf.Run(wf.RunConfig{
-			Domain:          state.Target,
-			ResultDir:       state.ResultDir,
-			Mode:            Mode,
-			Verbose:         Verbose,
-			Cfg:             Cfg,
-			SkipAmass:       boolOpt("skip_amass"),
-			SkipNuclei:      boolOpt("skip_nuclei"),
-			SkipNaabu:       boolOpt("skip_naabu"),
-			SkipCrawl:       boolOpt("skip_crawl"),
-			SkipTakeovers:   boolOpt("skip_takeovers"),
-			SkipDalfox:      boolOpt("skip_dalfox"),
-			SkipUncover:     boolOpt("skip_uncover"),
-			SkipTlsx:        boolOpt("skip_tlsx"),
-			SkipX8:          boolOpt("skip_x8"),
-			SkipShuffleDNS:  boolOpt("skip_shuffledns"),
-			SkipFingerprint: boolOpt("skip_fingerprint"),
-			SkipJS:          boolOpt("skip_js"),
-			WordlistPath:    strOpt("wordlist"),
-			DNSWordlistPath: strOpt("dns_wordlist"),
-			ResolversPath:   strOpt("resolvers"),
-			GitHubToken:     token,
-			ResumeScanID:    scanID,
-			GenerateReport:  true,
-			SaveLog:         boolOpt("save_log"),
-			AutoProxy:       boolOpt("auto_proxy"),
-		}); err != nil {
-			logger.Error("Resume failed: %v", err)
-		}
-
-	default:
-		logger.Error("Resume not supported for scan type: %s", state.Type)
-		logger.Info("Only wildcard scans support automatic resume.")
 	}
 }
 
@@ -358,6 +442,7 @@ func runScansDelete(cmd *cobra.Command, args []string) {
 		logger.Error("Failed to delete scan #%d: %v", scanID, err)
 		return
 	}
+	_ = scan.NewManager(paths.StateDir()).DeleteState(scanID)
 
 	logger.Success("Scan #%d deleted", scanID)
 }

@@ -6,8 +6,8 @@
 //
 //  11. Historical URL Discovery (Waybackurls + GAU) [Parallel]
 //  12. Web Crawling (Katana + GoSpider) [Parallel, Optional]
-//  13. JavaScript Deep Analysis (jsluice + secrets) — see js_deep_analysis.go
-//  14. Directory Fuzzing (ffuf) [Optional — requires --wordlist]
+//  13. Directory Fuzzing (ffuf) [Optional — requires --wordlist]
+//  14. JavaScript Deep Analysis (jsluice + secrets) — see js_deep_analysis.go
 //  15. HTTP Parameter Discovery (x8) [Optional]
 //  16. URL Consolidation & Live Check (httpx) + ROI metadata
 package wildcard_flow
@@ -28,13 +28,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/metadata"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/metadata"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -122,7 +122,10 @@ func stepURLDiscovery(c *Ctx) flowkit.StepResult {
 
 	waybackCount, _ := utils.CountFileLines(c.F.WaybackOut)
 	gauCount, _ := utils.CountFileLines(c.F.GauOut)
-	if urlDiscoverySkipped || waybackOK || gauOK || waybackCount > 0 || gauCount > 0 {
+	resultMu.Lock()
+	urlOK := waybackOK || gauOK
+	resultMu.Unlock()
+	if urlDiscoverySkipped || urlOK || waybackCount > 0 || gauCount > 0 {
 		c.markStepCompleteIfNoFailure("url_discovery")
 	} else {
 		c.markStepFailedSafe("url_discovery", fmt.Errorf("both Waybackurls and GAU failed"))
@@ -142,7 +145,7 @@ func stepWebCrawling(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipCrawl {
-		logger.StepHeader("Step 12: Skipping Web Crawling (--skip-crawl)")
+		logger.Skip("Skipping Web Crawling (--skip-crawl)")
 		c.markStepCompleteIfNoFailure("web_crawling")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
@@ -227,7 +230,10 @@ func stepWebCrawling(c *Ctx) flowkit.StepResult {
 	// or the step was skipped; failed only if both crawlers failed.
 	katanaCount, _ := utils.CountFileLines(c.F.KatanaOut)
 	gospiderCount, _ := utils.CountFileLines(c.F.GospiderOut)
-	if crawlSkipped || katanaOK || gospiderOK || katanaCount > 0 || gospiderCount > 0 {
+	crawlMu.Lock()
+	crawlOK := katanaOK || gospiderOK
+	crawlMu.Unlock()
+	if crawlSkipped || crawlOK || katanaCount > 0 || gospiderCount > 0 {
 		c.markStepCompleteIfNoFailure("web_crawling")
 	} else {
 		c.markStepFailedSafe("web_crawling", fmt.Errorf("both Katana and GoSpider failed"))
@@ -250,7 +256,7 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipX8 {
-		logger.StepHeader("Step 15: Skipping x8 (--skip-x8)")
+		logger.Skip("Skipping x8 (--skip-x8)")
 		c.markStepCompleteIfNoFailure("param_discovery")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
@@ -301,9 +307,12 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 		}
 	}
 
-	if c.ScanID > 0 && utils.FileExists(c.F.X8Out) {
+	if utils.FileExists(c.F.X8Out) {
 		count := convertX8ToURLs(c.F.X8Out, c.F.X8URLsOut)
-		stored := storeX8ParamCounts(c.ScanID, c.F.X8Out)
+		var stored int
+		if c.ScanID > 0 {
+			stored = storeX8ParamCounts(c.ScanID, c.F.X8Out)
+		}
 		label := ""
 		if x8Skipped {
 			label = " (partial)"
@@ -324,7 +333,7 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 // out-of-scope URLs would otherwise persist in the DB. The source file is
 // left untouched — downstream readers apply their own filtering.
 func ingestScopedURLsFile(c *Ctx, filePath, source string) (int, error) {
-	if c.ScopeFilter == nil {
+	if c.ScopeFilter == nil && c.Domain == "" {
 		return ingest.ParseURLsFile(c.ScanID, filePath, source)
 	}
 	tmp := filePath + ".scoped.tmp"
@@ -337,7 +346,7 @@ func ingestScopedURLsFile(c *Ctx, filePath, source string) (int, error) {
 		if err != nil || parsed.Hostname() == "" {
 			return true // non-URL/noise lines pass through; the parser drops them
 		}
-		return c.ScopeFilter.IsInScope(parsed.Hostname()) && !c.ScopeFilter.IsOutOfScope(parsed.Hostname())
+		return c.hostInScope(parsed.Hostname())
 	})
 	return ingest.ParseURLsFile(c.ScanID, tmp, source)
 }
@@ -458,7 +467,7 @@ func collectHighSignalEndpoints(c *Ctx, files []string) []string {
 
 // scanHighSignalFile extracts deduplicated, in-scope high-signal URLs from one file.
 func (c *Ctx) scanHighSignalFile(f *os.File, seen map[string]bool, endpoints *[]string, extensions, keywords []string) {
-	scanner := bufio.NewScanner(f)
+	scanner := utils.NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -541,6 +550,7 @@ func stepURLConsolidation(c *Ctx) flowkit.StepResult {
 	}
 	writeEmptyFile(c.F.AllURLsRaw)
 	_ = os.Remove(c.F.AllURLsLive)
+	_ = os.Remove(c.F.AllURLsLiveJSON)
 
 	sources := c.urlSources()
 	logger.SubStep("Merging URLs from %d sources...", len(sources))
@@ -552,16 +562,9 @@ func stepURLConsolidation(c *Ctx) flowkit.StepResult {
 	}
 
 	// Sanitize: unescape \uXXXX sequences, strip non-URL lines (GoSpider tags,
-	// relative paths from GoLinkFinder), and re-deduplicate.
-	// We also filter out any out-of-scope hostnames.
-	isAllowedHost := func(host string) bool {
-		host = strings.ToLower(strings.TrimSpace(host))
-		if c.ScopeFilter != nil {
-			return c.ScopeFilter.IsInScope(host) && !c.ScopeFilter.IsOutOfScope(host)
-		}
-		return host == c.Domain || strings.HasSuffix(host, "."+c.Domain)
-	}
-	if err := utils.SanitizeURLFile(c.F.AllURLsRaw, isAllowedHost); err != nil {
+	// relative paths from source extractors), and re-deduplicate.
+	// Filter out any out-of-scope hostnames via c.hostInScope.
+	if err := utils.SanitizeURLFile(c.F.AllURLsRaw, c.hostInScope); err != nil {
 		logger.Warning("URL sanitization failed: %v", err)
 	}
 	rawCount, _ := utils.CountFileLines(c.F.AllURLsRaw)
@@ -582,55 +585,139 @@ func stepURLConsolidation(c *Ctx) flowkit.StepResult {
 	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
-// liveCheckConsolidatedURLs runs the httpx URL live-check, falling back to
-// the raw URL set when no fresh output exists.
+// liveCheckConsolidatedURLs runs the httpx JSONL URL live-check, extracts
+// scoped plain URLs into c.F.AllURLsLive for downstream tools, and falls back
+// to raw URLs only when no fresh check output exists.
 func liveCheckConsolidatedURLs(c *Ctx) (urlCheckSkipped, usedFallback bool) {
 	logger.ToolStart("httpx")
 	rawCount2, _ := utils.CountFileLines(c.F.AllURLsRaw)
-	logger.FileDebug("httpx_url_check input: %s (%d URLs) out=%s", c.F.AllURLsRaw, rawCount2, c.F.AllURLsLive)
-	if err := runWithSkip(c, "httpx (URL check)", func(sCtx context.Context) error {
-		return c.Tb.RunHttpxURLCheck(sCtx, c.F.AllURLsRaw, c.F.AllURLsLive)
-	}); err != nil {
+	logger.FileDebug("httpx_url_check input: %s (%d URLs) json=%s out=%s",
+		c.F.AllURLsRaw, rawCount2, c.F.AllURLsLiveJSON, c.F.AllURLsLive)
+
+	err := runWithSkip(c, "httpx (URL check)", func(sCtx context.Context) error {
+		return c.Tb.RunHttpxURLCheckJSON(sCtx, c.F.AllURLsRaw, c.F.AllURLsLiveJSON)
+	})
+	if err != nil {
 		if err == ErrToolSkipped {
 			urlCheckSkipped = true
 		} else {
 			c.markStepFailedSafe("url_consolidation", err)
 			logger.Warning("URL live-check failed: %v", err)
 		}
+		if utils.FileExists(c.F.AllURLsLiveJSON) && fileModifiedAfter(c.F.AllURLsLiveJSON, c.StartTime) {
+			if liveCount, exErr := extractLiveURLsFromHttpxJSON(c, c.F.AllURLsLiveJSON, c.F.AllURLsLive); exErr == nil && liveCount > 0 {
+				logger.Success("  %d partial live URLs recovered", liveCount)
+				return urlCheckSkipped, false
+			}
+		}
 		// Fallback: use raw URLs if live-check fails/is skipped and no
 		// fresh output exists from this scan session.
 		if !utils.FileExists(c.F.AllURLsLive) || !fileModifiedAfter(c.F.AllURLsLive, c.StartTime) {
 			usedFallback = true
 			logger.Info("Live-check unavailable — using unverified URLs")
-			if err := copyFile(c.F.AllURLsRaw, c.F.AllURLsLive); err != nil {
-				logger.Warning("Failed to copy raw URLs as fallback: %v", err)
+			if copyErr := copyFile(c.F.AllURLsRaw, c.F.AllURLsLive); copyErr != nil {
+				logger.Warning("Failed to copy raw URLs as fallback: %v", copyErr)
 			}
 		}
-	} else {
-		liveCount, _ := utils.CountFileLines(c.F.AllURLsLive)
-		logger.Success("  %d live URLs confirmed", liveCount)
-		logger.FileDebug("httpx_url_check output: %d live URLs -> %s", liveCount, c.F.AllURLsLive)
+		return urlCheckSkipped, usedFallback
 	}
+
+	liveCount, exErr := extractLiveURLsFromHttpxJSON(c, c.F.AllURLsLiveJSON, c.F.AllURLsLive)
+	if exErr != nil {
+		logger.Warning("Failed to extract plain URLs from httpx JSON output: %v", exErr)
+	}
+	logger.Success("  %d live URLs confirmed", liveCount)
+	logger.FileDebug("httpx_url_check output: %d live URLs -> %s", liveCount, c.F.AllURLsLive)
 	return urlCheckSkipped, usedFallback
 }
 
+// extractLiveURLsFromHttpxJSON streams httpx JSONL records, filters URLs by
+// HTTP(S) scheme and scan scope, and writes deduplicated plain URLs to outPath.
+func extractLiveURLsFromHttpxJSON(c *Ctx, jsonPath, outPath string) (int, error) {
+	inFile, err := os.Open(jsonPath)
+	if err != nil {
+		return 0, err
+	}
+	defer inFile.Close()
+
+	var urls []string
+	seen := make(map[string]bool)
+	scanner := utils.NewLargeScanner(inFile)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var res ingest.HttpxResult
+		if err := json.Unmarshal([]byte(line), &res); err != nil {
+			continue
+		}
+		rawURL := strings.TrimSpace(res.URL)
+		if rawURL == "" {
+			continue
+		}
+		parsed, err := url.Parse(rawURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+			continue
+		}
+		if !c.urlInScope(parsed) || seen[rawURL] {
+			continue
+		}
+		seen[rawURL] = true
+		urls = append(urls, rawURL)
+	}
+	if err := scanner.Err(); err != nil {
+		logger.Warning("httpx JSONL scanner error in %s: %v", jsonPath, err)
+	}
+	if err := utils.WriteLines(outPath, urls); err != nil {
+		return 0, err
+	}
+	return len(urls), nil
+}
+
 // persistLiveURLs stores the live URL set into the DB and logs the
-// consolidated count.
+// consolidated count. Verified JSON outputs store real status codes, while
+// unverified fallback raw URLs are stored with status_code = 0.
 func persistLiveURLs(c *Ctx, urlCheckSkipped, usedFallback bool) {
-	if c.ScanID <= 0 || !utils.FileExists(c.F.AllURLsLive) {
+	if c.ScanID <= 0 {
 		return
 	}
-	if dbCount, err := ingest.ParseLiveURLsFile(c.ScanID, c.F.AllURLsLive, "httpx-url-check"); err != nil {
-		logger.Warning("Failed to persist live URLs to DB: %v", err)
-	} else {
-		label := ""
-		if usedFallback {
-			label = " (from fallback)"
-		} else if urlCheckSkipped {
-			label = " (partial)"
+
+	var (
+		dbCount int
+		err     error
+	)
+	if !usedFallback && utils.FileExists(c.F.AllURLsLiveJSON) && fileModifiedAfter(c.F.AllURLsLiveJSON, c.StartTime) {
+		scopedPath, cleanup, fErr := c.filterHttpxFileToScope(c.F.AllURLsLiveJSON)
+		if fErr != nil {
+			scopedPath = c.F.AllURLsLiveJSON
+			cleanup = func() {}
 		}
-		logger.Result(dbCount, "verified live URLs consolidated%s", label)
+		dbCount, err = ingest.ParseHttpxURLCheckOutput(c.ScanID, scopedPath)
+		cleanup()
+	} else if utils.FileExists(c.F.AllURLsLive) {
+		scopedPath, cleanup, fErr := c.filterURLTextFileToScope(c.F.AllURLsLive)
+		if fErr != nil {
+			scopedPath = c.F.AllURLsLive
+			cleanup = func() {}
+		}
+		dbCount, err = ingest.ParseLiveURLsFile(c.ScanID, scopedPath, "httpx-url-check")
+		cleanup()
+	} else {
+		return
 	}
+
+	if err != nil {
+		logger.Warning("Failed to persist live URLs to DB: %v", err)
+		return
+	}
+	label := ""
+	if usedFallback {
+		label = " (from fallback)"
+	} else if urlCheckSkipped {
+		label = " (partial)"
+	}
+	logger.Result(dbCount, "verified live URLs consolidated%s", label)
 }
 
 // enrichROIMetadata collects lightweight metadata for high-value URLs.
@@ -638,7 +725,7 @@ func enrichROIMetadata(c *Ctx) {
 	if c.ScanID <= 0 || !utils.FileExists(c.F.AllURLsLive) {
 		return
 	}
-	metaTargetCount := collectROIMetadataTargetsFromFile(c.F.AllURLsLive, c.F.ROIMetadataTargets, 5, metadataHostCap)
+	metaTargetCount := collectScopedROIMetadataTargetsFromFile(c, c.F.AllURLsLive, c.F.ROIMetadataTargets, 5, metadataHostCap)
 	if metaTargetCount <= 0 {
 		return
 	}
@@ -647,7 +734,7 @@ func enrichROIMetadata(c *Ctx) {
 	if len(metaTargets) > metadataHostCap {
 		metaTargets = metaTargets[:metadataHostCap]
 	}
-	if count, err := metadata.CollectURLMetadata(c.GoCtx, c.ScanID, metaTargets, c.Proxy); err != nil {
+	if count, err := metadata.CollectURLMetadataScoped(c.GoCtx, c.ScanID, metaTargets, c.Proxy, c.hostInScope); err != nil {
 		logger.Warning("URL metadata enrichment failed: %v", err)
 	} else if count > 0 {
 		logger.Result(count, "ROI candidate URLs enriched with metadata")
@@ -671,13 +758,8 @@ func ffufMaxTimeout(c *Ctx) time.Duration {
 // A single timeout (ffuf MaxTimeout) applies to the entire step, not per-host.
 // Returns true if the scan should be cancelled.
 func stepDirFuzzing(c *Ctx) flowkit.StepResult {
-	if skipped, cancelled := c.resumeOrSkip("dir_fuzzing", "Step 14: Directory Fuzzing (ffuf)"); skipped {
+	if skipped, cancelled := c.resumeOrSkip("dir_fuzzing", "Step 13: Directory Fuzzing (ffuf)"); skipped {
 		return flowkit.StepResult{Cancelled: cancelled}
-	}
-
-	if !resolveFfufWordlist(c) {
-		c.markStepCompleteIfNoFailure("dir_fuzzing")
-		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	writeEmptyFile(c.F.FfufOut)
@@ -685,6 +767,11 @@ func stepDirFuzzing(c *Ctx) flowkit.StepResult {
 	// Remove leftover ffuf temp files from aborted runs so stale results are
 	// never parsed into the current scan.
 	cleanupFfufTmpFiles(c.F.FfufOut)
+
+	if !resolveFfufWordlist(c) {
+		c.markStepCompleteIfNoFailure("dir_fuzzing")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
 
 	// Validate wordlist file exists before invoking ffuf.
 	if !utils.FileExists(c.WordlistPath) {
@@ -696,6 +783,11 @@ func stepDirFuzzing(c *Ctx) flowkit.StepResult {
 	}
 
 	liveHosts := ffufTargetHosts(c)
+	if len(liveHosts) == 0 {
+		logger.Skip("Skipping Directory Fuzzing (no in-scope live hosts)")
+		c.markStepCompleteIfNoFailure("dir_fuzzing")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
 
 	var allResults []localFfufResult
 	var resultsMu sync.Mutex
@@ -754,8 +846,8 @@ func resolveFfufWordlist(c *Ctx) bool {
 		logger.Info("Auto-detected SecLists wordlist for ffuf: %s", autoWl)
 		return true
 	}
-	logger.StepHeader("Step 14: Skipping Directory Fuzzing (no wordlist — run 'chaathan setup')")
-	logger.Info("Provide --wordlist or run 'chaathan setup' to install SecLists")
+	logger.Skip("Skipping Directory Fuzzing (no wordlist — run 'argus setup')")
+	logger.Info("Provide --wordlist or run 'argus setup' to install SecLists")
 	return false
 }
 
@@ -770,8 +862,8 @@ func ffufTargetHosts(c *Ctx) []string {
 	if len(liveHosts) > ffufHostCap {
 		liveHosts = liveHosts[:ffufHostCap]
 	}
-	if len(liveHosts) == 0 {
-		// Fallback to root domain
+	if len(liveHosts) == 0 && c.Domain != "" && c.hostInScope(c.Domain) {
+		// Fallback to root domain when it satisfies scope rules.
 		liveHosts = []string{"https://" + c.Domain}
 	}
 	return liveHosts
@@ -819,15 +911,20 @@ func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allR
 
 // fuzzSingleHost fuzzes one host and appends decoded ffuf results.
 func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
-	target := host
+	target := strings.TrimSpace(host)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		target = "https://" + target
 	}
 	targetURL := target
-	if !strings.HasSuffix(targetURL, "/") {
-		targetURL += "/"
+	if parsed, err := url.Parse(target); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+		// Strip redirect paths, queries, and fragments so /FUZZ probes the host root cleanly.
+		targetURL = parsed.Scheme + "://" + parsed.Host + "/FUZZ"
+	} else {
+		if !strings.HasSuffix(targetURL, "/") {
+			targetURL += "/"
+		}
+		targetURL += "FUZZ"
 	}
-	targetURL += "FUZZ"
 
 	// Unique per-host temp file: os.CreateTemp guarantees no collision
 	// with stale files from aborted runs.
@@ -971,7 +1068,7 @@ type x8FoundParameter struct {
 // object per line; retried, truncated, or noise-polluted runs can leave the
 // file as multiple concatenated documents or a partial trailing line, which
 // breaks whole-file unmarshalling. We try the whole file first, then fall back
-// to per-line extraction, deduplicating by URL in both paths.
+// to per-line extraction, deduplicating by (Method, URL) and merging parameters.
 func parseX8Results(data []byte) []x8Result {
 	var results []x8Result
 	if err := json.Unmarshal(data, &results); err == nil {
@@ -979,8 +1076,7 @@ func parseX8Results(data []byte) []x8Result {
 	}
 
 	var out []x8Result
-	seen := make(map[string]bool)
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner := utils.NewLargeScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -990,27 +1086,85 @@ func parseX8Results(data []byte) []x8Result {
 		if err := json.Unmarshal([]byte(line), &single); err != nil {
 			continue
 		}
-		if single.URL == "" || seen[single.URL] {
+		if single.URL == "" {
 			continue
 		}
-		seen[single.URL] = true
 		out = append(out, single)
+	}
+	return dedupeX8Results(out)
+}
+
+// dedupeX8Results merges duplicate entries sharing the same (Method, URL) while
+// preserving distinct HTTP methods and uniting discovered parameters.
+func dedupeX8Results(results []x8Result) []x8Result {
+	indexByKey := make(map[string]int, len(results))
+	var out []x8Result
+	for _, r := range results {
+		if r.URL == "" {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(r.Method))
+		if method == "" {
+			method = "GET"
+		}
+		r.Method = method
+		key := method + "\x00" + r.URL
+		if idx, exists := indexByKey[key]; exists {
+			seenParam := make(map[string]bool, len(out[idx].FoundParams))
+			for _, ep := range out[idx].FoundParams {
+				seenParam[ep.Name] = true
+			}
+			for _, p := range r.FoundParams {
+				if p.Name != "" && !seenParam[p.Name] {
+					seenParam[p.Name] = true
+					out[idx].FoundParams = append(out[idx].FoundParams, p)
+				}
+			}
+			continue
+		}
+		indexByKey[key] = len(out)
+		// Deduplicate params within the initial entry too.
+		seenParam := make(map[string]bool, len(r.FoundParams))
+		uniqueParams := make([]x8FoundParameter, 0, len(r.FoundParams))
+		for _, p := range r.FoundParams {
+			if p.Name != "" && !seenParam[p.Name] {
+				seenParam[p.Name] = true
+				uniqueParams = append(uniqueParams, p)
+			}
+		}
+		r.FoundParams = uniqueParams
+		out = append(out, r)
 	}
 	return out
 }
 
-// dedupeX8Results removes duplicate entries (by URL) from parsed x8 results.
-func dedupeX8Results(results []x8Result) []x8Result {
-	seen := make(map[string]bool, len(results))
-	out := results[:0]
-	for _, r := range results {
-		if r.URL == "" || seen[r.URL] {
-			continue
+func buildParameterizedX8URL(rawURL string, foundParams []x8FoundParameter) string {
+	var paramPairs []string
+	for _, p := range foundParams {
+		if p.Name != "" {
+			paramPairs = append(paramPairs, url.QueryEscape(p.Name)+"=1")
 		}
-		seen[r.URL] = true
-		out = append(out, r)
 	}
-	return out
+	if len(paramPairs) == 0 {
+		return ""
+	}
+	qs := strings.Join(paramPairs, "&")
+	// Insert discovered params before any #fragment — appending blindly
+	// would bury them inside the fragment where servers never see them.
+	base := rawURL
+	if parsed, perr := url.Parse(rawURL); perr == nil {
+		if parsed.RawQuery != "" {
+			parsed.RawQuery += "&" + qs
+		} else {
+			parsed.RawQuery = qs
+		}
+		base = parsed.String()
+	} else if strings.Contains(base, "?") {
+		base += "&" + qs
+	} else {
+		base += "?" + qs
+	}
+	return base
 }
 
 // convertX8ToURLs parses x8's JSON output and writes parameterized URLs
@@ -1035,36 +1189,14 @@ func convertX8ToURLs(x8JSON, outputFile string) int {
 	w := bufio.NewWriter(f)
 
 	count := 0
+	seenOut := make(map[string]bool)
 	for _, r := range results {
-		if r.URL == "" || len(r.FoundParams) == 0 {
+		paramURL := buildParameterizedX8URL(r.URL, r.FoundParams)
+		if paramURL == "" || seenOut[paramURL] {
 			continue
 		}
-		var paramPairs []string
-		for _, p := range r.FoundParams {
-			if p.Name != "" {
-				paramPairs = append(paramPairs, url.QueryEscape(p.Name)+"=1")
-			}
-		}
-		if len(paramPairs) == 0 {
-			continue
-		}
-		qs := strings.Join(paramPairs, "&")
-		// Insert discovered params before any #fragment — appending blindly
-		// would bury them inside the fragment where servers never see them.
-		base := r.URL
-		if parsed, perr := url.Parse(r.URL); perr == nil {
-			if parsed.RawQuery != "" {
-				parsed.RawQuery += "&" + qs
-			} else {
-				parsed.RawQuery = qs
-			}
-			base = parsed.String()
-		} else if strings.Contains(base, "?") {
-			base += "&" + qs
-		} else {
-			base += "?" + qs
-		}
-		fmt.Fprintln(w, base)
+		seenOut[paramURL] = true
+		fmt.Fprintln(w, paramURL)
 		count++
 	}
 	w.Flush()
@@ -1072,7 +1204,8 @@ func convertX8ToURLs(x8JSON, outputFile string) int {
 }
 
 // storeX8ParamCounts parses x8's JSON output and stores the number of
-// discovered parameters per URL in url_metadata for ROI scoring.
+// discovered parameters per URL in url_metadata for ROI scoring (keyed by both
+// the constructed X8URLsOut target and base URL so ROI matches consolidated URLs).
 func storeX8ParamCounts(scanID int64, x8JSON string) int {
 	if !utils.FileExists(x8JSON) {
 		return 0
@@ -1094,14 +1227,25 @@ func storeX8ParamCounts(scanID int64, x8JSON string) int {
 		if parseErr != nil || parsed.Hostname() == "" {
 			continue
 		}
-		err := database.UpsertURLMetadata(scanID, database.URLMetadata{
-			URL:        r.URL,
-			Host:       strings.ToLower(parsed.Hostname()),
-			ParamCount: len(r.FoundParams),
-		})
-		if err != nil {
-			logger.Warning("Failed to store x8 param count for %s: %v", r.URL, err)
-		} else {
+		hostLower := strings.ToLower(parsed.Hostname())
+		paramURL := buildParameterizedX8URL(r.URL, r.FoundParams)
+		targets := []string{r.URL}
+		if paramURL != "" && paramURL != r.URL {
+			targets = []string{paramURL, r.URL}
+		}
+		wroteAny := false
+		for _, target := range targets {
+			if err := database.UpsertURLMetadata(scanID, database.URLMetadata{
+				URL:        target,
+				Host:       hostLower,
+				ParamCount: len(r.FoundParams),
+			}); err != nil {
+				logger.Warning("Failed to store x8 param count for %s: %v", target, err)
+			} else {
+				wroteAny = true
+			}
+		}
+		if wroteAny {
 			stored++
 		}
 	}

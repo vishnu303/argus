@@ -1,18 +1,17 @@
 package tui
 
 import (
-	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
-	"github.com/vishnu303/chaathan/pkg/scan"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
 )
 
 // Catppuccin color theme constants
@@ -40,21 +39,29 @@ func (r ResumeSignal) Error() string {
 
 // dashboard holds the tview components and state for the status dashboard.
 type dashboard struct {
-	app        *tview.Application
-	pages      *tview.Pages
-	topStats   *tview.TextView
-	leftList   *tview.List
-	middleText *tview.TextView
-	rightText  *tview.TextView
+	app           *tview.Application
+	pages         *tview.Pages
+	topStats      *tview.TextView
+	leftList      *tview.List
+	middleText    *tview.TextView
+	rightText     *tview.TextView
+	footerHelp    *tview.TextView
+	defaultFooter string
 
 	// scansList mirrors the fetched scan rows to resolve list indices.
 	scansList []database.Scan
 
 	resumeScanID int64
+	running      atomic.Bool
 }
 
 // StartDashboard boots up the interactive tview dashboard.
 func StartDashboard() error {
+	return StartDashboardWithVersion("dev")
+}
+
+// StartDashboardWithVersion boots up the interactive tview dashboard with the given version label.
+func StartDashboardWithVersion(version string) error {
 	// Configure global tview styles to use terminal transparent background
 	tview.Styles.PrimitiveBackgroundColor = tcell.ColorDefault
 	tview.Styles.ContrastBackgroundColor = tcell.ColorDefault
@@ -65,13 +72,17 @@ func StartDashboard() error {
 
 	d := &dashboard{app: tview.NewApplication()}
 
+	if strings.TrimSpace(version) == "" {
+		version = "dev"
+	}
+
 	// 1. Header View
 	headerText := tview.NewTextView().
 		SetDynamicColors(true).
 		SetTextAlign(tview.AlignLeft)
 	headerText.SetText(fmt.Sprintf(
-		" [%s::b]CHAATHAN PENTESTING ORCHESTRATOR[-] [%s::i]v1.0.0 • Professional Recon Console[-]",
-		ColorActive, ColorSapphire,
+		" [%s::b]ARGUS PENTESTING ORCHESTRATOR[-] [%s::i]%s • Recon Console[-]",
+		ColorActive, ColorSapphire, tview.Escape(version),
 	))
 
 	// 2. Global Metrics Bar
@@ -99,18 +110,22 @@ func StartDashboard() error {
 	dashboardBorderStyle(d.rightText.Box, "FINDINGS & VULNERABILITIES")
 
 	// 6. Footer Help Bar
-	footerHelp := tview.NewTextView().
-		SetDynamicColors(true).
-		SetTextAlign(tview.AlignLeft)
-	footerHelp.SetText(fmt.Sprintf(
+	d.defaultFooter = fmt.Sprintf(
 		" [%s]Keys:[-] Up/Down: Navigate  |  [%s]Ctrl+R/F5[-] Refresh  |  [%s]R[-] Resume  |  [%s]D[-] Delete  |  [%s]Q/Ctrl+C[-] Exit",
 		ColorActive, ColorActive, ColorActive, ColorActive, ColorActive,
-	))
+	)
+	d.footerHelp = tview.NewTextView().
+		SetDynamicColors(true).
+		SetTextAlign(tview.AlignLeft)
+	d.footerHelp.SetText(d.defaultFooter)
 
-	d.pages = buildDashboardLayout(headerText, d.topStats, d.leftList, d.middleText, d.rightText, footerHelp)
+	d.pages = buildDashboardLayout(headerText, d.topStats, d.leftList, d.middleText, d.rightText, d.footerHelp)
 
 	// Update details pane when a scan is selected
 	d.leftList.SetChangedFunc(func(index int, mainText string, secondaryText string, shortcut rune) {
+		if d.footerHelp != nil {
+			d.footerHelp.SetText(d.defaultFooter)
+		}
 		if index < 0 || index >= len(d.scansList) {
 			return
 		}
@@ -121,10 +136,13 @@ func StartDashboard() error {
 	d.app.SetInputCapture(d.dashboardKeys)
 
 	// Initial data reload
+	d.running.Store(true)
 	d.reloadData()
 
 	// Draw full screen layout container
-	if err := d.app.SetRoot(d.pages, true).EnableMouse(true).Run(); err != nil {
+	err := d.app.SetRoot(d.pages, true).EnableMouse(true).Run()
+	d.running.Store(false)
+	if err != nil {
 		return err
 	}
 	if d.resumeScanID > 0 {
@@ -163,14 +181,23 @@ func buildDashboardLayout(headerText, topStats *tview.TextView, leftList *tview.
 
 // reloadData refreshes the global stats bar and scan list from the database.
 func (d *dashboard) reloadData() {
+	if !d.running.Load() || d.app == nil {
+		return
+	}
 	go func() {
 		totalScans, _ := database.GetTotalScansCount()
 		totalSubs, _ := database.GetTotalSubdomainsCount()
 		totalPorts, _ := database.GetTotalPortsCount()
 		totalVulns, _ := database.GetTotalVulnerabilitiesCount()
 		scans, err := database.GetRecentScans(15)
+		if !d.running.Load() {
+			return
+		}
 
 		d.app.QueueUpdateDraw(func() {
+			if !d.running.Load() {
+				return
+			}
 			statsText := fmt.Sprintf(
 				" GLOBAL STATS: [%s]Scans ran:[-] [#cdd6f4]%d[-]    [%s]Domains found:[-] [#cdd6f4]%d[-]    [%s]Ports open:[-] [#cdd6f4]%d[-]    [%s]Vulnerabilities:[-] [#cdd6f4]%d[-]",
 				ColorBlue, totalScans, ColorBlue, totalSubs, ColorBlue, totalPorts, ColorBlue, totalVulns,
@@ -178,7 +205,7 @@ func (d *dashboard) reloadData() {
 			d.topStats.SetText(statsText)
 
 			if err != nil {
-				d.middleText.SetText(fmt.Sprintf(" [red]Database error: %v[-]", err))
+				d.middleText.SetText(fmt.Sprintf(" [red]Database error: %s[-]", tview.Escape(err.Error())))
 				return
 			}
 			d.scansList = scans
@@ -202,7 +229,7 @@ func (d *dashboard) reloadData() {
 					ageStr = fmt.Sprintf("%.0fh ago", age.Hours())
 				}
 
-				rowText := fmt.Sprintf("[%s]%s[-] #%d %s", statusColor, statusSymbol, s.ID, s.Target)
+				rowText := fmt.Sprintf("[%s]%s[-] #%d %s", statusColor, tview.Escape(statusSymbol), s.ID, tview.Escape(s.Target))
 				d.leftList.AddItem(rowText, "Started "+ageStr, 0, nil)
 			}
 
@@ -231,6 +258,9 @@ func dashboardStatusBadge(status string) (string, string) {
 
 // showScanDetails fetches details for the selected scan and renders both panes.
 func (d *dashboard) showScanDetails(s database.Scan) {
+	if !d.running.Load() || d.app == nil {
+		return
+	}
 	d.middleText.SetText("  Loading details...")
 	d.rightText.SetText("  Loading findings...")
 
@@ -240,8 +270,14 @@ func (d *dashboard) showScanDetails(s database.Scan) {
 		techs := getTopTechnologies(sID)
 		vulns, errVulns := database.GetVulnerabilities(sID)
 		runtimeProgressText := dashboardRuntimeProgress(sID, sType, sStatus)
+		if !d.running.Load() {
+			return
+		}
 
 		d.app.QueueUpdateDraw(func() {
+			if !d.running.Load() {
+				return
+			}
 			// Verify selection hasn't changed
 			currIdx := d.leftList.GetCurrentItem()
 			if currIdx < 0 || currIdx >= len(d.scansList) || d.scansList[currIdx].ID != sID {
@@ -254,7 +290,7 @@ func (d *dashboard) showScanDetails(s database.Scan) {
 }
 
 // dashboardRuntimeProgress renders the live step progress block for running scans.
-func dashboardRuntimeProgress(sID int64, sType string, sStatus string) string {
+func dashboardRuntimeProgress(sID int64, _ string, sStatus string) string {
 	if sStatus != "running" {
 		return ""
 	}
@@ -274,9 +310,8 @@ func dashboardRuntimeProgress(sID int64, sType string, sStatus string) string {
 	pct := float64(completed) / float64(total) * 100
 
 	sb.WriteString(fmt.Sprintf("  [%s]%.0f%%[-] Current: %d/%d steps\n", ColorYellow, pct, completed, total))
-	steps := pickStepsForType(sType)
-	if state.CurrentStep < len(steps) {
-		sb.WriteString(fmt.Sprintf("  Current: %s\n\n", steps[state.CurrentStep].Description))
+	if nextStep := state.GetNextStep(); nextStep != nil {
+		sb.WriteString(fmt.Sprintf("  Current: %s\n\n", tview.Escape(nextStep.Description)))
 	} else {
 		sb.WriteString("  Current: Finalizing...\n\n")
 	}
@@ -297,8 +332,8 @@ func buildDashboardDetails(sType string, sStatus string, sTarget string, sStarte
 	}
 	statusBadge := fmt.Sprintf("[%s::b] %s [-]", statusColor, strings.ToUpper(sStatus))
 
-	midSB.WriteString(fmt.Sprintf("  [%s::b]Target: %s[-]\n\n", ColorLavender, sTarget))
-	midSB.WriteString(fmt.Sprintf("  %-12s %s\n", "Type:", strings.ToUpper(sType)))
+	midSB.WriteString(fmt.Sprintf("  [%s::b]Target: %s[-]\n\n", ColorLavender, tview.Escape(sTarget)))
+	midSB.WriteString(fmt.Sprintf("  %-12s %s\n", "Type:", tview.Escape(strings.ToUpper(sType))))
 	midSB.WriteString(fmt.Sprintf("  %-12s %s\n", "Status:", statusBadge))
 	midSB.WriteString(fmt.Sprintf("  %-12s %s\n", "Started:", sStartedAt.Format("15:04:05")))
 
@@ -312,7 +347,7 @@ func buildDashboardDetails(sType string, sStatus string, sTarget string, sStarte
 		durStr = time.Since(sStartedAt).Round(time.Second).String()
 	}
 	midSB.WriteString(fmt.Sprintf("  %-12s %s\n", "Duration:", durStr))
-	midSB.WriteString(fmt.Sprintf("  [%s]Folder:[-] %s\n\n", ColorSubtle, sResultDir))
+	midSB.WriteString(fmt.Sprintf("  [%s]Folder:[-] %s\n\n", ColorSubtle, tview.Escape(sResultDir)))
 
 	if runtimeProgressText != "" {
 		midSB.WriteString(runtimeProgressText)
@@ -336,7 +371,10 @@ func buildDashboardDetails(sType string, sStatus string, sTarget string, sStarte
 			if srv == "" {
 				srv = "unknown"
 			}
-			midSB.WriteString(fmt.Sprintf("  %-19s %-11s %s\n", truncateText(p.Host, 18), portStr, truncateText(srv, 8)))
+			midSB.WriteString(fmt.Sprintf("  %-19s %-11s %s\n",
+				tview.Escape(truncateText(p.Host, 18)),
+				tview.Escape(portStr),
+				tview.Escape(truncateText(srv, 8))))
 		}
 		if len(ports) > displayLimit {
 			midSB.WriteString(fmt.Sprintf("  [%s::i]...and %d more ports[-]\n", ColorSubtle, len(ports)-displayLimit))
@@ -365,7 +403,7 @@ func buildDashboardFindings(stats *database.ScanStats, errStats error, techs []s
 	if len(techs) > 0 {
 		rightSB.WriteString(fmt.Sprintf("  [%s::b]TOP TECHNOLOGIES DETECTED[-]\n", ColorSapphire))
 		for _, t := range techs {
-			rightSB.WriteString(fmt.Sprintf("  • %s\n", t))
+			rightSB.WriteString(fmt.Sprintf("  • %s\n", tview.Escape(t)))
 		}
 		rightSB.WriteString("\n")
 	}
@@ -380,11 +418,11 @@ func buildDashboardFindings(stats *database.ScanStats, errStats error, techs []s
 			v := vulns[i]
 			badge := dashboardSeverityBadge(v.Severity)
 
-			vTitle := truncateText(v.Name, 26)
-			vHost := truncateText(v.Host, 14)
+			vTitle := tview.Escape(truncateText(v.Name, 26))
+			vHost := tview.Escape(truncateText(v.Host, 14))
 			rightSB.WriteString(fmt.Sprintf("  %s %s [%s]%s[-]\n", badge, vHost, ColorSubtle, vTitle))
 			if v.URL != "" {
-				rightSB.WriteString(fmt.Sprintf("    [%s]↳ URL: %s[-]\n", ColorSubtle, truncateText(v.URL, 80)))
+				rightSB.WriteString(fmt.Sprintf("    [%s]↳ URL: %s[-]\n", ColorSubtle, tview.Escape(truncateText(v.URL, 80))))
 			}
 		}
 		if len(vulns) > displayLimit {
@@ -398,17 +436,17 @@ func buildDashboardFindings(stats *database.ScanStats, errStats error, techs []s
 
 // dashboardSeverityBadge maps a vulnerability severity to its colored badge.
 func dashboardSeverityBadge(severity string) string {
-	switch strings.ToLower(severity) {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
-		return fmt.Sprintf("[%s][CRIT][-]", ColorRed)
+		return fmt.Sprintf("[%s]%s[-]", ColorRed, tview.Escape("[CRIT]"))
 	case "high":
-		return fmt.Sprintf("[%s][HIGH][-]", ColorOrange)
+		return fmt.Sprintf("[%s]%s[-]", ColorOrange, tview.Escape("[HIGH]"))
 	case "medium":
-		return fmt.Sprintf("[%s][MED ][-]", ColorYellow)
+		return fmt.Sprintf("[%s]%s[-]", ColorYellow, tview.Escape("[MED ]"))
 	case "low":
-		return fmt.Sprintf("[%s][LOW ][-]", ColorGreen)
+		return fmt.Sprintf("[%s]%s[-]", ColorGreen, tview.Escape("[LOW ]"))
 	default:
-		return fmt.Sprintf("[%s][INFO][-]", ColorBlue)
+		return fmt.Sprintf("[%s]%s[-]", ColorBlue, tview.Escape("[INFO]"))
 	}
 }
 
@@ -431,7 +469,17 @@ func (d *dashboard) dashboardKeys(event *tcell.EventKey) *tcell.EventKey {
 	case 'r', 'R':
 		idx := d.leftList.GetCurrentItem()
 		if idx >= 0 && idx < len(d.scansList) {
-			d.resumeScanID = d.scansList[idx].ID
+			s := d.scansList[idx]
+			mgr := scan.NewManager(paths.StateDir())
+			state, err := mgr.LoadState(s.ID)
+			if s.Status == database.StatusCompleted || err != nil || state == nil || !state.CanResume() {
+				if d.footerHelp != nil {
+					d.footerHelp.SetText(fmt.Sprintf(" [%s]Scan #%d (%s) cannot be resumed (no resumable checkpoint).[-]",
+						ColorYellow, s.ID, tview.Escape(s.Status)))
+				}
+				return nil
+			}
+			d.resumeScanID = s.ID
 			d.app.Stop()
 		}
 		return nil
@@ -453,16 +501,18 @@ func (d *dashboard) dashboardKeys(event *tcell.EventKey) *tcell.EventKey {
 // showDeleteConfirm opens the scan deletion confirmation modal.
 func (d *dashboard) showDeleteConfirm(s database.Scan) {
 	modal := tview.NewModal().
-		SetText(fmt.Sprintf("Are you sure you want to delete scan #%d for %s?\nThis action cannot be undone.", s.ID, s.Target)).
+		SetText(fmt.Sprintf("Are you sure you want to delete scan #%d for %s?\nThis action cannot be undone.", s.ID, tview.Escape(s.Target))).
 		AddButtons([]string{"Yes", "No"}).
 		SetDoneFunc(func(buttonIndex int, buttonLabel string) {
+			d.pages.RemovePage("delete_confirm")
 			if buttonLabel == "Yes" {
 				if err := database.DeleteScan(s.ID); err == nil {
+					_ = scan.NewManager(paths.StateDir()).DeleteState(s.ID)
 					d.reloadData()
 				} else {
 					logger.FileDebug("failed to delete scan %d: %v", s.ID, err)
 					errorModal := tview.NewModal().
-						SetText(fmt.Sprintf("Failed to delete scan #%d: %v", s.ID, err)).
+						SetText(fmt.Sprintf("Failed to delete scan #%d: %s", s.ID, tview.Escape(err.Error()))).
 						AddButtons([]string{"OK"}).
 						SetDoneFunc(func(bIdx int, bLabel string) {
 							d.pages.RemovePage("delete_error")
@@ -472,62 +522,27 @@ func (d *dashboard) showDeleteConfirm(s database.Scan) {
 					return
 				}
 			}
-			d.pages.RemovePage("delete_confirm")
 			d.app.SetFocus(d.leftList)
 		})
 	d.pages.AddPage("delete_confirm", modal, true, true)
 }
 
 func getTopTechnologies(scanID int64) []string {
-	urls, err := database.GetURLs(scanID)
-	if err != nil || len(urls) == 0 {
+	list, err := database.GetTopTechnologies(scanID, 4)
+	if err != nil || len(list) == 0 {
 		return nil
 	}
-	techCounts := make(map[string]int)
-	for _, u := range urls {
-		if u.Tech == "" {
-			continue
-		}
-		var techs []string
-		if err := json.Unmarshal([]byte(u.Tech), &techs); err == nil {
-			for _, t := range techs {
-				techCounts[t]++
-			}
-		} else {
-			for _, t := range strings.Split(u.Tech, ",") {
-				t = strings.TrimSpace(t)
-				if t != "" {
-					techCounts[t]++
-				}
-			}
-		}
-	}
-	type techCount struct {
-		name  string
-		count int
-	}
-	var list []techCount
-	for k, v := range techCounts {
-		list = append(list, techCount{k, v})
-	}
-
-	// Sort descending using sort.Slice (L3)
-	sort.Slice(list, func(i, j int) bool {
-		return list[i].count > list[j].count
-	})
-
-	var result []string
-	limit := 4
-	if len(list) < limit {
-		limit = len(list)
-	}
-	for i := 0; i < limit; i++ {
-		result = append(result, fmt.Sprintf("%s (%d)", list[i].name, list[i].count))
+	result := make([]string, 0, len(list))
+	for _, tc := range list {
+		result = append(result, fmt.Sprintf("%s (%d)", tc.Name, tc.Count))
 	}
 	return result
 }
 
 func truncateText(str string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	runes := []rune(str)
 	if len(runes) <= limit {
 		return str

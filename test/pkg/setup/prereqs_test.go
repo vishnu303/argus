@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/setup"
+	"github.com/vishnu303/argus/pkg/setup"
 )
 
 func TestContainsWord(t *testing.T) {
@@ -55,7 +55,7 @@ func TestPathListContains(t *testing.T) {
 }
 
 func TestAppendLinesToFile(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "chaathan_prereq_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_prereq_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}

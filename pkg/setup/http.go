@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -16,6 +17,15 @@ func setupHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 	}
+}
+
+// setupHTTPGet executes a context-aware HTTP GET request with timeout bounds.
+func setupHTTPGet(ctx context.Context, timeout time.Duration, targetURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	return setupHTTPClient(timeout).Do(req)
 }
 
 // pathListContains returns true if the given list (e.g. PATH environment variable)

@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/rivo/tview"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 // loadScansHistory queries database for the scan runs history list.
@@ -26,6 +26,7 @@ func (q *QueryConsole) loadScansHistory(presetScanID int64) error {
 		q.ScanList.AddItem("No scans found.", "Run a scan target first.", 0, nil)
 	} else {
 		presetIdx := 0
+		foundPreset := presetScanID <= 0
 		for idx, s := range q.scans {
 			statusSymbol := "[ ]"
 			switch s.Status {
@@ -37,17 +38,25 @@ func (q *QueryConsole) loadScansHistory(presetScanID int64) error {
 				statusSymbol = "[*]"
 			}
 
-			if s.ID == presetScanID {
+			if presetScanID > 0 && s.ID == presetScanID {
 				presetIdx = idx
+				foundPreset = true
 			}
 
 			dateStr := s.StartedAt.Format("2006-01-02 15:04")
-			q.ScanList.AddItem(fmt.Sprintf("%s #%d %s", statusSymbol, s.ID, s.Target), dateStr, 0, nil)
+			q.ScanList.AddItem(fmt.Sprintf("%s #%d %s", tview.Escape(statusSymbol), s.ID, tview.Escape(s.Target)), dateStr, 0, nil)
 		}
 
-		// Trigger initial load.
+		// Suppress ScanList.SetChangedFunc while positioning initial selection so
+		// loadScanData executes exactly once.
+		q.suppressScanListChange = true
 		q.ScanList.SetCurrentItem(presetIdx)
+		q.suppressScanListChange = false
 		q.loadScanData(q.scans[presetIdx].ID)
+
+		if presetScanID > 0 && !foundPreset {
+			q.setFooterStatus(fmt.Sprintf(" [%s]⚠ Scan #%d not found — showing #%d[-]", ColorYellow, presetScanID, q.scans[0].ID))
+		}
 	}
 	return nil
 }
@@ -55,6 +64,7 @@ func (q *QueryConsole) loadScansHistory(presetScanID int64) error {
 // loadScanData prepares scan counts and loads the active tab page from SQLite.
 func (q *QueryConsole) loadScanData(scanID int64) {
 	q.cancelActiveQuery()
+	q.closeOpenModals()
 	q.ScanID = scanID
 
 	// Reset page indices, cursors, cached counts, and filters.
@@ -66,7 +76,13 @@ func (q *QueryConsole) loadScanData(scanID int64) {
 	q.vulnSeverityFilter = ""
 	q.showLiveOnly = true
 
-	// Clear filter input UI safely without triggering extra draws.
+	// Clear filter input UI safely without triggering extra draws/reloads.
+	q.timerMu.Lock()
+	if q.filterTimer != nil {
+		q.filterTimer.Stop()
+	}
+	q.filterSeq++
+	q.timerMu.Unlock()
 	q.FilterText = ""
 	if q.FilterInput != nil {
 		q.FilterInput.SetText("")
@@ -394,8 +410,8 @@ func (q *QueryConsole) loadScanCounts(scanID int64) {
 		}
 
 		q.HeaderText.SetText(fmt.Sprintf(
-			" [%s::b]CHAATHAN RECON CONSOLE[-]  |  Active Scan: [#ffffff::b]%s[-] (ID: #%d)  |  Status: [%s]%s %s[-]",
-			ColorActive, currentScan.Target, currentScan.ID, statusColor, statusSymbol, strings.ToUpper(currentScan.Status),
+			" [%s::b]ARGUS RECON CONSOLE[-]  |  Active Scan: [#ffffff::b]%s[-] (ID: #%d)  |  Status: [%s]%s %s[-]",
+			ColorActive, tview.Escape(currentScan.Target), currentScan.ID, statusColor, tview.Escape(statusSymbol), tview.Escape(strings.ToUpper(currentScan.Status)),
 		))
 	}
 
@@ -608,7 +624,7 @@ func (q *QueryConsole) defaultExportPath(tabIdx int) string {
 	if tabIdx >= 0 && tabIdx < len(tabSlugs) {
 		slug = tabSlugs[tabIdx]
 	}
-	return filepath.Join(paths.ChaathanHome(), "exports", fmt.Sprintf("scan-%d-%s.txt", q.ScanID, slug))
+	return filepath.Join(paths.ArgusHome(), "exports", fmt.Sprintf("scan-%d-%s.txt", q.ScanID, slug))
 }
 
 func (q *QueryConsole) startExport(outputPath string) {

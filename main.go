@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/vishnu303/chaathan/cli"
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/cli"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 func main() {
@@ -19,7 +19,7 @@ func main() {
 // run encapsulates the main execution flow to guarantee deferred closures
 // (like closing the SQLite database handle) are executed before the process exits.
 func run() error {
-	// Resolve ~/.chaathan home directory once at startup
+	// Resolve ~/.argus home directory once at startup
 	if err := paths.Init(); err != nil {
 		return err
 	}

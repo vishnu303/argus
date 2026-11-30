@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type secretPattern struct {
@@ -50,10 +51,11 @@ var jsSecretPatterns = []secretPattern{
 // ─────────────────────────────────────────────────────────────
 
 type secretFinding struct {
-	URL     string
-	Pattern string
-	Status  string // confirmed, invalid, unverified
-	Context string
+	URL          string
+	Pattern      string
+	Status       string // confirmed, invalid, unverified
+	Context      string
+	MatchedValue string
 }
 
 func scanSecrets(body []byte, sourceURL string) []secretFinding {
@@ -61,18 +63,18 @@ func scanSecrets(body []byte, sourceURL string) []secretFinding {
 	content := string(body)
 
 	for _, sp := range jsSecretPatterns {
-		matches := sp.Regex.FindAllStringSubmatch(content, -1)
-		for _, m := range matches {
-			val := m[0]
-			if len(m) >= 2 && m[1] != "" {
-				val = m[1]
+		locs := sp.Regex.FindAllStringSubmatchIndex(content, -1)
+		for _, loc := range locs {
+			val := content[loc[0]:loc[1]]
+			if len(loc) >= 4 && loc[2] >= 0 && loc[3] > loc[2] {
+				val = content[loc[2]:loc[3]]
 			}
 
 			if !isLikelySecret(sp.Name, val) {
 				continue
 			}
 
-			ctx := extractSecretContext(content, sp.Regex, m[0])
+			ctx := extractSecretContextAt(content, loc[0], loc[1])
 
 			// Filter false positives based on context (e.g., Datadog RUM tokens).
 			if isFalsePositiveContext(ctx) {
@@ -80,10 +82,11 @@ func scanSecrets(body []byte, sourceURL string) []secretFinding {
 			}
 
 			findings = append(findings, secretFinding{
-				URL:     sourceURL,
-				Pattern: sp.Name,
-				Status:  "unverified",
-				Context: ctx,
+				URL:          sourceURL,
+				Pattern:      sp.Name,
+				Status:       "unverified",
+				Context:      ctx,
+				MatchedValue: val,
 			})
 		}
 	}
@@ -132,27 +135,32 @@ func scanSourceMapContent(mapBody []byte, jsURL string) []secretFinding {
 			source = sm.Sources[i]
 		}
 		for _, sp := range jsSecretPatterns {
-			matches := sp.Regex.FindAllStringSubmatch(content, -1)
-			for _, m := range matches {
-				val := m[0]
-				if len(m) >= 2 && m[1] != "" {
-					val = m[1]
+			locs := sp.Regex.FindAllStringSubmatchIndex(content, -1)
+			for _, loc := range locs {
+				val := content[loc[0]:loc[1]]
+				if len(loc) >= 4 && loc[2] >= 0 && loc[3] > loc[2] {
+					val = content[loc[2]:loc[3]]
 				}
 				if !isLikelySecret(sp.Name, val) {
 					continue
 				}
-				ctx := extractSecretContext(content, sp.Regex, m[0])
+				ctx := extractSecretContextAt(content, loc[0], loc[1])
 				// Same false-positive gate as scanSecrets — public-by-design
 				// values (Datadog RUM tokens etc.) must not surface from
 				// source maps either.
 				if isFalsePositiveContext(ctx) {
 					continue
 				}
+				ctxPrefix := "[sourcemap] "
+				if source != "" && source != jsURL+".map" {
+					ctxPrefix = fmt.Sprintf("[sourcemap:%s] ", source)
+				}
 				findings = append(findings, secretFinding{
-					URL:     source,
-					Pattern: sp.Name,
-					Status:  "unverified",
-					Context: "[sourcemap] " + ctx,
+					URL:          jsURL,
+					Pattern:      sp.Name,
+					Status:       "unverified",
+					Context:      ctxPrefix + ctx,
+					MatchedValue: val,
 				})
 			}
 		}
@@ -165,42 +173,45 @@ func scanSourceMapContent(mapBody []byte, jsURL string) []secretFinding {
 func validateSecrets(ctx context.Context, client *http.Client, findings []secretFinding) {
 	sem := make(chan struct{}, 5)
 	var wg sync.WaitGroup
+	defer wg.Wait()
 
 	for i := range findings {
 		select {
 		case <-ctx.Done():
 			return
-		default:
+		case sem <- struct{}{}:
 		}
 
-		sem <- struct{}{}
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
 			sf := &findings[idx]
+			tok := sf.MatchedValue
+			if tok == "" {
+				tok = sf.Context
+			}
 			switch sf.Pattern {
 			case "aws-keys":
-				sf.Status = validateAWSKey(ctx, client, sf.Context)
+				sf.Status = validateAWSKeyWithSecret(ctx, client, sf.MatchedValue, sf.Context)
 			case "github":
-				sf.Status = validateGitHubToken(ctx, client, sf.Context)
+				sf.Status = validateGitHubToken(ctx, client, tok)
 			case "google-api":
-				sf.Status = validateGoogleAPIKey(ctx, client, sf.Context)
+				sf.Status = validateGoogleAPIKey(ctx, client, tok)
 			case "stripe":
-				sf.Status = validateStripeKey(ctx, client, sf.Context)
+				sf.Status = validateStripeKey(ctx, client, tok)
 			case "firebase":
-				sf.Status = validateFirebase(ctx, client, sf.Context)
+				sf.Status = validateFirebase(ctx, client, tok)
 			case "slack-webhook":
-				sf.Status = validateSlackWebhook(ctx, client, sf.Context)
+				sf.Status = validateSlackWebhook(ctx, client, tok)
 			case "jwt":
-				sf.Status = validateJWT(sf.Context)
+				sf.Status = validateJWT(tok)
 			default:
 				// No validation available — leave as unverified
 			}
 		}(i)
 	}
-	wg.Wait()
 }
 
 func extractTokenFromContext(pattern, ctx string) string {
@@ -223,7 +234,14 @@ func extractTokenFromContext(pattern, ctx string) string {
 // unsigned request to STS reveals nothing about key validity, so without a
 // secret key the finding stays unverified — a bare 403 never confirms.
 func validateAWSKey(ctx context.Context, client *http.Client, context string) string {
-	key := extractTokenFromContext("aws-keys", context)
+	return validateAWSKeyWithSecret(ctx, client, "", context)
+}
+
+func validateAWSKeyWithSecret(ctx context.Context, client *http.Client, matchedKey, context string) string {
+	key := matchedKey
+	if key == "" {
+		key = extractTokenFromContext("aws-keys", context)
+	}
 	if key == "" || !strings.HasPrefix(key, "AKIA") {
 		return "unverified"
 	}
@@ -343,7 +361,7 @@ func validateGitHubToken(ctx context.Context, client *http.Client, context strin
 		return "unverified"
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("User-Agent", "chaathan")
+	req.Header.Set("User-Agent", "argus")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "unverified"
@@ -424,11 +442,15 @@ func validateStripeKey(ctx context.Context, client *http.Client, context string)
 	return "unverified"
 }
 
+var (
+	// Legacy *.firebaseio.com and current *.firebasedatabase.app RTDB domains.
+	firebaseDomainRe = regexp.MustCompile(`([a-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app))`)
+	slackWebhookRe   = regexp.MustCompile(`https://hooks\.slack\.com/services/[^\s"'<>]+`)
+	jwtTokenRe       = regexp.MustCompile(`eyJhbGciOi[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+)
+
 func validateFirebase(ctx context.Context, client *http.Client, context string) string {
-	// Extract firebase project URL (legacy *.firebaseio.com and current
-	// *.firebasedatabase.app default RTDB domains).
-	re := regexp.MustCompile(`([a-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app))`)
-	m := re.FindString(context)
+	m := firebaseDomainRe.FindString(context)
 	if m == "" {
 		return "unverified"
 	}
@@ -450,8 +472,7 @@ func validateFirebase(ctx context.Context, client *http.Client, context string) 
 }
 
 func validateSlackWebhook(ctx context.Context, client *http.Client, context string) string {
-	re := regexp.MustCompile(`https://hooks\.slack\.com/services/[^\s"'<>]+`)
-	webhookURL := re.FindString(context)
+	webhookURL := slackWebhookRe.FindString(context)
 	if webhookURL == "" {
 		return "unverified"
 	}
@@ -479,8 +500,7 @@ func validateSlackWebhook(ctx context.Context, client *http.Client, context stri
 }
 
 func validateJWT(context string) string {
-	re := regexp.MustCompile(`eyJhbGciOi[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
-	token := re.FindString(context)
+	token := jwtTokenRe.FindString(context)
 	if token == "" {
 		return "unverified"
 	}
@@ -599,18 +619,37 @@ func isKnownFalsePositive(val string) bool {
 
 // extractSecretContext returns surrounding context for a secret match.
 func extractSecretContext(content string, re *regexp.Regexp, match string) string {
-	idx := strings.Index(content, match)
-	if idx < 0 {
-		return match
+	if idx := strings.Index(content, match); idx >= 0 {
+		return extractSecretContextAt(content, idx, idx+len(match))
 	}
-	ctxSize := 100
-	start := idx - ctxSize
+	if re != nil {
+		if loc := re.FindStringIndex(content); loc != nil {
+			return extractSecretContextAt(content, loc[0], loc[1])
+		}
+	}
+	return match
+}
+
+// extractSecretContextAt returns surrounding context centered on [matchStart:matchEnd],
+// aligning snippet bounds to valid UTF-8 rune boundaries.
+func extractSecretContextAt(content string, matchStart, matchEnd int) string {
+	if matchStart < 0 || matchEnd > len(content) || matchStart > matchEnd {
+		return ""
+	}
+	const ctxSize = 100
+	start := matchStart - ctxSize
 	if start < 0 {
 		start = 0
 	}
-	end := idx + len(match) + ctxSize
+	for start < matchStart && !utf8.RuneStart(content[start]) {
+		start++
+	}
+	end := matchEnd + ctxSize
 	if end > len(content) {
 		end = len(content)
+	}
+	for end > matchEnd && end < len(content) && !utf8.RuneStart(content[end]) {
+		end--
 	}
 
 	snippet := strings.TrimSpace(content[start:end])

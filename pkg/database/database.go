@@ -13,7 +13,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/vishnu303/chaathan/pkg/paths"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 // DB is the global database connection
@@ -47,6 +47,9 @@ func NormalizeHostKey(host string) string {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
 	return strings.TrimSpace(host)
 }
@@ -354,31 +357,40 @@ func migrateSchema() error {
 }
 
 func backfillNormalizedHosts() error {
-	if _, err := DB.Exec(`UPDATE ports SET norm_host = LOWER(TRIM(host)) WHERE norm_host IS NULL`); err != nil {
+	if err := backfillTableNormalizedHosts(
+		`SELECT id, host FROM ports WHERE norm_host IS NULL AND id > ? ORDER BY id LIMIT ?`,
+		`UPDATE ports SET norm_host = ? WHERE id = ?`,
+	); err != nil {
 		return err
 	}
-	if _, err := DB.Exec(`UPDATE endpoints SET norm_host = LOWER(TRIM(IFNULL(host, ''))) WHERE norm_host IS NULL`); err != nil {
+	if err := backfillTableNormalizedHosts(
+		`SELECT id, IFNULL(host, '') FROM endpoints WHERE norm_host IS NULL AND id > ? ORDER BY id LIMIT ?`,
+		`UPDATE endpoints SET norm_host = ? WHERE id = ?`,
+	); err != nil {
 		return err
 	}
-	return backfillVulnNormalizedHosts()
+	return backfillTableNormalizedHosts(
+		`SELECT id, host FROM vulnerabilities WHERE norm_host IS NULL AND id > ? ORDER BY id LIMIT ?`,
+		`UPDATE vulnerabilities SET norm_host = ? WHERE id = ?`,
+	)
 }
 
-type vulnIDHost struct {
+type idHost struct {
 	id   int64
 	host string
 }
 
-func backfillVulnNormalizedHosts() error {
+func backfillTableNormalizedHosts(selectSQL, updateSQL string) error {
 	const chunkSize = 2000
 	var lastID int64
 	for {
-		rows, err := DB.Query(`SELECT id, host FROM vulnerabilities WHERE norm_host IS NULL AND id > ? ORDER BY id LIMIT ?`, lastID, chunkSize)
+		rows, err := DB.Query(selectSQL, lastID, chunkSize)
 		if err != nil {
 			return err
 		}
-		var batch []vulnIDHost
+		var batch []idHost
 		for rows.Next() {
-			var ih vulnIDHost
+			var ih idHost
 			if err := rows.Scan(&ih.id, &ih.host); err != nil {
 				_ = rows.Close()
 				return err
@@ -395,7 +407,7 @@ func backfillVulnNormalizedHosts() error {
 		if len(batch) == 0 {
 			break
 		}
-		if err := applyVulnNormHostBatch(batch); err != nil {
+		if err := applyNormHostBatch(batch, updateSQL); err != nil {
 			return err
 		}
 		if len(batch) < chunkSize {
@@ -405,14 +417,14 @@ func backfillVulnNormalizedHosts() error {
 	return nil
 }
 
-func applyVulnNormHostBatch(batch []vulnIDHost) error {
+func applyNormHostBatch(batch []idHost, updateSQL string) error {
 	tx, err := DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`UPDATE vulnerabilities SET norm_host = ? WHERE id = ?`)
+	stmt, err := tx.Prepare(updateSQL)
 	if err != nil {
 		return err
 	}

@@ -1,9 +1,9 @@
 ---
-name: chaathan-code-review
-description: Use when reviewing changes in the Chaathan repository. Focuses on behavioral regressions, cross-layer propagation bugs, and orchestration-specific risks.
+name: argus-code-review
+description: Use when reviewing changes in the Argus repository. Focuses on behavioral regressions, cross-layer propagation bugs, and orchestration-specific risks.
 ---
 
-# Chaathan Code Review
+# Argus Code Review
 
 ## When to use
 

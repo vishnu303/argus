@@ -9,13 +9,14 @@ package ingest
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/utils"
 )
 
 // exportManifest describes each exported file for the SUMMARY.txt listing.
@@ -35,175 +36,231 @@ var exportManifest = []struct{ File, Desc string }{
 	{utils.FileDalfoxXSS, "Dalfox XSS scan structured JSONL output"},
 }
 
-// writeAndSync writes all lines to the given file, flushes the buffer, and runs Sync()
-func writeAndSync(filePath string, lines []string) error {
+// exportFileWriter wraps buffered line writing with explicit flush, sync, and close.
+type exportFileWriter struct {
+	f      *os.File
+	w      *bufio.Writer
+	closed bool
+}
+
+func openExportWriter(filePath string) (*exportFileWriter, error) {
 	f, err := os.Create(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return &exportFileWriter{f: f, w: bufio.NewWriter(f)}, nil
+}
+
+func (ew *exportFileWriter) writeLine(line string) error {
+	if _, err := ew.w.WriteString(line + "\n"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (ew *exportFileWriter) close() error {
+	if ew.closed {
+		return nil
+	}
+	ew.closed = true
+	if err := ew.w.Flush(); err != nil {
+		_ = ew.f.Close()
+		return err
+	}
+	_ = ew.f.Sync()
+	return ew.f.Close()
+}
+
+func (ew *exportFileWriter) abort() {
+	if !ew.closed {
+		ew.closed = true
+		_ = ew.f.Close()
+	}
+}
+
+func writeAndSync(filePath string, lines []string) error {
+	ew, err := openExportWriter(filePath)
 	if err != nil {
 		return err
 	}
-
-	w := bufio.NewWriter(f)
 	for _, line := range lines {
-		if _, err := w.WriteString(line + "\n"); err != nil {
-			_ = f.Close()
+		if err := ew.writeLine(line); err != nil {
+			ew.abort()
 			return err
 		}
 	}
-	if err := w.Flush(); err != nil {
-		_ = f.Close()
-		return err
-	}
-
-	// f.Sync() is best-effort, ignore EINVAL on pipes/devices
-	_ = f.Sync()
-	return f.Close()
+	return ew.close()
 }
 
-// ExportResults exports all scan results to text files in the result directory
+// ExportResults exports all scan results to text files in the result directory.
 func ExportResults(scanID int64, resultDir string) error {
+	return ExportResultsContext(context.Background(), scanID, resultDir)
+}
+
+// ExportResultsContext exports all scan results to text files using ctx.
+func ExportResultsContext(ctx context.Context, scanID int64, resultDir string) error {
 	if err := os.MkdirAll(resultDir, 0755); err != nil {
 		return err
 	}
 
-	// Export subdomains
-	if err := ExportSubdomains(scanID, resultDir); err != nil {
+	if err := exportSubdomainsCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export subdomains: %w", err)
 	}
-
-	// Export live subdomains
-	if err := ExportLiveSubdomains(scanID, resultDir); err != nil {
+	if err := exportLiveSubdomainsCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export live subdomains: %w", err)
 	}
-
-	// Export ports
-	if err := ExportPorts(scanID, resultDir); err != nil {
+	if err := exportPortsCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export ports: %w", err)
 	}
-
-	// Export URLs
-	if err := ExportURLs(scanID, resultDir); err != nil {
+	if err := exportURLsCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export urls: %w", err)
 	}
-
-	// Export vulnerabilities
-	if err := ExportVulnerabilities(scanID, resultDir); err != nil {
+	if err := exportVulnerabilitiesCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export vulns: %w", err)
 	}
-
-	// Export endpoints
-	if err := ExportEndpoints(scanID, resultDir); err != nil {
+	if err := exportEndpointsCtx(ctx, scanID, resultDir); err != nil {
 		return fmt.Errorf("export endpoints: %w", err)
 	}
 
 	return nil
 }
 
-// ExportSubdomains exports all subdomains to a text file
+// ExportSubdomains exports all subdomains to a text file.
 func ExportSubdomains(scanID int64, resultDir string) error {
-	subs, err := database.GetSubdomains(scanID)
+	return exportSubdomainsCtx(context.Background(), scanID, resultDir)
+}
+
+func exportSubdomainsCtx(ctx context.Context, scanID int64, resultDir string) error {
+	ew, err := openExportWriter(filepath.Join(resultDir, utils.FileFinalSubdomains))
 	if err != nil {
 		return err
 	}
+	defer ew.abort()
 
-	path := filepath.Join(resultDir, utils.FileFinalSubdomains)
-	var lines []string
-	for _, s := range subs {
-		lines = append(lines, s.Domain)
+	if err := database.StreamSubdomains(ctx, scanID, database.PageQueryOptions{}, func(s database.Subdomain) error {
+		return ew.writeLine(s.Domain)
+	}); err != nil {
+		return err
 	}
-	return writeAndSync(path, lines)
+	return ew.close()
 }
 
 // ExportLiveSubdomains exports only live subdomains.
 // Format: "domain,ip" when IP is known, otherwise just "domain".
 func ExportLiveSubdomains(scanID int64, resultDir string) error {
-	subs, err := database.GetLiveSubdomains(scanID)
+	return exportLiveSubdomainsCtx(context.Background(), scanID, resultDir)
+}
+
+func exportLiveSubdomainsCtx(ctx context.Context, scanID int64, resultDir string) error {
+	ew, err := openExportWriter(filepath.Join(resultDir, utils.FileLiveSubdomains))
 	if err != nil {
 		return err
 	}
+	defer ew.abort()
 
-	path := filepath.Join(resultDir, utils.FileLiveSubdomains)
-	var lines []string
-	for _, s := range subs {
+	if err := database.StreamSubdomains(ctx, scanID, database.PageQueryOptions{LiveOnly: true}, func(s database.Subdomain) error {
 		if s.IPAddress != "" {
-			lines = append(lines, fmt.Sprintf("%s,%s", s.Domain, s.IPAddress))
-		} else {
-			lines = append(lines, s.Domain)
+			return ew.writeLine(fmt.Sprintf("%s,%s", s.Domain, s.IPAddress))
 		}
+		return ew.writeLine(s.Domain)
+	}); err != nil {
+		return err
 	}
-	return writeAndSync(path, lines)
+	return ew.close()
 }
 
 // ExportPorts exports open ports.
 // Format: "host:port (protocol/service)" — one file with full detail.
 func ExportPorts(scanID int64, resultDir string) error {
-	ports, err := database.GetPorts(scanID)
+	return exportPortsCtx(context.Background(), scanID, resultDir)
+}
+
+func exportPortsCtx(ctx context.Context, scanID int64, resultDir string) error {
+	ew, err := openExportWriter(filepath.Join(resultDir, utils.FileOpenPorts))
 	if err != nil {
 		return err
 	}
+	defer ew.abort()
 
-	path := filepath.Join(resultDir, utils.FileOpenPorts)
-	var lines []string
-	for _, p := range ports {
+	if err := database.StreamPorts(ctx, scanID, database.PageQueryOptions{}, func(p database.Port) error {
 		service := p.Service
 		if service == "" {
 			service = "unknown"
 		}
-		lines = append(lines, fmt.Sprintf("%s:%d (%s/%s)", p.Host, p.Port, p.Protocol, service))
+		return ew.writeLine(fmt.Sprintf("%s:%d (%s/%s)", p.Host, p.Port, p.Protocol, service))
+	}); err != nil {
+		return err
 	}
-	return writeAndSync(path, lines)
+	return ew.close()
 }
 
 // ExportURLs exports discovered URLs.
 // all_urls.txt — all URLs with inline status code.
 // urls_200.txt  — 200 OK URLs only.
 func ExportURLs(scanID int64, resultDir string) error {
-	urls, err := database.GetURLs(scanID)
+	return exportURLsCtx(context.Background(), scanID, resultDir)
+}
+
+func exportURLsCtx(ctx context.Context, scanID int64, resultDir string) error {
+	allW, err := openExportWriter(filepath.Join(resultDir, utils.FileAllURLs))
 	if err != nil {
 		return err
 	}
+	defer allW.abort()
 
-	// All URLs with status
-	path := filepath.Join(resultDir, utils.FileAllURLs)
-	var lines []string
-	for _, u := range urls {
-		if u.StatusCode > 0 {
-			lines = append(lines, fmt.Sprintf("[%d] %s", u.StatusCode, u.URL))
-		} else {
-			lines = append(lines, u.URL)
-		}
-	}
-	if err := writeAndSync(path, lines); err != nil {
+	okW, err := openExportWriter(filepath.Join(resultDir, utils.FileURLs200))
+	if err != nil {
 		return err
 	}
+	defer okW.abort()
 
-	// 200 OK URLs only
-	path200 := filepath.Join(resultDir, utils.FileURLs200)
-	var lines200 []string
-	for _, u := range urls {
-		if u.StatusCode == 200 {
-			lines200 = append(lines200, u.URL)
+	if err := database.StreamURLs(ctx, scanID, database.PageQueryOptions{}, func(u database.URL) error {
+		if u.StatusCode > 0 {
+			if err := allW.writeLine(fmt.Sprintf("[%d] %s", u.StatusCode, u.URL)); err != nil {
+				return err
+			}
+			if u.StatusCode == 200 {
+				return okW.writeLine(u.URL)
+			}
+			return nil
 		}
+		return allW.writeLine(u.URL)
+	}); err != nil {
+		return err
 	}
-	return writeAndSync(path200, lines200)
+	if err := allW.close(); err != nil {
+		return err
+	}
+	return okW.close()
 }
 
 // ExportVulnerabilities exports vulnerabilities.
 // vulnerabilities.txt              — all vulns in detailed block format.
 // vulnerabilities_critical_high.txt — critical/high only, compact format.
 func ExportVulnerabilities(scanID int64, resultDir string) error {
-	vulns, err := database.GetVulnerabilities(scanID)
+	return exportVulnerabilitiesCtx(context.Background(), scanID, resultDir)
+}
+
+func exportVulnerabilitiesCtx(ctx context.Context, scanID int64, resultDir string) error {
+	allW, err := openExportWriter(filepath.Join(resultDir, utils.FileVulnerabilities))
 	if err != nil {
 		return err
 	}
+	defer allW.abort()
 
-	// All vulns — detailed blocks
-	path := filepath.Join(resultDir, utils.FileVulnerabilities)
-	var lines []string
-	for _, v := range vulns {
-		lines = append(lines, "================================================================================")
-		lines = append(lines, fmt.Sprintf("[%s] %s", strings.ToUpper(v.Severity), v.Name))
-		lines = append(lines, "================================================================================")
-		lines = append(lines, fmt.Sprintf("Host:     %s", v.Host))
+	critW, err := openExportWriter(filepath.Join(resultDir, utils.FileVulnCriticalHigh))
+	if err != nil {
+		return err
+	}
+	defer critW.abort()
+
+	if err := database.StreamVulnerabilities(ctx, scanID, database.PageQueryOptions{}, func(v database.Vulnerability) error {
+		lines := []string{
+			"================================================================================",
+			fmt.Sprintf("[%s] %s", strings.ToUpper(v.Severity), v.Name),
+			"================================================================================",
+			fmt.Sprintf("Host:     %s", v.Host),
+		}
 		if v.URL != "" {
 			lines = append(lines, fmt.Sprintf("URL:      %s", v.URL))
 		}
@@ -217,69 +274,81 @@ func ExportVulnerabilities(scanID int64, resultDir string) error {
 			lines = append(lines, fmt.Sprintf("Evidence:\n%s", v.Evidence))
 		}
 		lines = append(lines, "")
-	}
-	if err := writeAndSync(path, lines); err != nil {
+		for _, line := range lines {
+			if err := allW.writeLine(line); err != nil {
+				return err
+			}
+		}
+
+		if strings.EqualFold(v.Severity, "critical") || strings.EqualFold(v.Severity, "high") {
+			if err := critW.writeLine(fmt.Sprintf("[%s] %s", strings.ToUpper(v.Severity), v.Name)); err != nil {
+				return err
+			}
+			if err := critW.writeLine(fmt.Sprintf("  Host: %s", v.Host)); err != nil {
+				return err
+			}
+			if v.URL != "" {
+				if err := critW.writeLine(fmt.Sprintf("  URL:  %s", v.URL)); err != nil {
+					return err
+				}
+			}
+			if err := critW.writeLine(""); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-
-	// Critical and High only — compact
-	pathCritical := filepath.Join(resultDir, utils.FileVulnCriticalHigh)
-	var linesCritical []string
-	for _, v := range vulns {
-		// Perform case-insensitive check by matching lowercased severity values
-		if strings.EqualFold(v.Severity, "critical") || strings.EqualFold(v.Severity, "high") {
-			linesCritical = append(linesCritical, fmt.Sprintf("[%s] %s", strings.ToUpper(v.Severity), v.Name))
-			linesCritical = append(linesCritical, fmt.Sprintf("  Host: %s", v.Host))
-			if v.URL != "" {
-				linesCritical = append(linesCritical, fmt.Sprintf("  URL:  %s", v.URL))
-			}
-			linesCritical = append(linesCritical, "")
-		}
+	if err := allW.close(); err != nil {
+		return err
 	}
-	return writeAndSync(pathCritical, linesCritical)
+	return critW.close()
 }
 
 // ExportEndpoints exports API endpoints.
 // endpoints.txt             — all endpoints with method inline.
 // endpoints_interesting.txt — filtered to API, admin, auth, etc.
 func ExportEndpoints(scanID int64, resultDir string) error {
-	endpoints, err := database.GetEndpoints(scanID)
+	return exportEndpointsCtx(context.Background(), scanID, resultDir)
+}
+
+func exportEndpointsCtx(ctx context.Context, scanID int64, resultDir string) error {
+	allW, err := openExportWriter(filepath.Join(resultDir, utils.FileEndpoints))
 	if err != nil {
 		return err
 	}
+	defer allW.abort()
 
-	// All endpoints with method
-	path := filepath.Join(resultDir, utils.FileEndpoints)
-	var lines []string
-	for _, e := range endpoints {
-		if e.Method != "" {
-			lines = append(lines, fmt.Sprintf("%s %s", e.Method, e.URL))
-		} else {
-			lines = append(lines, e.URL)
-		}
-	}
-	if err := writeAndSync(path, lines); err != nil {
+	intW, err := openExportWriter(filepath.Join(resultDir, utils.FileEndpointsInteresting))
+	if err != nil {
 		return err
 	}
+	defer intW.abort()
 
-	// Interesting endpoints (API, admin, etc.) using shared utils patterns
-	pathInteresting := filepath.Join(resultDir, utils.FileEndpointsInteresting)
 	patterns := utils.InterestingEndpointsPatterns()
-	var linesInteresting []string
-	for _, e := range endpoints {
+	if err := database.StreamEndpoints(ctx, scanID, database.PageQueryOptions{}, func(e database.Endpoint) error {
+		line := e.URL
+		if e.Method != "" {
+			line = fmt.Sprintf("%s %s", e.Method, e.URL)
+		}
+		if err := allW.writeLine(line); err != nil {
+			return err
+		}
 		urlLower := strings.ToLower(e.URL)
 		for _, pattern := range patterns {
 			if strings.Contains(urlLower, pattern) {
-				if e.Method != "" {
-					linesInteresting = append(linesInteresting, fmt.Sprintf("%s %s", e.Method, e.URL))
-				} else {
-					linesInteresting = append(linesInteresting, e.URL)
-				}
-				break
+				return intW.writeLine(line)
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	return writeAndSync(pathInteresting, linesInteresting)
+	if err := allW.close(); err != nil {
+		return err
+	}
+	return intW.close()
 }
 
 // ExportSummary creates a summary text file
@@ -293,7 +362,7 @@ func ExportSummary(scanID int64, resultDir string, target string) error {
 	var lines []string
 
 	lines = append(lines, "================================================================================")
-	lines = append(lines, "                        CHAATHAN SCAN SUMMARY")
+	lines = append(lines, "                         ARGUS SCAN SUMMARY")
 	lines = append(lines, "================================================================================")
 	lines = append(lines, fmt.Sprintf("\nTarget: %s", target))
 	lines = append(lines, fmt.Sprintf("Scan ID: %d\n", scanID))
@@ -337,7 +406,7 @@ func ExportSummary(scanID int64, resultDir string, target string) error {
 	lines = append(lines, "Raw tool outputs are in intermediate_files/ (subfinder, gau, httpx, etc.)")
 
 	lines = append(lines, "\n================================================================================")
-	lines = append(lines, "Generated by Chaathan - https://github.com/vishnu303/chaathan")
+	lines = append(lines, "Generated by Argus - https://github.com/vishnu303/argus")
 	lines = append(lines, "================================================================================")
 
 	return writeAndSync(path, lines)

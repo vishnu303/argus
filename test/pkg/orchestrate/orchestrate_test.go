@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/orchestrate"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/orchestrate"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 func TestNewInfra(t *testing.T) {
@@ -35,6 +36,18 @@ func TestNewInfra(t *testing.T) {
 	}
 	if infraVal.Notifier == nil {
 		t.Error("expected non-nil notifier since notification was enabled")
+	}
+
+	// Zero MaxRetries must be honored rather than falling back to 1.
+	cfgZero := config.DefaultConfig()
+	cfgZero.General.MaxRetries = 0
+	infraZero := orchestrate.NewInfra("native", false, cfgZero)
+	nr, ok := infraZero.Runner.(*runner.NativeRunner)
+	if !ok {
+		t.Fatalf("expected *runner.NativeRunner, got %T", infraZero.Runner)
+	}
+	if nr.MaxRetries != 0 {
+		t.Errorf("expected MaxRetries=0 honored, got %d", nr.MaxRetries)
 	}
 }
 

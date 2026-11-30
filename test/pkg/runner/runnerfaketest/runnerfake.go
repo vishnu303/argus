@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/vishnu303/chaathan/pkg/runner"
+	"github.com/vishnu303/argus/pkg/runner"
 )
 
 // DummyRunner is a mock runner for testing.

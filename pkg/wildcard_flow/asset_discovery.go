@@ -15,10 +15,10 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/vishnu303/chaathan/pkg/flowkit"
-	"github.com/vishnu303/chaathan/pkg/ingest"
-	"github.com/vishnu303/chaathan/pkg/logger"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/flowkit"
+	"github.com/vishnu303/argus/pkg/ingest"
+	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -116,7 +116,11 @@ func stepPassiveEnum(c *Ctx) flowkit.StepResult {
 	assetfinderCount, _ := utils.CountFileLines(c.F.AssetfinderOut)
 	sublist3rCount, _ := utils.CountFileLines(c.F.Sublist3rOut)
 
-	if passiveSkipped || subfinderOK || assetfinderOK || sublist3rOK || subfinderCount > 0 || assetfinderCount > 0 || sublist3rCount > 0 {
+	resultMu.Lock()
+	anyOK := subfinderOK || assetfinderOK || sublist3rOK
+	resultMu.Unlock()
+
+	if passiveSkipped || anyOK || subfinderCount > 0 || assetfinderCount > 0 || sublist3rCount > 0 {
 		c.markStepCompleteIfNoFailure("passive_enum")
 	} else {
 		c.markStepFailedSafe("passive_enum", fmt.Errorf("all passive enumeration tools failed"))
@@ -136,7 +140,7 @@ func stepActiveEnum(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipAmass {
-		logger.StepHeader("Step 3: Skipping Amass (--skip-amass)")
+		logger.Skip("Skipping Amass (--skip-amass)")
 		logger.FileDebug("amass skipped via --skip-amass flag")
 		c.markStepCompleteSafe("active_enum")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -185,7 +189,7 @@ func stepGitHubRecon(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.GitHubToken == "" {
-		logger.StepHeader("Step 4: Skipping GitHub Recon (set api_keys.github or --github-token)")
+		logger.Skip("Skipping GitHub Recon (set api_keys.github or --github-token)")
 		logger.Warning("Set api_keys.github in config.yaml or pass --github-token flag for GitHub recon")
 		logger.FileDebug("github_recon skipped: no token provided")
 		c.markStepCompleteIfNoFailure("github_recon")
@@ -235,7 +239,7 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.SkipUncover {
-		logger.StepHeader("Step 5: Skipping Uncover (--skip-uncover)")
+		logger.Skip("Skipping Uncover (--skip-uncover)")
 		c.markStepCompleteSafe("search_engine_recon")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
@@ -257,7 +261,13 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 	}
 
 	if c.ScanID > 0 {
-		subs, ports, _ := ingest.ParseUncoverOutput(c.ScanID, c.F.UncoverOut, c.Domain)
+		scopedUncover, cleanupUncover, fErr := c.filterUncoverFileToScope(c.F.UncoverOut)
+		if fErr != nil {
+			scopedUncover = c.F.UncoverOut
+			cleanupUncover = func() {}
+		}
+		subs, ports, _ := ingest.ParseUncoverOutput(c.ScanID, scopedUncover, c.Domain)
+		cleanupUncover()
 		label := ""
 		if uncoverSkipped {
 			label = " (partial)"
@@ -266,7 +276,7 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 	}
 
 	// Extract hostnames into a plain-text file so DNS consolidation can merge them
-	if n := extractUncoverHosts(c.F.UncoverOut, c.F.UncoverHostsOut, c.Domain); n > 0 {
+	if n := extractUncoverHosts(c.F.UncoverOut, c.F.UncoverHostsOut, c.Domain, c); n > 0 {
 		logger.ToolDone("Uncover")
 	}
 

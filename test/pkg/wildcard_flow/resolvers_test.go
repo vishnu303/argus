@@ -6,13 +6,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/wildcard_flow"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/utils"
 )
 
 func TestSetupResolvers_DefaultCreation(t *testing.T) {
 	// Create temporary directory for testing
-	tempResult, err := os.MkdirTemp("", "chaathan-result-*")
+	tempResult, err := os.MkdirTemp("", "argus-result-*")
 	if err != nil {
 		t.Fatalf("Failed to create temp result: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestSetupResolvers_DefaultCreation(t *testing.T) {
 }
 
 func TestSetupResolvers_CustomProvided(t *testing.T) {
-	tempResult, err := os.MkdirTemp("", "chaathan-result-*")
+	tempResult, err := os.MkdirTemp("", "argus-result-*")
 	if err != nil {
 		t.Fatalf("Failed to create temp result: %v", err)
 	}

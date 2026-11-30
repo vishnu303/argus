@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/utils"
 )
 
 // RunFfufArgsTestHelper exports buildFfufArgs for testing.

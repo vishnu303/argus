@@ -1,13 +1,15 @@
 package tui_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/vishnu303/chaathan/pkg/database"
-	"github.com/vishnu303/chaathan/pkg/scan"
-	"github.com/vishnu303/chaathan/pkg/tui"
+	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
+	"github.com/vishnu303/argus/pkg/scan"
+	"github.com/vishnu303/argus/pkg/tui"
 )
 
 func TestTruncateTextMultibyte(t *testing.T) {
@@ -51,7 +53,7 @@ func TestPickStepsByType(t *testing.T) {
 }
 
 func TestGetTopTechnologiesAggregation(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "chaathan_dashboard_test_*")
+	tempDir, err := os.MkdirTemp("", "argus_dashboard_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
@@ -108,5 +110,55 @@ func TestGetTopTechnologiesAggregation(t *testing.T) {
 		if topTechs[i] != expected {
 			t.Errorf("at index %d: expected %q, got %q", i, expected, topTechs[i])
 		}
+	}
+}
+
+func TestPhase5_DashboardDeleteModalCleanupAndErrorDismissal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	paths.ResetForTest()
+	defer paths.ResetForTest()
+	if err := paths.Init(); err != nil {
+		t.Fatalf("paths.Init: %v", err)
+	}
+	if err := database.Initialize(paths.DatabasePath()); err != nil {
+		t.Fatalf("database.Initialize: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	sc, err := database.CreateScan("example.com", "wildcard", t.TempDir(), `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(paths.StateDir(), fmt.Sprintf("scan_%d.json", sc.ID))
+	if err := os.MkdirAll(filepath.Dir(stateFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, []byte(`{"scan_id":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stateFile); err != nil {
+		t.Fatalf("expected state file %s to exist: %v", stateFile, err)
+	}
+
+	// 1. Successful delete removes both DB record and JSON state file, and dismisses modal.
+	hasConfirm, hasError := tui.RunDashboardDeleteConfirmForTest(*sc)
+	if hasConfirm || hasError {
+		t.Errorf("expected both modals absent on success, got hasConfirm=%v hasError=%v", hasConfirm, hasError)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Errorf("expected state file %s removed on dashboard delete, err=%v", stateFile, err)
+	}
+
+	// 2. DB failure dismisses delete_confirm before displaying delete_error.
+	oldDB := database.DB
+	database.DB = nil
+	defer func() { database.DB = oldDB }()
+	hasConfirm, hasError = tui.RunDashboardDeleteConfirmForTest(*sc)
+	if hasConfirm {
+		t.Errorf("expected delete_confirm dismissed on DB error")
+	}
+	if !hasError {
+		t.Errorf("expected delete_error modal displayed on DB error")
 	}
 }

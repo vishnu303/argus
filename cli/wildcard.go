@@ -6,11 +6,13 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 
-	"github.com/vishnu303/chaathan/pkg/logger"
-	wf "github.com/vishnu303/chaathan/pkg/wildcard_flow"
-	"github.com/vishnu303/chaathan/utils"
+	"github.com/vishnu303/argus/pkg/logger"
+	wf "github.com/vishnu303/argus/pkg/wildcard_flow"
+	"github.com/vishnu303/argus/utils"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -55,7 +57,7 @@ var wildcardCmd = &cobra.Command{
 	Aliases: []string{"scan"},
 	Short:   "Run the Wildcard Reconnaissance Workflow",
 	Long: `
-Runs a comprehensive 22-step recon & vulnerability scanning workflow
+Runs a comprehensive 21-step recon & vulnerability scanning workflow
 organised into 6 clean phases:
 
   PHASE 0 — PROXY SETUP (Step 1)
@@ -77,8 +79,8 @@ organised into 6 clean phases:
   PHASE 3 — CONTENT DISCOVERY (Steps 11–16)
   11. Historical URL Discovery (Waybackurls, GAU) [Parallel]
   12. Web Crawling (Katana, GoSpider) [Parallel, --skip-crawl]
-  13. JavaScript Deep Analysis (jsluice + secrets)
-  14. Directory Fuzzing (ffuf) [Requires --wordlist]
+  13. Directory Fuzzing (ffuf) [Requires --wordlist]
+  14. JavaScript Deep Analysis (jsluice + secrets)
   15. HTTP Parameter Discovery (x8) [Optional, --skip-x8]
   16. URL Consolidation & Live Check (httpx)
 
@@ -119,13 +121,43 @@ func init() {
 	wildcardCmd.Flags().BoolVar(&generateReport, "report", true, "Generate report after scan")
 	wildcardCmd.Flags().StringVar(&proxyURL, "proxy", "", "Proxy URL for target-facing tools (e.g., socks5://127.0.0.1:9050)")
 	wildcardCmd.Flags().IntVar(&rateLimitRPS, "rate-limit", 0, "Global rate limit (requests/sec) for all tools (0 = per-tool defaults)")
-	wildcardCmd.Flags().BoolVar(&saveLog, "log", false, "Save scan output to ~/.chaathan/logs/ (plain text, ANSI stripped)")
+	wildcardCmd.Flags().BoolVar(&saveLog, "log", false, "Save scan output to ~/.argus/logs/ (plain text, ANSI stripped)")
 	wildcardCmd.Flags().StringVar(&customCookie, "cookie", "", "Custom session cookie string (e.g. 'auth=123; PHPSESSID=abc')")
-	wildcardCmd.Flags().StringSliceVarP(&customHeaders, "header", "H", nil, "Custom request header (can be repeated, e.g. -H 'Authorization: Bearer token')")
+	wildcardCmd.Flags().StringArrayVarP(&customHeaders, "header", "H", nil, "Custom request header (can be repeated, e.g. -H 'Authorization: Bearer token')")
 	wildcardCmd.Flags().StringVar(&customToken, "token", "", "Bearer token shorthand (injects 'Authorization: Bearer <token>')")
 	wildcardCmd.Flags().BoolVar(&autoProxy, "auto-proxy", false, "Auto-scrape free proxies, validate against target, and rotate IPs during scan")
+	wildcardCmd.PostRun = func(cmd *cobra.Command, args []string) { resetWildcardFlags() }
 	_ = wildcardCmd.MarkFlagRequired("domain")
 	rootCmd.AddCommand(wildcardCmd)
+}
+
+func resetWildcardFlags() {
+	targetDomain = ""
+	skipAmass = false
+	skipNuclei = false
+	skipNaabu = false
+	skipCrawl = false
+	skipTakeovers = false
+	skipDalfox = false
+	skipUncover = false
+	skipTlsx = false
+	skipX8 = false
+	skipShuffleDNS = false
+	skipFingerprint = false
+	skipJS = false
+	wordlistPath = ""
+	dnsWordlistPath = ""
+	resolversPath = ""
+	githubToken = ""
+	resumeScanID = 0
+	generateReport = true
+	proxyURL = ""
+	rateLimitRPS = 0
+	saveLog = false
+	customCookie = ""
+	customHeaders = nil
+	customToken = ""
+	autoProxy = false
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -133,15 +165,15 @@ func init() {
 // ─────────────────────────────────────────────────────────────
 
 func runWildcard(cmd *cobra.Command, args []string) {
+	targetDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(targetDomain), "."))
 	// Validate the target domain before doing anything
 	if err := utils.ValidateDomain(targetDomain); err != nil {
 		logger.Error("Invalid target: %v", err)
 		return
 	}
 
-	// Resolve GitHub token: --github-token flag takes priority,
-	// then the API key set in the chaathan config file.
-	// The OS GITHUB_TOKEN env var is intentionally not read here.
+	// Resolve GitHub token: --github-token flag > config api_keys.github >
+	// GITHUB_TOKEN environment variable (via Cfg.GetAPIKey).
 	token := githubToken
 	if token == "" && Cfg != nil {
 		if t := Cfg.GetAPIKey("github"); t != "" {
@@ -149,11 +181,15 @@ func runWildcard(cmd *cobra.Command, args []string) {
 		}
 	}
 
-	// Create result directory (reuses root.go helper)
-	resultDir, err := CreateOutputDir(targetDomain)
-	if err != nil {
-		logger.Error("Error creating output dir: %v", err)
-		return
+	// Create result directory only for fresh scans (resumed scans adopt state ResultDir).
+	var resultDir string
+	if resumeScanID == 0 {
+		var err error
+		resultDir, err = CreateOutputDir(targetDomain)
+		if err != nil {
+			logger.Error("Error creating output dir: %v", err)
+			return
+		}
 	}
 
 	// Forward Ctrl+C / 's'-key to wildcard_flow.Run() which owns signal
@@ -171,6 +207,17 @@ func runWildcard(cmd *cobra.Command, args []string) {
 		wl = wordlistPath
 		dnsWl = dnsWordlistPath
 		resolvers = resolversPath
+	}
+
+	explicitFlags := make(map[string]bool)
+	for _, name := range []string{
+		"skip-amass", "skip-nuclei", "skip-naabu", "skip-crawl",
+		"skip-takeovers", "skip-dalfox", "skip-uncover", "skip-tlsx",
+		"skip-x8", "skip-shuffledns", "skip-fingerprint", "skip-js",
+		"wordlist", "dns-wordlist", "resolvers", "report", "log",
+		"proxy", "rate-limit", "auto-proxy",
+	} {
+		explicitFlags[name] = cmd.Flags().Changed(name)
 	}
 
 	// Build configuration and delegate to the wildcard_flow package
@@ -203,6 +250,7 @@ func runWildcard(cmd *cobra.Command, args []string) {
 		CustomHeaders:   customHeaders,
 		CustomToken:     customToken,
 		AutoProxy:       autoProxy,
+		ExplicitFlags:   explicitFlags,
 	}
 
 	if err := wf.Run(cfg); err != nil {

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vishnu303/chaathan/pkg/config"
-	"github.com/vishnu303/chaathan/pkg/notify"
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/notify"
 )
 
 func TestEscapeMarkdown(t *testing.T) {
@@ -268,4 +268,161 @@ func TestSendScanCompleteWebhook(t *testing.T) {
 	if int64(scanMap["scan_id"].(float64)) != 42 {
 		t.Errorf("expected scan_id 42, got %v", scanMap["scan_id"])
 	}
+}
+
+func TestSanitizeErrorSecrets_RedactsBotTokenAndCredentials(t *testing.T) {
+	raw := `Post "https://api.telegram.org/bot123456:AAH-SecretToken/sendMessage" via https://user:secretpass@proxy.local:8080 with key sec_xyz`
+	sanitized := notify.SanitizeErrorSecretsForTest(raw, "sec_xyz")
+
+	for _, secret := range []string{"123456:AAH-SecretToken", "secretpass", "sec_xyz"} {
+		if strings.Contains(sanitized, secret) {
+			t.Errorf("expected secret %q to be stripped from %q", secret, sanitized)
+		}
+	}
+	if !strings.Contains(sanitized, "/bot***/") {
+		t.Errorf("expected /bot***/ in %q", sanitized)
+	}
+}
+
+func TestPhase5_NotifyGuardsLimitsAndRedaction(t *testing.T) {
+	// 1. Nil receiver and nil Config must not panic.
+	var nilNotifier *notify.Notifier
+	if nilNotifier.ShouldNotify("critical") {
+		t.Error("expected nil notifier ShouldNotify to return false")
+	}
+	if err := nilNotifier.SendFinding(notify.Finding{Severity: "critical"}); err != nil {
+		t.Errorf("nil notifier SendFinding err = %v", err)
+	}
+	if err := nilNotifier.SendScanComplete(notify.ScanComplete{Target: "example.com"}); err != nil {
+		t.Errorf("nil notifier SendScanComplete err = %v", err)
+	}
+	if err := nilNotifier.SendStepComplete(notify.StepComplete{Target: "example.com"}); err != nil {
+		t.Errorf("nil notifier SendStepComplete err = %v", err)
+	}
+
+	emptyCfgNotifier := notify.New(nil)
+	if emptyCfgNotifier.ShouldNotify("critical") {
+		t.Error("expected nil-cfg notifier ShouldNotify to return false")
+	}
+	if err := emptyCfgNotifier.SendScanComplete(notify.ScanComplete{Target: "example.com"}); err != nil {
+		t.Errorf("nil-cfg SendScanComplete err = %v", err)
+	}
+
+	// 2. Discord omits embed["url"] for non-HTTP URLs and truncates oversized fields/aggregate <= 6000.
+	var discordPayload map[string]any
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&discordPayload)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer discordSrv.Close()
+
+	dn := notify.New(&config.NotificationConfig{
+		Enabled:        true,
+		MinSeverity:    "info",
+		DiscordWebhook: discordSrv.URL,
+	})
+	dn.SetClient(discordSrv.Client())
+
+	err := dn.SendFinding(notify.Finding{
+		Target:      "example.com",
+		Type:        "takeover",
+		Name:        strings.Repeat("N", 400),
+		Severity:    "high",
+		Description: strings.Repeat("D", 5000),
+		URL:         "sub.example.com", // bare host (not http/https)
+		TemplateID:  strings.Repeat("T", 1500),
+	})
+	if err != nil {
+		t.Fatalf("SendFinding Discord failed: %v", err)
+	}
+	embed := discordPayload["embeds"].([]any)[0].(map[string]any)
+	if _, hasURL := embed["url"]; hasURL {
+		t.Errorf("expected embed.url omitted for non-HTTP finding.URL, got %v", embed["url"])
+	}
+	if got := len([]rune(embed["title"].(string))); got > 256 {
+		t.Errorf("discord embed title exceeded 256 runes: %d", got)
+	}
+	if got := len([]rune(embed["description"].(string))); got > 4096 {
+		t.Errorf("discord embed description exceeded 4096 runes: %d", got)
+	}
+	totalLen := len([]rune(embed["title"].(string))) + len([]rune(embed["description"].(string)))
+	if footer, ok := embed["footer"].(map[string]any); ok {
+		totalLen += len([]rune(footer["text"].(string)))
+	}
+	for _, rf := range embed["fields"].([]any) {
+		fm := rf.(map[string]any)
+		valLen := len([]rune(fm["value"].(string)))
+		if valLen > 1024 {
+			t.Errorf("discord field value exceeded 1024 runes: %d", valLen)
+		}
+		totalLen += len([]rune(fm["name"].(string))) + valLen
+	}
+	if totalLen > 6000 {
+		t.Errorf("discord aggregate embed exceeded 6000 chars: %d", totalLen)
+	}
+
+	// 3. Telegram caps text <= 4096 runes cleanly without trailing odd '\' and escapes severity.
+	var tgPayload map[string]any
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&tgPayload)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tgSrv.Close()
+
+	tgClient := tgSrv.Client()
+	origTransport := tgClient.Transport
+	tgClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u := *req.URL
+		u.Scheme = "http"
+		u.Host = strings.TrimPrefix(tgSrv.URL, "http://")
+		clone := req.Clone(req.Context())
+		clone.URL = &u
+		if origTransport != nil {
+			return origTransport.RoundTrip(clone)
+		}
+		return http.DefaultTransport.RoundTrip(clone)
+	})
+
+	tn := notify.New(&config.NotificationConfig{
+		Enabled:          true,
+		MinSeverity:      "info",
+		TelegramBotToken: "123:secret",
+		TelegramChatID:   "42",
+	})
+	tn.SetClient(tgClient)
+	if err := tn.SendFinding(notify.Finding{
+		Target:      "example.com",
+		Type:        "vuln",
+		Name:        "Long_Name",
+		Severity:    "high",
+		Description: strings.Repeat("a_", 3000),
+	}); err != nil {
+		t.Fatalf("SendFinding Telegram failed: %v", err)
+	}
+	tgText, _ := tgPayload["text"].(string)
+	if got := len([]rune(tgText)); got > 4096 {
+		t.Errorf("telegram text exceeded 4096 runes: %d", got)
+	}
+	if strings.HasSuffix(strings.TrimSuffix(tgText, "\\.\\.\\."), "\\") {
+		t.Errorf("telegram truncated text ended with dangling backslash")
+	}
+
+	// 4. Configured webhook secrets/URLs are redacted from PostJSON errors.
+	secNotifier := notify.New(&config.NotificationConfig{
+		Enabled:    true,
+		WebhookURL: "https://hooks.example.com/services/SECRET_TOKEN_XYZ",
+	})
+	err = secNotifier.PostJSON("http://127.0.0.1:1/services/SECRET_TOKEN_XYZ", map[string]string{"k": "v"})
+	if err == nil {
+		t.Fatal("expected dial error on invalid local port")
+	}
+	if strings.Contains(err.Error(), "SECRET_TOKEN_XYZ") {
+		t.Errorf("expected webhook secret redacted from PostJSON error, got %q", err.Error())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

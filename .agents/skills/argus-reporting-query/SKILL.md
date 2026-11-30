@@ -1,9 +1,9 @@
 ---
-name: chaathan-reporting-query
+name: argus-reporting-query
 description: Use when changing query commands, ROI ranking, report generation, export formatting, or the database-to-CLI/report presentation path.
 ---
 
-# Chaathan Reporting & Query
+# Argus Reporting & Query
 
 ## When to use
 
@@ -35,9 +35,9 @@ To ensure consistency across CLI outputs and report outputs, maintain a strict b
 
 ## Interactive TUI Query Console
 
-To allow manual findings exploration, the top-level command `chaathan query` launches a full-screen interactive TUI dashboard.
+To allow manual findings exploration, the top-level command `argus query` launches a full-screen interactive TUI dashboard.
 - **Rules:**
-  1. **Dual Execution Modes:** The parent command `chaathan query [scan_id] [--page-size N]` defaults to launching the interactive TUI dashboard (implemented across `pkg/tui/query_console.go`, `query_data.go`, `query_layout.go`, and `query_render.go`), while explicit subcommands (`subdomains`, `ports`, `vulns`, `urls`, `endpoints`, `roi`) accept an optional `[scan_id]` (defaulting to `database.GetLatestScanID()`), expose uniform SQL-backed flags (`--live`, `--grep`, `--limit`, `--offset`, `--raw`, `--json`, `-o`/`--output`), and stream output via `Stream*` + `streamJSONArray` for O(1) memory footprint.
+  1. **Dual Execution Modes:** The parent command `argus query [scan_id] [--page-size N]` defaults to launching the interactive TUI dashboard (implemented across `pkg/tui/query_console.go`, `query_data.go`, `query_layout.go`, and `query_render.go`), while explicit subcommands (`subdomains`, `ports`, `vulns`, `urls`, `endpoints`, `roi`) accept an optional `[scan_id]` (defaulting to `database.GetLatestScanID()`), expose uniform SQL-backed flags (`--live`, `--grep`, `--limit`, `--offset`, `--raw`, `--json`, `-o`/`--output`), and stream output via `Stream*` + `streamJSONArray` for O(1) memory footprint.
   2. **SQL-Backed Filter, Sort, Cursor Pagination & Async Queries:** All 6 TUI table views query via `pkg/database/query_pages.go` (`Query*PageWithOpts`) using indexed `norm_host` joins for `liveOnly`, index-only `GetTUIScanCounts` badge queries, lazy `temp._live_hosts` initialization, filtered `totalCount` caching, O(log N) keyset cursor pagination (`.`/`,`), deep page jumps (`g`, `G`, `<`, `>`, `:`), sort mode cycling (`o`/`O`), and async cancellable `QueryContext` execution when the TUI event loop is active.
   3. **Detail Popup Overlay:** Keyboard `Enter` triggers a center-aligned details pop-up modal showing all structured fields, ensuring long strings are properly wrapped even when URL table cells use display `SetMaxWidth(80)`.
   4. **Click-to-Copy & Bulk Export:** Left-clicking any data row (or pressing `c`/`y`, or clicking/pressing `c`/`y` inside the detail modal) across all 6 tabs copies that row's full target link via host clipboard utilities (`pkg/tui/clipboard.go`) and OSC 52 fallback. Pressing `e`/`E` opens a bulk export modal that streams all filtered links for the active tab to disk via `database.StreamFilteredLinks` and `bufio.Writer`. Category tabs in the tab bar are also directly clickable.
@@ -77,11 +77,11 @@ wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && go test ./test/pkg/rep
 ### Dry-run Command Checks (using a local database):
 ```bash
 # Verify CLI table formats and TUI console
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan query subdomains 1"
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan query roi 1 --json"
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan query"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus query subdomains 1"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus query roi 1 --json"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus query"
 
 # Check report compilation outputs
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan report generate 1 --format markdown"
-wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./chaathan report generate 1 --format html"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus report generate 1 --format markdown"
+wsl bash -i -c "cd /mnt/c/Users/vishn/desktop/chaathan && ./argus report generate 1 --format html"
 ```
