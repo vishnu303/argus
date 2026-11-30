@@ -43,38 +43,75 @@ func startSectionTracker(c *SetupContext, total int) *progress.Tracker {
 	return tracker
 }
 
+const defaultCommandTimeout = 10 * time.Minute
+
 // IsVerbose returns true when verbose logging is enabled.
 func (c *SetupContext) IsVerbose() bool {
-	return c.Config.Verbose
+	return c != nil && c.Config.Verbose
 }
 
 // IsForceUpdate returns true when tools should be reinstalled even if present.
 func (c *SetupContext) IsForceUpdate() bool {
-	return c.Config.ForceUpdate
+	return c != nil && c.Config.ForceUpdate
 }
 
-// RunCommand executes a command with a default timeout, streaming/logging via SetupLogger.
+// RunCommand executes a command with the default timeout, streaming/logging via SetupLogger.
 func (c *SetupContext) RunCommand(displayName string, name string, args ...string) error {
-	return c.RunCommandInDir("", displayName, name, args...)
+	return c.RunCommandInDirWithTimeout(defaultCommandTimeout, "", displayName, name, args...)
 }
 
-// RunCommandInDir executes a command in a specified directory with a default timeout, streaming/logging via SetupLogger.
+// RunCommandWithTimeout executes a command with the given timeout, streaming/logging via SetupLogger.
+func (c *SetupContext) RunCommandWithTimeout(timeout time.Duration, displayName string, name string, args ...string) error {
+	return c.RunCommandInDirWithTimeout(timeout, "", displayName, name, args...)
+}
+
+// RunCommandInDir executes a command in a specified directory with the default timeout, streaming/logging via SetupLogger.
 func (c *SetupContext) RunCommandInDir(dir string, displayName string, name string, args ...string) error {
-	parentCtx := c.Context
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	return c.RunCommandInDirWithTimeout(defaultCommandTimeout, dir, displayName, name, args...)
+}
+
+// RunCommandInDirWithTimeout executes a command in a specified directory with the given timeout,
+// ensuring the entire process group is terminated on cancellation or timeout.
+func (c *SetupContext) RunCommandInDirWithTimeout(timeout time.Duration, dir string, displayName string, name string, args ...string) error {
+	return runCommandInDirWithContext(setupCtx(c), c, timeout, dir, displayName, name, args...)
+}
+
+func runCommandInDirWithContext(parentCtx context.Context, c *SetupContext, timeout time.Duration, dir string, displayName string, name string, args ...string) error {
+	if timeout <= 0 {
+		timeout = defaultCommandTimeout
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	setPGID(cmd) // Ensure process group is set so children are killed together
+	cmd.Cancel = func() error {
+		return killProcessGroup(cmd)
+	}
+	cmd.WaitDelay = 2 * time.Second
 
-	if c.Logger != nil {
+	if c != nil && c.Logger != nil {
 		return c.Logger.CaptureCommandOutput(cmd, displayName, c.IsVerbose())
 	}
 	return cmd.Run()
+}
+
+// logSetupEvent records a non-exec setup operation (e.g. direct HTTP download) in SetupLogger.
+func logSetupEvent(c *SetupContext, name, detail string, err error) {
+	if c == nil || c.Logger == nil {
+		return
+	}
+	c.Logger.Write("--- [%s] ---", name)
+	if detail != "" {
+		c.Logger.Write("%s", detail)
+	}
+	if err != nil {
+		c.Logger.Write("ERROR: %v", err)
+	} else {
+		c.Logger.Write("STATUS: SUCCESS")
+	}
+	c.Logger.Write("")
 }
 
 // Run executes the complete argus setup workflow. Returns an error if any installer fails.

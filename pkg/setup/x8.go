@@ -76,6 +76,7 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 
 			tracker.Complete("installing x8")
 			tracker.StopSpinner()
+			logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("URL: %s\nDestination: %s", downloadURL, dst), nil)
 			return 1, 0, 0
 		}
 
