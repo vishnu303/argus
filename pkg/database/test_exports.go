@@ -6,5 +6,8 @@ func InsertRawURLMetadataForTest(scanID int64, url, host string) error {
 		return ErrDBNotInitialized
 	}
 	_, err := DB.Exec("INSERT INTO url_metadata (scan_id, url, host, headers_json) VALUES (?, ?, ?, NULL)", scanID, url, host)
+	if err == nil {
+		bumpDataVersion()
+	}
 	return err
 }

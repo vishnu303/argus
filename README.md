@@ -66,24 +66,23 @@ Extract, pivot, and visually explore relational reconnaissance datasets directly
 ```bash
 # Interactive TUI Query Explorer
 chaathan query                              # Launch the Unified Query & Findings TUI Console
-chaathan query 12                           # Launch the TUI console pre-loaded with Scan #12
+chaathan query 12 --page-size 200           # Open Scan #12 with 200 rows per page
 
-# Subdomain queries
-chaathan query subdomains 1 --live          # Filter for live HTTP assets only
-chaathan query subdomains 1 --grep api      # Filter subdomains containing 'api'
-chaathan query subdomains 1 --json          # Output in clean JSON format
-chaathan query subdomains 1 --live > live.txt # Pipe live subdomains to a text file
+# Subdomain & Network Queries (omit [scan_id] to use latest scan)
+chaathan query subdomains --live            # Filter for live HTTP assets only
+chaathan query subdomains --grep api --raw  # Output matching raw domains one per line
+chaathan query subdomains 1 --json -o subs.json # Stream results cleanly as JSON
+chaathan query ports --live --limit 50      # List first 50 open ports on live hosts
 
-# Vulnerabilities, Ports, & Endpoints
-chaathan query vulns 1 --severity critical  # Filter vulnerabilities by severity level
-chaathan query ports 1                      # List all discovered open ports
-chaathan query urls 1                       # List all historical and crawled URL paths
-chaathan query urls 1 > urls_for_burp.txt   # Export all discovered URLs for external proxies
-chaathan query endpoints 1                  # List resolved REST/GraphQL API endpoints
+# Vulnerabilities, URLs, & Endpoints
+chaathan query vulns --live --severity high # Filter live-host high-severity findings
+chaathan query urls --grep /api --offset 20 # Skip first 20 matching crawled URLs
+chaathan query urls --raw -o urls_for_burp.txt # Stream all raw URLs to file (O(1) RAM)
+chaathan query endpoints --live --grep auth # List API endpoints on live hosts matching 'auth'
 
 # Attack Surface Analysis
-chaathan query roi 1 --limit 10             # Rank high-value web targets by estimated ROI
-chaathan query roi 1 --json -o roi.json     # Export high-ROI assets directly to JSON
+chaathan query roi --limit 10               # Rank top 10 targets (use --limit 0 for all)
+chaathan query roi 1 --json -o roi.json     # Stream ROI targets directly to JSON
 chaathan diff 1 2                           # Isolate differences (new subdomains, open ports, vulns) between two scans
 ```
 
@@ -206,9 +205,9 @@ Chaathan orchestrates complex multi-stage recon chains, consolidating raw output
 | 12 | `katana`, `gospider` | Dynamic web spiders crawling client assets | `--skip-crawl` |
 | 13 | `jsluice` | JavaScript Deep Analysis (AST URL extraction + secrets + source maps) | `--skip-js` |
 | 14 | `ffuf` | Focused path discovery using wordlists | Needs `--wordlist` |
-| 15 | `x8` | Query parameter and hidden field discovery (targets curated dynamic endpoints + fuzzing results) | `--skip-x8` |
+| 15 | `x8` | Query parameter and hidden field discovery (ROI-ranked curated dynamic endpoints + fuzzing results) | `--skip-x8` |
 | 16 | `httpx` | Live verification of extracted discovery links | - |
-| 17 | `nuclei` | Proactive subdomain takeover analysis | `--skip-takeovers` |
+| 17 | `nuclei` | Proactive subdomain takeover analysis (findings live-verified before reporting) | `--skip-takeovers` |
 | 18 | `nuclei` | General infra misconfiguration & public CVE auditing | `--skip-nuclei` |
 | 19 | `nuclei` | Dynamic application testing (DAST) payload fuzzing | `--skip-nuclei` |
 | 20 | `dalfox` | High-efficiency parameterized cross-site scripting (XSS) audit | `--skip-dalfox` |

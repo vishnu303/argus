@@ -11,9 +11,23 @@ var RankJSURLs = rankJSURLs
 var ExtractSubdomainsFromJS = extractSubdomainsFromJS
 var NucleiMaxTimeout = nucleiMaxTimeout
 var DalfoxMaxTimeout = dalfoxMaxTimeout
+var CollectLiveHostTargetsFromHttpx = collectLiveHostTargetsFromHttpx
+var DedupeHostURLsFile = dedupeHostURLsFile
+var CollectX8Targets = collectX8Targets
+var IsHighSignalURL = isHighSignalURL
+var GatherJSURLs = gatherJSURLs
+var WriteJSOutputFiles = writeJSOutputFiles
+var ValidateJWT = validateJWT
+var ValidateAWSKey = validateAWSKey
+var ValidateSlackWebhook = validateSlackWebhook
+var ValidateGoogleAPIKey = validateGoogleAPIKey
+var ExtractAWSSecretFromContext = extractAWSSecretFromContext
+var AWSErrorCode = awsErrorCode
+var SourceMapCandidates = sourceMapCandidates
 
 type X8Result = x8Result
 type X8FoundParameter = x8FoundParameter
+type SecretFinding = secretFinding
 
 func (c *Ctx) ResumeOrSkip(stepName, stepHeader string) (bool, bool) {
 	return c.resumeOrSkip(stepName, stepHeader)
@@ -35,6 +49,10 @@ func (c *Ctx) FilterSubsToScope(filePath string) {
 	c.filterSubsToScope(filePath)
 }
 
+func (c *Ctx) HostInScope(host string) bool {
+	return c.hostInScope(host)
+}
+
 func StepTakeoverDetection(c *Ctx) bool {
-	return stepTakeoverDetection(c)
+	return stepTakeoverDetection(c).Cancelled
 }

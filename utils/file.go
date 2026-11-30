@@ -99,6 +99,37 @@ func isNonWhitespace(b []byte) bool {
 	return false
 }
 
+// ReadNonEmptyLines reads a file and returns all non-empty lines, each
+// trimmed of surrounding whitespace. Missing or unreadable files return an
+// error.
+func ReadNonEmptyLines(filePath string) ([]string, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var lines []string
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxScanBufferSize)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return lines, nil
+}
+
+// DedupeLines removes duplicate lines while preserving first-seen order.
+func DedupeLines(lines []string) []string {
+	return DeduplicateSlice(lines)
+}
+
 // readFilteredLines reads a file and returns only non-empty lines that match keep().
 func readFilteredLines(filePath string, keep func(string) bool) ([]string, error) {
 	file, err := os.Open(filePath)
@@ -194,6 +225,24 @@ func FilterFileLines(filePath string, keep func(string) bool) error {
 		return err
 	}
 	return writeLines(filePath, kept)
+}
+
+// MapFileLines rewrites every non-empty line of filePath through transform
+// and deduplicates the results (sorted). Lines that transform to an empty
+// string are dropped. Use it to canonicalize line content (e.g. casing)
+// before case-sensitive merge/dedupe steps.
+func MapFileLines(filePath string, transform func(string) string) error {
+	mapped, err := readFilteredLines(filePath, func(line string) bool { return true })
+	if err != nil {
+		return err
+	}
+	unique := make(map[string]struct{}, len(mapped))
+	for _, line := range mapped {
+		if t := transform(line); t != "" {
+			unique[t] = struct{}{}
+		}
+	}
+	return writeLines(filePath, slices.Sorted(maps.Keys(unique)))
 }
 
 // readSanitizedURLLines reads a file and returns sanitized, distinct URLs.

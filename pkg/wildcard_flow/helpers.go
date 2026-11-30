@@ -2,15 +2,11 @@ package wildcard_flow
 
 import (
 	"bufio"
-	"cmp"
-	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	neturl "net/url"
+	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -56,13 +52,19 @@ func (c *Ctx) markStepCompleteIfNoFailure(stepName string) {
 		}
 	}
 	if !hasFailure {
-		c.StateMgr.MarkStepComplete(c.State, stepName)
+		_ = c.StateMgr.MarkStepComplete(c.State, stepName)
 	}
 }
 
 // markStepFailedSafe marks a step failed only when state tracking is active.
 func (c *Ctx) markStepFailedSafe(stepName string, stepErr error) {
 	if c.StateMgr == nil || c.State == nil || stepErr == nil {
+		return
+	}
+	// A user cancellation (Ctrl-C / signal) aborts the running tool with a
+	// context error — that is an interruption, not a failure. Marking the
+	// step failed would break resume semantics; leave it incomplete instead.
+	if c.cancelled() {
 		return
 	}
 	_ = c.StateMgr.MarkStepFailed(c.State, stepName, stepErr)
@@ -73,7 +75,7 @@ func (c *Ctx) markStepCompleteSafe(stepName string) {
 	if c.StateMgr == nil || c.State == nil {
 		return
 	}
-	c.StateMgr.MarkStepComplete(c.State, stepName)
+	_ = c.StateMgr.MarkStepComplete(c.State, stepName)
 }
 
 // runWithSkip executes fn in a goroutine and monitors the skip channel.
@@ -128,67 +130,58 @@ func drainSkipSignal(c *Ctx) {
 // File helpers
 // ─────────────────────────────────────────────────────────────
 
-// existingFiles returns only those paths that exist on disk.
-func existingFiles(paths ...string) []string {
-	out := make([]string, 0, len(paths))
-	for _, p := range paths {
-		if p != "" && utils.FileExists(p) {
-			out = append(out, p)
-		}
+// hostInScope reports whether a hostname is inside the scan scope. When no
+// scope filter is configured, only the target domain and its subdomains
+// qualify; with no domain at all nothing can be anchored, so everything
+// passes (the wildcard flow always sets c.Domain).
+func (c *Ctx) hostInScope(host string) bool {
+	if c.ScopeFilter != nil {
+		return c.ScopeFilter.IsInScope(host) && !c.ScopeFilter.IsOutOfScope(host)
 	}
-	return out
+	if c.Domain == "" {
+		return true
+	}
+	host = strings.ToLower(host)
+	return host == c.Domain || strings.HasSuffix(host, "."+c.Domain)
 }
 
-// copyFile copies src to dst using memory-efficient io.Copy.
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	_, err = io.Copy(out, in)
-	return err
+// isDefaultSchemePort reports whether port is the well-known port for scheme.
+func isDefaultSchemePort(scheme, port string) bool {
+	return (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
 }
 
-// fileModifiedAfter returns true if the file at path was modified after the
-// given time. Used to distinguish partial output written during this scan
-// from stale files left over from a previous run.
-func fileModifiedAfter(path string, after time.Time) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
+// hostURLKey returns the dedup key for a host URL: lowercased hostname,
+// suffixed with the port when it is not the scheme's default.
+func hostURLKey(u *url.URL) string {
+	key := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && !isDefaultSchemePort(u.Scheme, port) {
+		key += ":" + port
 	}
-	return info.ModTime().After(after)
+	return key
 }
 
-// collectLiveHostTargetsFromHttpx reads a JSONL httpx output file and
-// writes unique host URLs to outputFile. Returns the number written.
-func collectLiveHostTargetsFromHttpx(inputFile, outputFile string) int {
+// collectLiveHostTargetsFromHttpx reads a JSONL httpx output file and writes
+// unique in-scope host URLs to outputFile. Redirect destinations outside the
+// scope are dropped, and a host seen under both http:// and https:// is kept
+// once (https preferred). Explicit host:port variants (naabu discoveries)
+// stay separate targets. Returns the number written.
+func collectLiveHostTargetsFromHttpx(c *Ctx, inputFile, outputFile string) int {
 	file, err := os.Open(inputFile)
 	if err != nil {
 		return 0
 	}
 	defer file.Close()
 
-	f, err := os.Create(outputFile)
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-
 	type httpxTarget struct {
 		URL string `json:"url"`
 	}
 
-	seen := make(map[string]bool)
-	count := 0
+	// Dedup key -> chosen URL, preserving first-seen order; https wins over
+	// http for the same host key.
+	best := make(map[string]string)
+	var order []string
+	seenURLs := make(map[string]bool)
+
 	scanner := bufio.NewScanner(file)
 	// 4 MB max line buffer — httpx JSONL can exceed 1 MB when extensive
 	// tech detection, header data, or TLS info is emitted.
@@ -204,51 +197,36 @@ func collectLiveHostTargetsFromHttpx(inputFile, outputFile string) int {
 		if err := json.Unmarshal([]byte(line), &result); err != nil {
 			continue
 		}
-		if result.URL == "" || seen[result.URL] {
+		if result.URL == "" || seenURLs[result.URL] {
 			continue
 		}
-		seen[result.URL] = true
-		fmt.Fprintln(f, result.URL)
-		count++
+		seenURLs[result.URL] = true
+
+		// httpx with -follow-redirects records the final redirect target in
+		// "url", which can sit outside the scan scope — never emit those.
+		u, err := url.Parse(result.URL)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		if !c.hostInScope(u.Hostname()) {
+			continue
+		}
+
+		key := hostURLKey(u)
+
+		existing, ok := best[key]
+		if !ok {
+			best[key] = result.URL
+			order = append(order, key)
+			continue
+		}
+		if strings.HasPrefix(existing, "http://") && strings.HasPrefix(result.URL, "https://") {
+			best[key] = result.URL
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		logger.Warning("httpx JSONL scanner error (some lines may have been skipped): %v", err)
 	}
-	return count
-}
-
-// loadLineSlice reads up to limit non-empty lines from inputFile into a slice.
-// Pass limit ≤ 0 to read all lines.
-func loadLineSlice(inputFile string, limit int) []string {
-	file, err := os.Open(inputFile)
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
-
-	var lines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		lines = append(lines, line)
-		if limit > 0 && len(lines) >= limit {
-			break
-		}
-	}
-	return lines
-}
-
-// collectROIMetadataTargetsFromFile selects high-value URLs from inputFile,
-// capped at perHostLimit per host and totalLimit overall.
-func collectROIMetadataTargetsFromFile(inputFile, outputFile string, perHostLimit, totalLimit int) int {
-	file, err := os.Open(inputFile)
-	if err != nil {
-		return 0
-	}
-	defer file.Close()
 
 	f, err := os.Create(outputFile)
 	if err != nil {
@@ -256,61 +234,43 @@ func collectROIMetadataTargetsFromFile(inputFile, outputFile string, perHostLimi
 	}
 	defer f.Close()
 
-	seen := make(map[string]bool)
-	perHost := make(map[string]int)
-	count := 0
-	scanner := bufio.NewScanner(file)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || seen[line] || !isHighValueURL(line) {
-			continue
-		}
-		host := hostFromRawURL(line)
-		if host == "" {
-			continue
-		}
-		if perHostLimit > 0 && perHost[host] >= perHostLimit {
-			continue
-		}
-		seen[line] = true
-		perHost[host]++
-		fmt.Fprintln(f, line)
-		count++
-		if totalLimit > 0 && count >= totalLimit {
-			break
-		}
+	for _, key := range order {
+		fmt.Fprintln(f, best[key])
 	}
-	return count
+	return len(order)
 }
 
-// writeEmptyFile truncates or creates a file so retry paths do not reuse stale output.
-func writeEmptyFile(path string) {
-	_ = os.WriteFile(path, nil, 0644)
-}
-
-// isHighValueURL returns true for parameterised URLs or those containing
-// known sensitive path markers (admin panels, APIs, auth endpoints, etc.).
-func isHighValueURL(raw string) bool {
-	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "?") && strings.Contains(lower, "=") {
-		return true
+// dedupeHostURLsFile rewrites a host URL list file in place, keeping one URL
+// per host key (https preferred over http; explicit non-default ports stay
+// separate). Unparseable lines are dropped.
+func dedupeHostURLsFile(filePath string) {
+	lines, err := utils.ReadNonEmptyLines(filePath)
+	if err != nil || len(lines) == 0 {
+		return
 	}
-	for _, marker := range getHighValueMarkers() {
-		if strings.Contains(lower, marker) {
-			return true
+	best := make(map[string]string)
+	var order []string
+	for _, line := range lines {
+		u, err := url.Parse(strings.TrimSpace(line))
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		key := hostURLKey(u)
+		existing, ok := best[key]
+		if !ok {
+			best[key] = strings.TrimSpace(line)
+			order = append(order, key)
+			continue
+		}
+		if strings.HasPrefix(existing, "http://") && strings.HasPrefix(strings.TrimSpace(line), "https://") {
+			best[key] = strings.TrimSpace(line)
 		}
 	}
-	return false
-}
-
-// hostFromRawURL extracts the lowercase hostname from a raw URL string.
-func hostFromRawURL(raw string) string {
-	parsed, err := neturl.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return ""
+	out := make([]string, 0, len(order))
+	for _, key := range order {
+		out = append(out, best[key])
 	}
-	return strings.ToLower(parsed.Hostname())
+	writeStringLinesFile(filePath, out)
 }
 
 // extractUncoverHosts reads an uncover JSONL output file and writes unique
@@ -421,316 +381,4 @@ func filterCNAMESubdomains(dnsxJSONFile, outputFile string) int {
 		count++
 	}
 	return count
-}
-
-// ─────────────────────────────────────────────────────────────
-// Scoped URL filtering for DAST and Dalfox
-// ─────────────────────────────────────────────────────────────
-
-// junkDomainSuffixes are 3rd-party domains that should never be scanned.
-func getJunkDomains() []string {
-	return utils.JunkDomains()
-}
-
-// staticExtensions are file extensions that can't have injection points.
-func getStaticExtensions() map[string]bool {
-	exts := utils.StaticExtensions()
-	res := make(map[string]bool, len(exts))
-	for _, ext := range exts {
-		res[strings.ToLower(ext)] = true
-	}
-	return res
-}
-
-// getHighValueMarkers returns path markers that identify high-value/sensitive components.
-func getHighValueMarkers() []string {
-	return utils.HighValueMarkers()
-}
-
-// getInterestingParameters returns parameters names that often contain security vulnerabilities.
-func getInterestingParameters() []string {
-	return utils.InterestingParameters()
-}
-
-// isJunkDomain returns true if the host belongs to a known 3rd-party service.
-func isJunkDomain(host string) bool {
-	host = strings.ToLower(host)
-	for _, suffix := range getJunkDomains() {
-		if host == suffix || strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasStaticExtension returns true if the URL path ends with a static file extension.
-func hasStaticExtension(rawURL string) bool {
-	parsed, err := neturl.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	path := strings.ToLower(parsed.Path)
-	for ext := range getStaticExtensions() {
-		if strings.HasSuffix(path, ext) {
-			return true
-		}
-	}
-	return false
-}
-
-// pathKey extracts a deduplication key from a URL — the scheme+host+path
-// without query parameters, so /api/user?id=1 and /api/user?id=2 map
-// to the same key.
-func pathKey(rawURL string) string {
-	parsed, err := neturl.Parse(rawURL)
-	if err != nil || (parsed.Scheme == "" && parsed.Host == "") {
-		return rawURL
-	}
-	return strings.ToLower(parsed.Scheme + "://" + parsed.Host + parsed.Path)
-}
-
-// urlItem represents a tracked, evaluated URL target candidate.
-type urlItem struct {
-	raw   string
-	path  string
-	score int
-	index int // Index inside heap
-}
-
-// urlHeap implements a min-heap structure on urlItems for top-N ranking.
-type urlHeap []*urlItem
-
-func (h urlHeap) Len() int           { return len(h) }
-func (h urlHeap) Less(i, j int) bool { return h[i].score < h[j].score } // Min-heap: lowest score first
-func (h urlHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index = i
-	h[j].index = j
-}
-func (h *urlHeap) Push(x any) {
-	n := len(*h)
-	item := x.(*urlItem)
-	item.index = n
-	*h = append(*h, item)
-}
-func (h *urlHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	item.index = -1
-	*h = old[0 : n-1]
-	return item
-}
-
-// CollectScopedURLs filters all_urls_live.txt for DAST-suitable URLs using O(1) heap pipelines.
-func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
-	file, err := os.Open(inputFile)
-	if err != nil {
-		return 0
-	}
-	defer file.Close()
-
-	// Determine whether to filter 3rd-party domains.
-	// Default: filter ON. Config field SkipThirdParty defaults to true,
-	// meaning "yes, skip/filter junk domains". When set to false the
-	// filter is disabled — the negation below reads: "if NOT skipping
-	// third-party → don't filter".
-	filterJunk := true
-	if c.Cfg != nil && c.Cfg.Tools.Dalfox.SkipThirdParty != nil && !*c.Cfg.Tools.Dalfox.SkipThirdParty {
-		filterJunk = false
-	}
-
-	scanner := bufio.NewScanner(file)
-
-	if maxURLs > 0 {
-		// Bounded pipeline space: use a min-heap of size N to keep memory O(1)
-		pq := make(urlHeap, 0, maxURLs)
-		heap.Init(&pq)
-		pathIndex := make(map[string]*urlItem)
-
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			// Must have parameters
-			if !strings.Contains(line, "?") || !strings.Contains(line, "=") {
-				continue
-			}
-			// Skip static extensions
-			if hasStaticExtension(line) {
-				continue
-			}
-			// Extract host for scope and junk checks
-			parsed, err := neturl.Parse(line)
-			if err != nil {
-				continue
-			}
-			host := strings.ToLower(parsed.Hostname())
-			if host == "" {
-				continue
-			}
-			// Skip 3rd-party domains (when enabled)
-			if filterJunk && isJunkDomain(host) {
-				continue
-			}
-
-			// Score this URL for ROI ordering
-			score := urlROIScore(line)
-			pk := pathKey(line)
-
-			if existing, exists := pathIndex[pk]; exists {
-				if score > existing.score {
-					existing.raw = line
-					existing.score = score
-					heap.Fix(&pq, existing.index)
-				}
-			} else {
-				if pq.Len() < maxURLs {
-					item := &urlItem{raw: line, path: pk, score: score}
-					heap.Push(&pq, item)
-					pathIndex[pk] = item
-				} else if score > pq[0].score {
-					minItem := heap.Pop(&pq).(*urlItem)
-					delete(pathIndex, minItem.path)
-
-					item := &urlItem{raw: line, path: pk, score: score}
-					heap.Push(&pq, item)
-					pathIndex[pk] = item
-				}
-			}
-		}
-
-		if pq.Len() == 0 {
-			return 0
-		}
-
-		// Sort the bounded results in memory for execution
-		results := make([]*urlItem, 0, pq.Len())
-		for pq.Len() > 0 {
-			results = append(results, heap.Pop(&pq).(*urlItem))
-		}
-		slices.SortFunc(results, func(a, b *urlItem) int {
-			return cmp.Compare(b.score, a.score)
-		})
-
-		f, err := os.Create(outputFile)
-		if err != nil {
-			return 0
-		}
-		defer f.Close()
-
-		count := 0
-		for _, su := range results {
-			fmt.Fprintln(f, su.raw)
-			count++
-		}
-		return count
-
-	} else {
-		// Unbounded pipeline space (still capped at O(Unique Paths) instead of O(All Crawls))
-		bestPerPath := make(map[string]*urlItem)
-
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			if !strings.Contains(line, "?") || !strings.Contains(line, "=") {
-				continue
-			}
-			if hasStaticExtension(line) {
-				continue
-			}
-			parsed, err := neturl.Parse(line)
-			if err != nil {
-				continue
-			}
-			host := strings.ToLower(parsed.Hostname())
-			if host == "" {
-				continue
-			}
-			if filterJunk && isJunkDomain(host) {
-				continue
-			}
-
-			score := urlROIScore(line)
-			pk := pathKey(line)
-
-			if existing, ok := bestPerPath[pk]; ok {
-				if score > existing.score {
-					existing.raw = line
-					existing.score = score
-				}
-			} else {
-				bestPerPath[pk] = &urlItem{raw: line, path: pk, score: score}
-			}
-		}
-
-		if len(bestPerPath) == 0 {
-			return 0
-		}
-
-		results := make([]*urlItem, 0, len(bestPerPath))
-		for _, item := range bestPerPath {
-			results = append(results, item)
-		}
-		slices.SortFunc(results, func(a, b *urlItem) int {
-			return cmp.Compare(b.score, a.score)
-		})
-
-		f, err := os.Create(outputFile)
-		if err != nil {
-			return 0
-		}
-		defer f.Close()
-
-		count := 0
-		for _, su := range results {
-			fmt.Fprintln(f, su.raw)
-			count++
-		}
-		return count
-	}
-}
-
-// urlROIScore assigns a priority score to a URL for DAST/XSS scanning.
-// Higher score = more likely to contain exploitable vulnerabilities.
-func urlROIScore(rawURL string) int {
-	score := 0
-	lower := strings.ToLower(rawURL)
-
-	// More parameters = more injection surface (+2 per param)
-	parsed, err := neturl.Parse(rawURL)
-	if err == nil {
-		score += len(parsed.Query()) * 2
-	}
-
-	// High-value path markers (auth, API, debug, etc.)
-	for _, marker := range getHighValueMarkers() {
-		if strings.Contains(lower, marker) {
-			score += 5
-			break // one marker match is enough
-		}
-	}
-
-	// Interesting parameter names (+3 each)
-	if parsed != nil {
-		for _, key := range getInterestingParameters() {
-			if parsed.Query().Get(key) != "" {
-				score += 3
-			}
-		}
-	}
-
-	return score
-}
-
-// collectScopedParamURLs filters URLs for Dalfox XSS scanning.
-func collectScopedParamURLs(c *Ctx, inputFile, outputFile string) int {
-	maxURLs := 500
-	if c.Cfg != nil && c.Cfg.Tools.Dalfox.MaxURLs > 0 {
-		maxURLs = c.Cfg.Tools.Dalfox.MaxURLs
-	}
-	return CollectScopedURLs(c, inputFile, outputFile, maxURLs)
 }

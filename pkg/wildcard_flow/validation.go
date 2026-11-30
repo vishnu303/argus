@@ -3,25 +3,28 @@
 // Validates discovered assets through DNS resolution, HTTP probing,
 // TLS analysis, and port scanning.
 //
-//  7. Consolidation & DNS Resolution (DNSx)
-//  8. DNS Brute-force (ShuffleDNS) [Optional]
-//  9. Port Scanning (Naabu) [Optional]
-//  10. Live Web Server Probing (Httpx)
-//  11. TLS Certificate Analysis (tlsx) + host metadata enrichment [Optional]
+//  6. Consolidation & DNS Resolution (DNSx)
+//  7. DNS Brute-force (ShuffleDNS) [Optional]
+//  8. Port Scanning (Naabu) [Optional]
+//  9. Live Web Server Probing (Httpx)
+//  10. TLS Certificate Analysis (tlsx) + host metadata enrichment [Optional]
 package wildcard_flow
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vishnu303/chaathan/pkg/config"
 	"github.com/vishnu303/chaathan/pkg/database"
+	"github.com/vishnu303/chaathan/pkg/flowkit"
 	"github.com/vishnu303/chaathan/pkg/ingest"
 	"github.com/vishnu303/chaathan/pkg/logger"
 	"github.com/vishnu303/chaathan/pkg/metadata"
@@ -29,14 +32,14 @@ import (
 )
 
 // ─────────────────────────────────────────────────────────────
-// Step 7 — Consolidation & DNS Resolution
+// Step 6 — Consolidation & DNS Resolution
 // ─────────────────────────────────────────────────────────────
 
 // stepDNSConsolidation merges all passive sources and resolves them with DNSx.
 // Returns true if the scan should be cancelled.
-func stepDNSConsolidation(c *Ctx) bool {
+func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("dns_resolution", "Step 6: Subdomain Consolidation & DNS Validation"); skipped {
-		return cancelled
+		return flowkit.StepResult{Cancelled: cancelled}
 	}
 	writeEmptyFile(c.F.DnsxOut)
 
@@ -56,7 +59,16 @@ func stepDNSConsolidation(c *Ctx) bool {
 	if err := utils.MergeAndDeduplicate(passiveSources, c.F.ConsolidatedSubs); err != nil {
 		c.markStepFailedSafe("dns_resolution", err)
 		logger.Error("Failed to consolidate: %v", err)
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
+
+	// Canonicalize casing first: tool outputs mix upper/lowercase and
+	// MergeAndDeduplicate is case-sensitive, so "A.example.com" and
+	// "a.example.com" would otherwise survive as distinct subdomains.
+	if err := utils.MapFileLines(c.F.ConsolidatedSubs, strings.ToLower); err != nil {
+		c.markStepFailedSafe("dns_resolution", err)
+		logger.Error("Failed to normalize subdomain casing: %v", err)
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	// Filter out invalid domains and ensure they belong to the target domain
@@ -86,17 +98,13 @@ func stepDNSConsolidation(c *Ctx) bool {
 	}
 
 	// Purge out-of-scope / unconsolidated subdomains from the DB
-	if c.ScanID > 0 {
-		if purged, err := ingest.SyncSubdomainsWithConsolidated(c.ScanID, c.F.ConsolidatedSubs); err == nil && purged > 0 {
-			logger.FileDebug("purged %d out-of-scope subdomains from database", purged)
-		}
-	}
+	syncDBSubdomainsToConsolidated(c)
 
 	subCount, _ = utils.CountFileLines(c.F.ConsolidatedSubs)
 	if subCount == 0 {
 		logger.Warning("No valid in-scope subdomains found for target %s — skipping dependent steps", c.Domain)
 		c.markStepCompleteIfNoFailure("dns_resolution")
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	// Sync consolidated subdomains to DB
@@ -114,7 +122,7 @@ func stepDNSConsolidation(c *Ctx) bool {
 
 	var dnsxSkipped bool
 	if err := runWithSkip(c, "dnsx", func(sCtx context.Context) error {
-		return c.Tb.RunDnsx(sCtx, c.F.ConsolidatedSubs, c.F.DnsxOut)
+		return c.Tb.RunDnsx(sCtx, c.F.ConsolidatedSubs, c.F.DnsxOut, c.ResolversPath)
 	}); err != nil {
 		if err == ErrToolSkipped {
 			dnsxSkipped = true
@@ -136,25 +144,25 @@ func stepDNSConsolidation(c *Ctx) bool {
 	}
 
 	c.markStepCompleteIfNoFailure("dns_resolution")
-	return c.cancelled()
+	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
 // ─────────────────────────────────────────────────────────────
-// Step 8 — DNS Brute-force (ShuffleDNS)
+// Step 7 — DNS Brute-force (ShuffleDNS)
 // ─────────────────────────────────────────────────────────────
 
 // stepDNSBruteforce runs ShuffleDNS when a dns-wordlist is provided.
 // Returns true if the scan should be cancelled.
-func stepDNSBruteforce(c *Ctx) bool {
+func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("dns_bruteforce", "Step 7: DNS Brute-force (ShuffleDNS)"); skipped {
-		return cancelled
+		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
 	if c.SkipShuffleDNS {
 		logger.StepHeader("Step 7: Skipping ShuffleDNS (--skip-shuffledns)")
 		logger.FileDebug("shuffledns skipped via --skip-shuffledns flag")
 		c.markStepCompleteIfNoFailure("dns_bruteforce")
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	if c.DNSWordlistPath == "" {
@@ -166,7 +174,7 @@ func stepDNSBruteforce(c *Ctx) bool {
 			logger.Info("Use --dns-wordlist or run 'chaathan setup' to install SecLists")
 			logger.FileDebug("shuffledns skipped: no --dns-wordlist provided and SecLists not found on device")
 			c.markStepCompleteIfNoFailure("dns_bruteforce")
-			return c.cancelled()
+			return flowkit.StepResult{Cancelled: c.cancelled()}
 		}
 	}
 
@@ -178,7 +186,7 @@ func stepDNSBruteforce(c *Ctx) bool {
 		logger.Info("Install seclists (apt install seclists / pacman -S seclists) or provide a valid --dns-wordlist path")
 		logger.FileDebug("shuffledns skipped: wordlist does not exist at %s", c.DNSWordlistPath)
 		c.markStepCompleteIfNoFailure("dns_bruteforce")
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	if c.ResolversPath != "" && !utils.FileExists(c.ResolversPath) {
@@ -187,7 +195,7 @@ func stepDNSBruteforce(c *Ctx) bool {
 		logger.Info("Provide a valid --resolvers file path")
 		logger.FileDebug("shuffledns skipped: resolvers file does not exist at %s", c.ResolversPath)
 		c.markStepCompleteIfNoFailure("dns_bruteforce")
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	logger.ToolStart("ShuffleDNS")
@@ -207,12 +215,19 @@ func stepDNSBruteforce(c *Ctx) bool {
 			logger.ToolFail("ShuffleDNS", err.Error())
 		}
 	} else {
+		// Scope-filter the raw brute-force output before merge AND before DB
+		// ingest below — the ingest layer only enforces domain-suffix scope,
+		// so with a narrow user scope out-of-scope subs would otherwise be
+		// persisted to the DB and never purged (the Step-6 purge already ran).
+		c.filterSubsToScope(c.F.ShufflednsOut)
 		beforeMerge, _ = utils.CountFileLines(c.F.ConsolidatedSubs)
 		// Merge brute-forced subs back into the consolidated list
-		utils.MergeAndDeduplicate(
+		if err := utils.MergeAndDeduplicate(
 			[]string{c.F.ConsolidatedSubs, c.F.ShufflednsOut},
 			c.F.ConsolidatedSubs,
-		)
+		); err != nil {
+			logger.Warning("Failed to merge brute-force results: %v", err)
+		}
 		// Filter out invalid domains and ensure they belong to the target domain
 		_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
 			line = strings.ToLower(strings.TrimSpace(line))
@@ -243,18 +258,18 @@ func stepDNSBruteforce(c *Ctx) bool {
 	}
 
 	c.markStepCompleteIfNoFailure("dns_bruteforce")
-	return c.cancelled()
+	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
 // ─────────────────────────────────────────────────────────────
-// Step 10 — Live Web Server Probing (Httpx)
+// Step 9 — Live Web Server Probing (Httpx)
 // ─────────────────────────────────────────────────────────────
 
 // stepHTTPProbing probes all consolidated subdomains with Httpx.
 // Returns true if the scan should be cancelled.
-func stepHTTPProbing(c *Ctx) bool {
+func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("http_probing", "Step 9: HTTP Probing & Liveness Check"); skipped {
-		return cancelled
+		return flowkit.StepResult{Cancelled: cancelled}
 	}
 	writeEmptyFile(c.F.HttpxOut)
 	writeEmptyFile(c.F.HttpxLiveHosts)
@@ -267,7 +282,7 @@ func stepHTTPProbing(c *Ctx) bool {
 	if err := utils.MergeAndDeduplicate(sources, c.F.HttpxInput); err != nil {
 		c.markStepFailedSafe("http_probing", err)
 		logger.Error("Failed to prepare Httpx input: %v", err)
-		return c.cancelled()
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	logger.ToolStart("httpx")
@@ -287,7 +302,7 @@ func stepHTTPProbing(c *Ctx) bool {
 	}
 
 	if utils.FileExists(c.F.HttpxOut) {
-		collectLiveHostTargetsFromHttpx(c.F.HttpxOut, c.F.HttpxLiveHosts)
+		collectLiveHostTargetsFromHttpx(c, c.F.HttpxOut, c.F.HttpxLiveHosts)
 	}
 
 	if c.ScanID > 0 && utils.FileExists(c.F.HttpxOut) {
@@ -301,198 +316,296 @@ func stepHTTPProbing(c *Ctx) bool {
 	}
 
 	c.markStepCompleteIfNoFailure("http_probing")
-	return c.cancelled()
+	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
 // ─────────────────────────────────────────────────────────────
-// Step 11 — TLS Certificate Analysis (tlsx) + host metadata
+// Step 10 — TLS Certificate Analysis (tlsx) + host metadata
 // ─────────────────────────────────────────────────────────────
 
 // stepTLSAnalysis examines TLS certificates and enriches host metadata.
 // Returns true if the scan should be cancelled.
-func stepTLSAnalysis(c *Ctx) bool {
+func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("tls_analysis", "Step 10: TLS Certificate Analysis (tlsx)"); skipped {
-		return cancelled
+		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
 	if c.SkipTlsx {
 		logger.StepHeader("Step 10: Skipping tlsx (--skip-tlsx)")
 		c.markStepCompleteIfNoFailure("tls_analysis")
 	} else {
-		writeEmptyFile(c.F.TlsxOut)
-		logger.ToolStart("tlsx")
-		inputCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
-		logger.FileDebug("tlsx input: %s (%d hosts) out=%s", c.F.ConsolidatedSubs, inputCount, c.F.TlsxOut)
-
-		var tlsxSkipped bool
-		if err := runWithSkip(c, "tlsx", func(sCtx context.Context) error {
-			return c.Tb.RunTlsx(sCtx, c.F.ConsolidatedSubs, c.F.TlsxOut)
-		}); err != nil {
-			if err == ErrToolSkipped {
-				tlsxSkipped = true
-			} else {
-				c.markStepFailedSafe("tls_analysis", err)
-				logger.ToolFail("tlsx", err.Error())
-			}
-		}
-
-		if c.ScanID > 0 && utils.FileExists(c.F.TlsxOut) {
-			newSubs, certVulns, _ := ingest.ParseTlsxOutput(c.ScanID, c.F.TlsxOut, c.Domain)
-			label := ""
-			if tlsxSkipped {
-				label = " (partial)"
-			}
-			logger.Result(newSubs, "new subdomains from certificate SANs%s", label)
-			if newSubs > 0 {
-				// Re-merge SANs back to ConsolidatedSubs and re-probe
-				// 1. Read existing ConsolidatedSubs
-				existingSubs := make(map[string]bool)
-				if fExisting, err := os.Open(c.F.ConsolidatedSubs); err == nil {
-					scanner := bufio.NewScanner(fExisting)
-					for scanner.Scan() {
-						line := strings.TrimSpace(scanner.Text())
-						if line != "" {
-							existingSubs[strings.ToLower(line)] = true
-						}
-					}
-					fExisting.Close()
-				}
-
-				// 2. Read tlsx output and find unique new SANs
-				var newSANs []string
-				if f, err := os.Open(c.F.TlsxOut); err == nil {
-					defer f.Close()
-					type tlsxJSON struct {
-						SANs      []string `json:"san"`
-						SubjectAN []string `json:"subject_an"`
-					}
-					scanner := bufio.NewScanner(f)
-					seen := make(map[string]bool)
-					for scanner.Scan() {
-						var res tlsxJSON
-						if err := json.Unmarshal(scanner.Bytes(), &res); err == nil {
-							sans := res.SANs
-							if len(sans) == 0 {
-								sans = res.SubjectAN
-							}
-							for _, san := range sans {
-								san = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(san, "*.")))
-								if san == "" || seen[san] {
-									continue
-								}
-								seen[san] = true
-								if utils.ValidateDomain(san) == nil {
-									if (san == c.Domain || strings.HasSuffix(san, "."+c.Domain)) && !existingSubs[san] {
-										if c.ScopeFilter == nil || (c.ScopeFilter.IsInScope(san) && !c.ScopeFilter.IsOutOfScope(san)) {
-											newSANs = append(newSANs, san)
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-
-				if len(newSANs) > 0 {
-					logger.SubStep("Re-probing %d new SAN-discovered subdomains...", len(newSANs))
-					sanSubsInputFile := c.F.TlsSanNewSubs
-					sanHttpxOutFile := c.F.TlsSanHttpxOut
-					sanHttpxLiveFile := c.F.TlsSanHttpxLive
-
-					if fSan, err := os.Create(sanSubsInputFile); err == nil {
-						for _, san := range newSANs {
-							_, _ = fSan.WriteString(san + "\n")
-						}
-						fSan.Close()
-
-						// Run httpx on the new SAN subs. Wrapped in runWithSkip so
-						// the user can interrupt a slow SAN re-probe with the 's' key.
-						reprobeSkipped := false
-						if err := runWithSkip(c, "httpx (SAN re-probe)", func(sCtx context.Context) error {
-							return c.Tb.RunHttpx(sCtx, sanSubsInputFile, sanHttpxOutFile)
-						}); err == ErrToolSkipped {
-							reprobeSkipped = true
-						}
-
-						// Process whatever output httpx produced — partial output may
-						// exist even when the run was skipped before completion.
-						if utils.FileExists(sanHttpxOutFile) {
-							if _, err := ingest.ParseHttpxOutput(c.ScanID, sanHttpxOutFile); err != nil {
-								logger.Warning("Failed to parse SAN httpx output: %v", err)
-							}
-
-							// Extract live hosts
-							sanLiveCount := collectLiveHostTargetsFromHttpx(sanHttpxOutFile, sanHttpxLiveFile)
-							if sanLiveCount > 0 {
-								reprobeLabel := ""
-								if reprobeSkipped {
-									reprobeLabel = " (partial)"
-								}
-								logger.Result(sanLiveCount, "live hosts from SAN subdomains%s", reprobeLabel)
-								// Merge live hosts back
-								_ = utils.MergeAndDeduplicate([]string{c.F.HttpxLiveHosts, sanHttpxLiveFile}, c.F.HttpxLiveHosts)
-							}
-
-							// Append sanHttpxOutFile contents to c.F.HttpxOut
-							if fIn, err := os.Open(sanHttpxOutFile); err == nil {
-								fOut, openErr := os.OpenFile(c.F.HttpxOut, os.O_APPEND|os.O_WRONLY, 0644)
-								if openErr == nil {
-									_, _ = io.Copy(fOut, fIn)
-									fOut.Close()
-								}
-								fIn.Close()
-							}
-						}
-
-						// Merge new SANs back into ConsolidatedSubs
-						_ = utils.MergeAndDeduplicate([]string{c.F.ConsolidatedSubs, sanSubsInputFile}, c.F.ConsolidatedSubs)
-					}
-				}
-			}
-			logger.Result(certVulns, "certificate issues (expired/self-signed/mismatch)%s", label)
-		}
-
-		c.markStepCompleteIfNoFailure("tls_analysis")
+		runTLSAnalysisTool(c)
 	}
 
 	// Host metadata enrichment (always attempted after step 9)
-	if c.ScanID > 0 && utils.FileExists(c.F.HttpxOut) {
-		hostTargetCount := collectLiveHostTargetsFromHttpx(c.F.HttpxOut, c.F.HttpxLiveHosts)
-		if hostTargetCount > 0 {
-			// Mark ALL live hosts in DB (uncapped) — accuracy
-			allLive := loadLineSlice(c.F.HttpxLiveHosts, 0)
-			liveHosts := make([]string, 0, len(allLive))
-			for _, h := range allLive {
-				if parsed, err := neturl.Parse(h); err == nil && parsed.Hostname() != "" {
-					liveHosts = append(liveHosts, strings.ToLower(parsed.Hostname()))
+	enrichHostMetadata(c)
+
+	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+// runTLSAnalysisTool executes tlsx, parses its output, and re-probes any new
+// subdomains discovered via certificate SANs.
+func runTLSAnalysisTool(c *Ctx) {
+	writeEmptyFile(c.F.TlsxOut)
+	logger.ToolStart("tlsx")
+	inputCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
+	logger.FileDebug("tlsx input: %s (%d hosts) out=%s", c.F.ConsolidatedSubs, inputCount, c.F.TlsxOut)
+
+	var tlsxSkipped bool
+	if err := runWithSkip(c, "tlsx", func(sCtx context.Context) error {
+		return c.Tb.RunTlsx(sCtx, c.F.ConsolidatedSubs, c.F.TlsxOut)
+	}); err != nil {
+		if err == ErrToolSkipped {
+			tlsxSkipped = true
+		} else {
+			c.markStepFailedSafe("tls_analysis", err)
+			logger.ToolFail("tlsx", err.Error())
+		}
+	}
+
+	if c.ScanID > 0 && utils.FileExists(c.F.TlsxOut) {
+		newSubs, certVulns, _ := ingest.ParseTlsxOutput(c.ScanID, c.F.TlsxOut, c.Domain)
+		label := ""
+		if tlsxSkipped {
+			label = " (partial)"
+		}
+		logger.Result(newSubs, "new subdomains from certificate SANs%s", label)
+		if newSubs > 0 {
+			// Re-merge SANs back to ConsolidatedSubs and re-probe
+			newSANs := extractNewTlsxSANs(c)
+			if len(newSANs) > 0 {
+				reprobeSANSubdomains(c, newSANs)
+			}
+		}
+		logger.Result(certVulns, "certificate issues (expired/self-signed/mismatch)%s", label)
+	}
+
+	// Re-sync the DB against the consolidated file: TLS-SAN subdomains were
+	// ingested above filtered only by domain suffix, so any in-domain but
+	// user-out-of-scope SANs must be purged now (the Step-6 purge predates
+	// this discovery source).
+	syncDBSubdomainsToConsolidated(c)
+
+	c.markStepCompleteIfNoFailure("tls_analysis")
+}
+
+// extractNewTlsxSANs reads tlsx output and returns unique, in-scope SANs that
+// are not already part of ConsolidatedSubs.
+func extractNewTlsxSANs(c *Ctx) []string {
+	// 1. Read existing ConsolidatedSubs
+	existingSubs := make(map[string]bool)
+	if fExisting, err := os.Open(c.F.ConsolidatedSubs); err == nil {
+		scanner := bufio.NewScanner(fExisting)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line != "" {
+				existingSubs[strings.ToLower(line)] = true
+			}
+		}
+		fExisting.Close()
+	}
+
+	// 2. Read tlsx output and find unique new SANs
+	var newSANs []string
+	if f, err := os.Open(c.F.TlsxOut); err == nil {
+		defer f.Close()
+		type tlsxJSON struct {
+			SANs      []string `json:"san"`
+			SubjectAN []string `json:"subject_an"`
+		}
+		scanner := bufio.NewScanner(f)
+		seen := make(map[string]bool)
+		for scanner.Scan() {
+			var res tlsxJSON
+			if err := json.Unmarshal(scanner.Bytes(), &res); err == nil {
+				sans := res.SANs
+				if len(sans) == 0 {
+					sans = res.SubjectAN
+				}
+				for _, san := range sans {
+					san = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(san, "*.")))
+					if san == "" || seen[san] {
+						continue
+					}
+					seen[san] = true
+					if utils.ValidateDomain(san) == nil {
+						if (san == c.Domain || strings.HasSuffix(san, "."+c.Domain)) && !existingSubs[san] {
+							if c.ScopeFilter == nil || (c.ScopeFilter.IsInScope(san) && !c.ScopeFilter.IsOutOfScope(san)) {
+								newSANs = append(newSANs, san)
+							}
+						}
+					}
 				}
 			}
-			if err := database.UpdateSubdomainsLiveBulk(c.ScanID, liveHosts); err != nil {
-				logger.FileDebug("UpdateSubdomainsLiveBulk failed: %v", err)
-			}
+		}
+	}
+	return newSANs
+}
 
-			logger.SubStep("Collecting lightweight host metadata for ROI scoring...")
-			hostTargets := loadLineSlice(c.F.HttpxLiveHosts, metadataHostCap)
-			if count, err := metadata.CollectHostMetadata(c.GoCtx, c.ScanID, hostTargets, c.Proxy); err != nil {
-				logger.Warning("Host metadata enrichment failed: %v", err)
-			} else if count > 0 {
-				logger.Result(count, "live hosts enriched with metadata")
+// reprobeSANSubdomains runs httpx on new SAN-discovered subdomains and merges
+// the results back into the consolidated outputs.
+func reprobeSANSubdomains(c *Ctx, newSANs []string) {
+	logger.SubStep("Re-probing %d new SAN-discovered subdomains...", len(newSANs))
+	sanSubsInputFile := c.F.TlsSanNewSubs
+	sanHttpxOutFile := c.F.TlsSanHttpxOut
+	sanHttpxLiveFile := c.F.TlsSanHttpxLive
+
+	fSan, err := os.Create(sanSubsInputFile)
+	if err != nil {
+		return
+	}
+	for _, san := range newSANs {
+		_, _ = fSan.WriteString(san + "\n")
+	}
+	fSan.Close()
+
+	// Run httpx on the new SAN subs. Wrapped in runWithSkip so
+	// the user can interrupt a slow SAN re-probe with the 's' key.
+	reprobeSkipped := false
+	if err := runWithSkip(c, "httpx (SAN re-probe)", func(sCtx context.Context) error {
+		return c.Tb.RunHttpx(sCtx, sanSubsInputFile, sanHttpxOutFile)
+	}); err == ErrToolSkipped {
+		reprobeSkipped = true
+	}
+
+	// Process whatever output httpx produced — partial output may
+	// exist even when the run was skipped before completion.
+	if utils.FileExists(sanHttpxOutFile) {
+		if c.ScanID > 0 {
+			if _, err := ingest.ParseHttpxOutput(c.ScanID, sanHttpxOutFile); err != nil {
+				logger.Warning("Failed to parse SAN httpx output: %v", err)
+			}
+		}
+
+		// Extract live hosts
+		sanLiveCount := collectLiveHostTargetsFromHttpx(c, sanHttpxOutFile, sanHttpxLiveFile)
+		if sanLiveCount > 0 {
+			reprobeLabel := ""
+			if reprobeSkipped {
+				reprobeLabel = " (partial)"
+			}
+			logger.Result(sanLiveCount, "live hosts from SAN subdomains%s", reprobeLabel)
+			// Merge live hosts back (then re-collapse http/https dupes across files)
+			_ = utils.MergeAndDeduplicate([]string{c.F.HttpxLiveHosts, sanHttpxLiveFile}, c.F.HttpxLiveHosts)
+			dedupeHostURLsFile(c.F.HttpxLiveHosts)
+		}
+
+		// Append sanHttpxOutFile contents to c.F.HttpxOut
+		if fIn, err := os.Open(sanHttpxOutFile); err == nil {
+			fOut, openErr := os.OpenFile(c.F.HttpxOut, os.O_APPEND|os.O_WRONLY, 0644)
+			if openErr == nil {
+				_, _ = io.Copy(fOut, fIn)
+				fOut.Close()
+			}
+			fIn.Close()
+		}
+	}
+
+	// Merge new SANs back into ConsolidatedSubs
+	_ = utils.MergeAndDeduplicate([]string{c.F.ConsolidatedSubs, sanSubsInputFile}, c.F.ConsolidatedSubs)
+}
+
+// enrichHostMetadata marks all live hosts in the DB and collects lightweight
+// metadata for ROI scoring.
+func enrichHostMetadata(c *Ctx) {
+	if c.ScanID <= 0 || !utils.FileExists(c.F.HttpxOut) {
+		return
+	}
+	hostTargetCount := collectLiveHostTargetsFromHttpx(c, c.F.HttpxOut, c.F.HttpxLiveHosts)
+	if hostTargetCount <= 0 {
+		return
+	}
+	// Mark ALL live hosts in DB (uncapped) — accuracy
+	allLive, _ := utils.ReadNonEmptyLines(c.F.HttpxLiveHosts)
+	liveHosts := make([]string, 0, len(allLive))
+	for _, h := range allLive {
+		if parsed, err := neturl.Parse(h); err == nil && parsed.Hostname() != "" {
+			liveHosts = append(liveHosts, strings.ToLower(parsed.Hostname()))
+		}
+	}
+	if err := database.UpdateSubdomainsLiveBulk(c.ScanID, liveHosts); err != nil {
+		logger.FileDebug("UpdateSubdomainsLiveBulk failed: %v", err)
+	}
+
+	logger.SubStep("Collecting lightweight host metadata for ROI scoring...")
+	hostTargets := rankLiveHosts(c.ScanID, allLive)
+	if len(hostTargets) > metadataHostCap {
+		hostTargets = hostTargets[:metadataHostCap]
+	}
+	if count, err := metadata.CollectHostMetadata(c.GoCtx, c.ScanID, hostTargets, c.Proxy); err != nil {
+		logger.Warning("Host metadata enrichment failed: %v", err)
+	} else if count > 0 {
+		logger.Result(count, "live hosts enriched with metadata")
+	}
+}
+
+// rankLiveHosts orders live host URLs by DB-derived ROI signals so the
+// metadata cap keeps the most interesting hosts instead of the first N in
+// file order: JS-secret flags, login surface, open-port breadth, and
+// parameterized URL count. Ties preserve input order.
+//
+// Note: at Step-10 timing the JS-secret/login/URL signals are mostly
+// unpopulated (those phases run later), so ranking here effectively leans
+// on port breadth; URL-side ranking happens again after Step 16 via
+// collectROIMetadataTargetsFromFile. The same ranking is reused by the
+// ffuf step (Phase 3), where more signals are available.
+func rankLiveHosts(scanID int64, hosts []string) []string {
+	score := make(map[string]int)
+	if metas, err := database.GetHostMetadata(scanID); err == nil {
+		for _, m := range metas {
+			h := strings.ToLower(m.Host)
+			if m.HasJSSecrets {
+				score[h] += 20
+			}
+			if m.LoginSurface {
+				score[h] += 5
+			}
+		}
+	}
+	if ports, err := database.GetPorts(scanID); err == nil {
+		for _, p := range ports {
+			score[strings.ToLower(p.Host)] += 2
+		}
+	}
+	if urls, err := database.GetURLs(scanID); err == nil {
+		for _, u := range urls {
+			if strings.Contains(u.URL, "?") && strings.Contains(u.URL, "=") {
+				score[strings.ToLower(u.Host)]++
 			}
 		}
 	}
 
-	return c.cancelled()
+	type rankedHost struct {
+		url   string
+		score int
+	}
+	ranked := make([]rankedHost, len(hosts))
+	for i, h := range hosts {
+		host := ""
+		if parsed, err := neturl.Parse(h); err == nil {
+			host = strings.ToLower(parsed.Hostname())
+		}
+		ranked[i] = rankedHost{url: h, score: score[host]}
+	}
+	slices.SortStableFunc(ranked, func(a, b rankedHost) int {
+		return cmp.Compare(b.score, a.score)
+	})
+	out := make([]string, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.url
+	}
+	return out
 }
 
 // ─────────────────────────────────────────────────────────────
-// Step 9 — Port Scanning (Naabu)
+// Step 8 — Port Scanning (Naabu)
 // ─────────────────────────────────────────────────────────────
 
 // stepPortScanning runs Naabu against all discovered subdomains.
 // Returns true if the scan should be cancelled.
-func stepPortScanning(c *Ctx) bool {
+func stepPortScanning(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("port_scanning", "Step 8: Port Scanning"); skipped {
-		return cancelled
+		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
 	if c.SkipNaabu {
@@ -527,7 +640,7 @@ func stepPortScanning(c *Ctx) bool {
 
 		c.markStepCompleteIfNoFailure("port_scanning")
 	}
-	return c.cancelled()
+	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
 func (c *Ctx) filterSubsToScope(filePath string) {
@@ -544,5 +657,18 @@ func (c *Ctx) filterSubsToScope(filePath string) {
 			logger.Info("Scope filter: removed %d out-of-scope subdomains", filtered)
 			logger.FileDebug("scope filter (%s): %d -> %d subdomains", filePath, subCount, afterCount)
 		}
+	}
+}
+
+// syncDBSubdomainsToConsolidated purges DB subdomains that are absent from
+// the scope-filtered consolidated file. Runs after Step 6 and is re-run
+// after every later subdomain-producing step (TLS-SAN, JS extraction) so
+// late discoveries can never leave out-of-scope rows in the database.
+func syncDBSubdomainsToConsolidated(c *Ctx) {
+	if c.ScanID <= 0 {
+		return
+	}
+	if purged, err := ingest.SyncSubdomainsWithConsolidated(c.ScanID, c.F.ConsolidatedSubs); err == nil && purged > 0 {
+		logger.FileDebug("purged %d out-of-scope subdomains from database", purged)
 	}
 }
