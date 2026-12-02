@@ -12,11 +12,15 @@ import (
 // using jsluice's AST-based analysis. Output is JSON lines written to outputFile.
 func (t *ToolBox) RunJsluiceURLs(ctx context.Context, jsFile string, outputFile string) error {
 	args := []string{"urls", jsFile}
-	output, err := t.Runner.Run(ctx, ToolJsluice, args, runner.WithNoRetry())
-	// Keep only JSON object lines — jsluice may print warnings to stdout.
-	output = utils.FilterOutputLines(output, func(line string) bool {
+	keepJSON := func(line string) bool {
 		return strings.HasPrefix(strings.TrimSpace(line), "{")
-	})
+	}
+	output, err := t.Runner.Run(ctx, ToolJsluice, args,
+		runner.WithNoRetry(),
+		runner.WithStdoutFilterFile(outputFile, keepJSON),
+	)
+	// Fallback for mock runners (tests) that return buffered stdout directly.
+	output = utils.FilterOutputLines(output, keepJSON)
 	if output != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
 			return writeErr

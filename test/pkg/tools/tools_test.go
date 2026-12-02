@@ -656,3 +656,32 @@ func TestRunSubfinderWritesAndCleansProviderConfig(t *testing.T) {
 		t.Errorf("expected temporary subfinder provider config %q to be removed after run, stat err=%v", pcPath, err)
 	}
 }
+
+func TestRunDalfoxConfigurableConcurrency(t *testing.T) {
+	dr := &runnerfaketest.DummyRunner{}
+	tb := tools.New(dr)
+	tb.Config.Dalfox.Concurrency = 42
+
+	if err := tb.RunDalfox(context.Background(), "params.txt", "dalfox.jsonl"); err != nil {
+		t.Fatalf("RunDalfox: %v", err)
+	}
+	joined := strings.Join(dr.LastArgs, " ")
+	if !strings.Contains(joined, "--worker 42") {
+		t.Errorf("expected Dalfox args to honor configured concurrency (--worker 42), got %q", joined)
+	}
+}
+
+func TestRunFfufWithFUZZRate(t *testing.T) {
+	dr := &runnerfaketest.DummyRunner{}
+	tb := tools.New(dr)
+	tb.WithRateLimits(&config.RateLimitConfig{GlobalRPS: 40})
+
+	// Per-host cap lower than GlobalRPS wins.
+	if err := tb.RunFfufWithFUZZRate(context.Background(), "https://target.com", "wl.txt", "out.json", 10); err != nil {
+		t.Fatalf("RunFfufWithFUZZRate: %v", err)
+	}
+	joined := strings.Join(dr.LastArgs, " ")
+	if !strings.Contains(joined, "-rate 10") {
+		t.Errorf("expected capped rate -rate 10, got %q", joined)
+	}
+}

@@ -3,7 +3,9 @@ package runner_test
 import (
 	"context"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -91,5 +93,79 @@ func TestFormatRedactedCmdStr_MasksSecretsAndCapsStdin(t *testing.T) {
 	}
 	if !strings.Contains(got, "/* truncated */") {
 		t.Errorf("expected stdin preview truncation marker in %q", got)
+	}
+}
+
+func TestNativeRunner_PermanentErrorSkipsRetry(t *testing.T) {
+	// RetryDelay is 2s: if permanent errors retried, this test would take >= 2s.
+	run := runner.NewWithRetry("native", false, 2, 2*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := run.Run(ctx, "nonexistent-command-xyz-99999", nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error for missing binary, got nil")
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Errorf("expected missing binary not to sleep/retry, took %s", elapsed)
+	}
+}
+
+func TestNativeRunner_StdoutFilterFile(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	run := runner.NewWithRetry("native", false, 0, 0)
+	outFile := filepath.Join(t.TempDir(), "filtered.txt")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	script := `printf "noise line\nhttps://example.com/one\n  \nhttp://example.com/two\nwarn: skip\n"`
+	out, err := run.Run(ctx, shPath, []string{"-c", script},
+		runner.WithStdoutFilterFile(outFile, func(line string) bool {
+			return strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://")
+		}),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out != "" {
+		t.Errorf("expected empty buffered stdout when WithStdoutFilterFile streams directly, got %q", out)
+	}
+
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("failed reading filtered file: %v", err)
+	}
+	got := string(data)
+	want := "https://example.com/one\nhttp://example.com/two\n"
+	if got != want {
+		t.Errorf("filtered file = %q, want %q", got, want)
+	}
+}
+
+func TestNativeRunner_TransientErrorRetriesAndSucceeds(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	run := runner.NewWithRetry("native", false, 1, 10*time.Millisecond)
+	marker := filepath.Join(t.TempDir(), "attempt_ok")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	script := `if [ -f "` + marker + `" ]; then echo recovered; else touch "` + marker + `"; exit 1; fi`
+	out, err := run.Run(ctx, shPath, []string{"-c", script})
+	if err != nil {
+		t.Fatalf("expected transient exit-1 to recover on retry, got err=%v", err)
+	}
+	if strings.TrimSpace(out) != "recovered" {
+		t.Errorf("expected 'recovered' output, got %q", out)
 	}
 }

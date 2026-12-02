@@ -18,8 +18,11 @@ func (t *ToolBox) RunGau(ctx context.Context, domain string, outputFile string) 
 		domain,
 	}
 	args = t.appendProxy(args, "--proxy")
-	output, err := t.Runner.Run(ctx, ToolGau, args, runner.WithTimeout(t.gauMaxTimeout()))
-	// Keep only absolute http(s) URL lines — gau may print warnings to stdout.
+	output, err := t.Runner.Run(ctx, ToolGau, args,
+		runner.WithTimeout(t.gauMaxTimeout()),
+		runner.WithStdoutFilterFile(outputFile, utils.IsValidHTTPURL),
+	)
+	// Fallback for mock runners (tests) that return buffered stdout directly.
 	output = utils.FilterOutputLines(output, utils.IsValidHTTPURL)
 	if output != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
@@ -68,9 +71,11 @@ func (t *ToolBox) RunGoSpider(ctx context.Context, inputFile string, outputFile 
 		cookieFlag:  "--cookie",
 		proxyFlag:   "-p",
 	})
-	output, err := t.Runner.Run(ctx, ToolGospider, args, runner.WithTimeout(t.goSpiderMaxTimeout()))
-	// Keep only absolute http(s) URL lines — gospider may emit tagged lines and
-	// progress notices on stdout even with -q.
+	output, err := t.Runner.Run(ctx, ToolGospider, args,
+		runner.WithTimeout(t.goSpiderMaxTimeout()),
+		runner.WithStdoutFilterFile(outputFile, utils.IsValidHTTPURL),
+	)
+	// Fallback for mock runners (tests) that return buffered stdout directly.
 	output = utils.FilterOutputLines(output, utils.IsValidHTTPURL)
 	if output != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
@@ -109,8 +114,12 @@ func (t *ToolBox) RunKatana(ctx context.Context, inputFile string, outputFile st
 func (t *ToolBox) RunWaybackurls(ctx context.Context, domain string, outputFile string) error {
 	args := []string{}
 	// waybackurls reads the domain from standard input
-	output, err := t.Runner.Run(ctx, ToolWaybackurls, args, runner.WithStdin(strings.NewReader(domain+"\n")), runner.WithTimeout(t.waybackurlsMaxTimeout()))
-	// Keep only absolute http(s) URL lines — waybackurls may emit API noise on stdout.
+	output, err := t.Runner.Run(ctx, ToolWaybackurls, args,
+		runner.WithStdin(strings.NewReader(domain+"\n")),
+		runner.WithTimeout(t.waybackurlsMaxTimeout()),
+		runner.WithStdoutFilterFile(outputFile, utils.IsValidHTTPURL),
+	)
+	// Fallback for mock runners (tests) that return buffered stdout directly.
 	output = utils.FilterOutputLines(output, utils.IsValidHTTPURL)
 	if output != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {

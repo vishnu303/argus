@@ -55,6 +55,7 @@ make clean          # Cleans up local compilation and build artifacts
 | **Session-Authenticated Scan** | `argus wildcard -d target.com --cookie "PHPSESSID=abc; auth=1" -H "X-Client: Pro" --token "jwt_value"` |
 | **Execution Logging** | `argus wildcard -d target.com --log` |
 | **Company Discovery** | `argus company -n "Acme Corporation"` |
+| **Company Discovery + Auto Wildcard** | `argus company -n "Acme Corporation" --wildcard` |
 | **Company Discovery** *(Fast)* | `argus company -n "Acme Corporation" --skip-metabigor` |
 | **Company Discovery** *(With Logging)* | `argus company -n "Acme Corporation" --log` |
 
@@ -191,27 +192,27 @@ Argus orchestrates complex multi-stage recon chains, consolidating raw outputs i
 
 | Step | Engine | Purpose / Action | Skip Trigger Flag |
 | :--- | :--- | :--- | :--- |
-| 1 | `mubeng` | Auto-scrape free proxies, validate against target, start rotating proxy | `--auto-proxy` to enable |
+| 1 | `mubeng` | Auto-scrape free proxies, validate against target, start rotating proxy (auto-revalidates/refreshes stale pools mid-scan) | `--auto-proxy` to enable |
 | 2 | `subfinder`, `assetfinder`, `sublist3r` | Passive domain enumeration | - |
 | 3 | `amass` | High-depth active DNS brute-forcing | `--skip-amass` |
 | 4 | `github-subdomains` | Scraping Github public repos for references | Needs `--github-token` |
 | 5 | `uncover` | Passive search engine dorking (Shodan, FOFA) | `--skip-uncover` |
 | 6 | `dnsx` | Subdomain validation & initial DNS filtering | - |
 | 7 | `shuffledns` | Active DNS wild-card filtering and resolution | `--skip-shuffledns` |
-| 8 | `naabu` | Multi-port validation scanning across discoveries | `--skip-naabu` |
-| 9 | `httpx` | Live web application probing and tech fingerprinting | - |
-| 10 | `tlsx` | SSL/TLS certificate analysis & SAN mining | `--skip-tlsx` |
-| 11 | `waybackurls`, `gau` | Querying historical web archives for endpoints | - |
+| 8 | `naabu` | Multi-port scanning on DNS-resolved hosts & unique IPs (mapped back to virtual hosts) | `--skip-naabu` |
+| 9 | `httpx` | Live web probing on resolved hosts + passive WAF/tech fingerprinting | - |
+| 10 | `tlsx` | SSL/TLS certificate analysis, SAN mining/re-probe, and early passive WAF summary | `--skip-tlsx` |
+| 11 | `waybackurls`, `gau` | Querying historical web archives for endpoints (streamed to disk) | - |
 | 12 | `katana`, `gospider` | Dynamic web spiders crawling client assets | `--skip-crawl` |
-| 13 | `ffuf` | Focused path discovery using wordlists | Needs `--wordlist` |
-| 14 | `jsluice` | JavaScript Deep Analysis (AST URL extraction + secrets + source maps) | `--skip-js` |
-| 15 | `x8` | Query parameter and hidden field discovery (ROI-ranked curated dynamic endpoints + fuzzing results) | `--skip-x8` |
+| 13 | `ffuf` | Parallel multi-host path fuzzing with ROI ranking & WAF-safe rate throttling | Needs `--wordlist` |
+| 14 | `jsluice` | JavaScript Deep Analysis (live-prioritized JS, AST URLs + secrets + source maps + JS subdomain re-probe) | `--skip-js` |
+| 15 | `x8` | Query parameter discovery on live-checked, ROI-ranked dynamic endpoints + fuzzing results | `--skip-x8` |
 | 16 | `httpx` | Live verification of extracted discovery links | - |
 | 17 | `nuclei` | Proactive subdomain takeover analysis (findings live-verified before reporting) | `--skip-takeovers` |
 | 18 | `nuclei` | General infra misconfiguration & public CVE auditing | `--skip-nuclei` |
 | 19 | `nuclei` | Dynamic application testing (DAST) payload fuzzing | `--skip-nuclei` |
-| 20 | `dalfox` | High-efficiency parameterized cross-site scripting (XSS) audit | `--skip-dalfox` |
-| 21 | `httpx`, `nuclei` | Direct technology classification & WAF identification | `--skip-fingerprint` |
+| 20 | `dalfox` | Configurable-concurrency parameterized cross-site scripting (XSS) audit | `--skip-dalfox` |
+| 21 | `httpx`, `nuclei` | Technology classification (reusing Step 9/reprobe fingerprints) & active WAF identification | `--skip-fingerprint` |
 
 </details>
 
@@ -236,7 +237,7 @@ Allows you to audit deeply nested authenticated application zones (private APIs,
 ### 🕴️ Complete Anonymization & Routing
 - **User-Agent Rotation:** Enabled natively by default (`ua_rotation: true` in config). Argus dynamically swaps standard command-line user-agent headers for authentic, rotating desktop and mobile browser signatures (Chrome, Firefox, Safari) on every request, evading signature-based blocking.
 - **Proxy Cascading:** Pipe all underlying scanning traffic through an external gateway. Pass SOCKS5 (e.g., Tor) or HTTP (e.g., Burp Suite) configurations to route execution, audit logs, or debugging sessions.
-- **Automated Proxy Rotation (`--auto-proxy`):** Scrapes and validates free proxies once at scan start (Step 1), then starts `mubeng` as a local rotating proxy server for the remainder of the scan. Every outgoing request from every tool uses a different exit IP address — no manual proxy configuration needed.
+- **Automated Proxy Rotation (`--auto-proxy`):** Scrapes and validates free proxies at Step 1, starts `mubeng` as a local rotating proxy server, and automatically monitors/revalidates stale proxy pools across long scans. Every outgoing request from every tool uses a different exit IP address — no manual proxy configuration needed.
 
 ### 🎯 Target Scope & Domain Filtering
 

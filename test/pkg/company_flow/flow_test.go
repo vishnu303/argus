@@ -130,3 +130,22 @@ func TestCompanyFlowRepeatedFailureIncrementsRetries(t *testing.T) {
 		t.Errorf("expected updated error 'second failure', got %q", state.FailedSteps[0].Error)
 	}
 }
+
+func TestDiscoverRootDomains(t *testing.T) {
+	dir := t.TempDir()
+	content := "API.Example.com.\nnot-a-domain\napi.example.com\nsub.example.org\n"
+	if err := os.WriteFile(filepath.Join(dir, "root_domains.txt"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := company_flow.DiscoverRootDomains(dir)
+	want := []string{"api.example.com", "sub.example.org"}
+	if len(got) != len(want) {
+		t.Fatalf("DiscoverRootDomains() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("domain[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

@@ -272,10 +272,11 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	// Merge FfufDiscoveredURLs and high-signal endpoints into a temporary input file
+	// Merge FfufDiscoveredURLs and high-signal endpoints, verify liveness when
+	// possible so dead archive URLs do not consume the 150-target cap, then rank.
 	x8InputFile := c.F.X8Input
 
-	x8Targets := collectX8Targets(c)
+	x8Targets := collectLiveX8Targets(c)
 
 	if len(x8Targets) == 0 {
 		logger.Warning("No targets found for parameter discovery — skipping x8")
@@ -351,11 +352,65 @@ func ingestScopedURLsFile(c *Ctx, filePath, source string) (int, error) {
 	return ingest.ParseURLsFile(c.ScanID, tmp, source)
 }
 
+// collectLiveX8Targets gathers a wider pool of high-ROI x8 candidates,
+// live-checks them with httpx when available so dead archive URLs don't waste
+// paramDiscoveryCap slots, and falls back to the unverified top cap if live
+// probing is unavailable or returns no live URLs.
+func collectLiveX8Targets(c *Ctx) []string {
+	candidates := collectX8TargetsWithLimit(c, paramDiscoveryCap*4)
+	if len(candidates) == 0 || c == nil || c.Tb == nil || c.F.X8PrecheckOut == "" || c.cancelled() {
+		if len(candidates) > paramDiscoveryCap {
+			return candidates[:paramDiscoveryCap]
+		}
+		return candidates
+	}
+
+	precheckIn := c.F.X8Input + ".precheck.tmp"
+	if err := writeX8Input(precheckIn, candidates); err != nil {
+		if len(candidates) > paramDiscoveryCap {
+			return candidates[:paramDiscoveryCap]
+		}
+		return candidates
+	}
+	defer os.Remove(precheckIn)
+	writeEmptyFile(c.F.X8PrecheckOut)
+
+	logger.SubStep("Live-checking %d x8 candidate endpoints...", len(candidates))
+	err := runWithSkip(c, "httpx (x8 precheck)", func(sCtx context.Context) error {
+		return c.Tb.RunHttpxURLCheck(sCtx, precheckIn, c.F.X8PrecheckOut)
+	})
+	if err == nil || err == ErrToolSkipped {
+		if liveLines, rErr := utils.ReadNonEmptyLines(c.F.X8PrecheckOut); rErr == nil && len(liveLines) > 0 {
+			live := make([]string, 0, len(liveLines))
+			for _, line := range liveLines {
+				u := extractPrimaryURL(line)
+				if parsed, pErr := url.Parse(u); pErr == nil && c.urlInScope(parsed) {
+					live = append(live, u)
+				}
+			}
+			live = rankAndCapX8Targets(live, paramDiscoveryCap)
+			if len(live) > 0 {
+				logger.Info("Selected %d confirmed-live endpoints for x8 parameter discovery", len(live))
+				return live
+			}
+		}
+	}
+
+	if len(candidates) > paramDiscoveryCap {
+		return candidates[:paramDiscoveryCap]
+	}
+	return candidates
+}
+
 // collectX8Targets merges ffuf discoveries and high-signal crawler
 // endpoints, deduplicates them, ranks them by ROI score, and caps the
 // result at paramDiscoveryCap — the highest-value targets win instead of
 // whichever 150 happened to be read first.
 func collectX8Targets(c *Ctx) []string {
+	return collectX8TargetsWithLimit(c, paramDiscoveryCap)
+}
+
+func collectX8TargetsWithLimit(c *Ctx, maxCap int) []string {
 	var x8Targets []string
 
 	// Add ffuf fuzzing results
@@ -367,35 +422,39 @@ func collectX8Targets(c *Ctx) []string {
 
 	// Collect and add high-signal crawler endpoints (no limit to collect all possible targets)
 	crawlerFiles := []string{
-		c.F.WaybackOut,
-		c.F.GauOut,
 		c.F.KatanaOut,
 		c.F.GospiderOut,
 		c.F.JSEndpointsOut,
+		c.F.WaybackOut,
+		c.F.GauOut,
 	}
 	highSignal := collectHighSignalEndpoints(c, crawlerFiles)
 	x8Targets = append(x8Targets, highSignal...)
 
-	// Deduplicate, then rank by ROI score so the cap keeps the best targets.
-	x8Targets = utils.DedupeLines(x8Targets)
-	if len(x8Targets) > paramDiscoveryCap {
-		type scoredTarget struct {
-			url   string
-			score int
-		}
-		scored := make([]scoredTarget, len(x8Targets))
-		for i, t := range x8Targets {
-			scored[i] = scoredTarget{url: t, score: urlROIScore(t)}
-		}
-		slices.SortStableFunc(scored, func(a, b scoredTarget) int {
-			return cmp.Compare(b.score, a.score)
-		})
-		x8Targets = make([]string, 0, paramDiscoveryCap)
-		for _, s := range scored[:paramDiscoveryCap] {
-			x8Targets = append(x8Targets, s.url)
-		}
+	return rankAndCapX8Targets(x8Targets, maxCap)
+}
+
+func rankAndCapX8Targets(targets []string, maxCap int) []string {
+	targets = utils.DedupeLines(targets)
+	if maxCap <= 0 || len(targets) <= maxCap {
+		return targets
 	}
-	return x8Targets
+	type scoredTarget struct {
+		url   string
+		score int
+	}
+	scored := make([]scoredTarget, len(targets))
+	for i, t := range targets {
+		scored[i] = scoredTarget{url: t, score: urlROIScore(t)}
+	}
+	slices.SortStableFunc(scored, func(a, b scoredTarget) int {
+		return cmp.Compare(b.score, a.score)
+	})
+	out := make([]string, 0, maxCap)
+	for _, s := range scored[:maxCap] {
+		out = append(out, s.url)
+	}
+	return out
 }
 
 // writeX8Input writes the target list to x8's input file.
@@ -448,6 +507,7 @@ func collectHighSignalEndpoints(c *Ctx, files []string) []string {
 		"/login", "/register", "/auth", "/search", "/query", "/download", "/upload", "/file", "/admin", "/panel", "/debug", "/config",
 	}
 
+	liveHosts := loadLiveHostSet(c)
 	for _, file := range files {
 		if !utils.FileExists(file) {
 			continue
@@ -458,15 +518,37 @@ func collectHighSignalEndpoints(c *Ctx, files []string) []string {
 			continue
 		}
 
-		c.scanHighSignalFile(f, seen, &endpoints, extensions, keywords)
+		archiveOnly := c != nil && (file == c.F.WaybackOut || file == c.F.GauOut)
+		var hostFilter map[string]bool
+		if archiveOnly && len(liveHosts) > 0 {
+			hostFilter = liveHosts
+		}
+		c.scanHighSignalFile(f, seen, &endpoints, extensions, keywords, hostFilter)
 		f.Close()
 	}
 
 	return endpoints
 }
 
+func loadLiveHostSet(c *Ctx) map[string]bool {
+	if c == nil || c.F.HttpxLiveHosts == "" || !utils.FileExists(c.F.HttpxLiveHosts) {
+		return nil
+	}
+	lines, err := utils.ReadNonEmptyLines(c.F.HttpxLiveHosts)
+	if err != nil || len(lines) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(lines))
+	for _, line := range lines {
+		if h := hostFromRawURL(line); h != "" {
+			set[h] = true
+		}
+	}
+	return set
+}
+
 // scanHighSignalFile extracts deduplicated, in-scope high-signal URLs from one file.
-func (c *Ctx) scanHighSignalFile(f *os.File, seen map[string]bool, endpoints *[]string, extensions, keywords []string) {
+func (c *Ctx) scanHighSignalFile(f *os.File, seen map[string]bool, endpoints *[]string, extensions, keywords []string, liveHosts map[string]bool) {
 	scanner := utils.NewLargeScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -489,6 +571,9 @@ func (c *Ctx) scanHighSignalFile(f *os.File, seen map[string]bool, endpoints *[]
 
 		// Crawler output may reference third-party hosts — never feed those to x8.
 		if !c.hostInScope(parsed.Hostname()) {
+			continue
+		}
+		if len(liveHosts) > 0 && !liveHosts[strings.ToLower(parsed.Hostname())] {
 			continue
 		}
 
@@ -782,6 +867,10 @@ func stepDirFuzzing(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
+	if c != nil && c.WAFHosts == nil {
+		c.refreshPassiveWAFMap()
+	}
+
 	liveHosts := ffufTargetHosts(c)
 	if len(liveHosts) == 0 {
 		logger.Skip("Skipping Directory Fuzzing (no in-scope live hosts)")
@@ -869,48 +958,110 @@ func ffufTargetHosts(c *Ctx) []string {
 	return liveHosts
 }
 
-// fuzzAllHostsWithFfuf runs ffuf across all hosts under a single step
-// timeout, granting each host a fair per-host budget (total / host count,
-// floor 2 min) so one slow host cannot consume the budget of the rest.
-// When the per-host floor pushes host count × floor past the total budget,
-// the list is truncated (hosts are ROI-ranked, so the tail would otherwise
-// run with zero effective time). Decoded results are appended under resultsMu.
+const (
+	defaultFfufHostConcurrency = 4
+	wafSafeFfufRate            = 10
+)
+
+func ffufHostConcurrency(c *Ctx, totalHosts int) int {
+	workers := defaultFfufHostConcurrency
+	if c != nil && c.Cfg != nil && c.Cfg.Tools.Ffuf.HostConcurrency > 0 {
+		workers = c.Cfg.Tools.Ffuf.HostConcurrency
+	}
+	if totalHosts > 0 && workers > totalHosts {
+		workers = totalHosts
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+func ffufRateForHost(c *Ctx, host string, workers int) int {
+	rate := 0
+	if c != nil && c.Cfg != nil && c.Cfg.RateLimits.GlobalRPS > 0 && workers > 1 {
+		perWorker := c.Cfg.RateLimits.GlobalRPS / workers
+		if perWorker < 1 {
+			perWorker = 1
+		}
+		rate = perWorker
+	}
+	if c != nil && len(c.WAFHosts) > 0 {
+		hostname := hostFromRawURL(host)
+		if _, isWAF := c.WAFHosts[hostname]; isWAF {
+			if rate == 0 || rate > wafSafeFfufRate {
+				rate = wafSafeFfufRate
+			}
+		}
+	}
+	return rate
+}
+
+// fuzzAllHostsWithFfuf runs ffuf across hosts using a bounded worker pool under
+// a single step timeout, granting each host a fair per-host budget so one slow
+// host cannot consume the budget of the rest. When the per-host floor pushes
+// host count × floor past totalBudget × workers, the ROI-ranked list is
+// truncated cleanly.
 func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allResults *[]localFfufResult, resultsMu *sync.Mutex) error {
-	// Apply a single timeout for the entire ffuf step (all hosts combined).
+	if len(liveHosts) == 0 {
+		return nil
+	}
+
 	totalBudget := ffufMaxTimeout(c)
 	stepCtx, cancel := context.WithTimeout(sCtx, totalBudget)
 	defer cancel()
 
-	perHostBudget := totalBudget / time.Duration(len(liveHosts))
+	workers := ffufHostConcurrency(c, len(liveHosts))
+	effectiveBudget := totalBudget * time.Duration(workers)
+	perHostBudget := effectiveBudget / time.Duration(len(liveHosts))
 	if perHostBudget < 2*time.Minute {
 		perHostBudget = 2 * time.Minute
 	}
+	if perHostBudget > totalBudget {
+		perHostBudget = totalBudget
+	}
 
-	maxHosts := int(totalBudget / perHostBudget)
+	maxHosts := int(effectiveBudget / perHostBudget)
 	if maxHosts < 1 {
 		maxHosts = 1
 	}
 	if len(liveHosts) > maxHosts {
-		logger.Info("ffuf time budget (%s) allows %d of %d live hosts at %s/host — remaining hosts skipped (ROI-ranked)",
-			totalBudget, maxHosts, len(liveHosts), perHostBudget)
+		logger.Info("ffuf time budget (%s, %d workers) allows %d of %d live hosts at %s/host — remaining hosts skipped (ROI-ranked)",
+			totalBudget, workers, maxHosts, len(liveHosts), perHostBudget)
 		liveHosts = liveHosts[:maxHosts]
 	}
-
-	for _, host := range liveHosts {
-		select {
-		case <-stepCtx.Done():
-			return stepCtx.Err()
-		default:
-		}
-		hostCtx, hostCancel := context.WithTimeout(stepCtx, perHostBudget)
-		fuzzSingleHost(c, hostCtx, host, allResults, resultsMu)
-		hostCancel()
+	if workers > 1 {
+		logger.SubStep("Running ffuf across %d hosts (%d concurrent workers)...", len(liveHosts), workers)
 	}
-	return nil
+
+	jobs := make(chan string, len(liveHosts))
+	for _, host := range liveHosts {
+		jobs <- host
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for host := range jobs {
+				if stepCtx.Err() != nil {
+					return
+				}
+				hostCtx, hostCancel := context.WithTimeout(stepCtx, perHostBudget)
+				maxRate := ffufRateForHost(c, host, workers)
+				fuzzSingleHost(c, hostCtx, host, maxRate, allResults, resultsMu)
+				hostCancel()
+			}
+		}()
+	}
+	wg.Wait()
+	return stepCtx.Err()
 }
 
 // fuzzSingleHost fuzzes one host and appends decoded ffuf results.
-func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
+func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, maxRate int, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
 	target := strings.TrimSpace(host)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		target = "https://" + target
@@ -936,8 +1087,8 @@ func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, allResults *[]
 	tmpFfufOut := tmpFfuf.Name()
 	tmpFfuf.Close() // ffuf manages the file itself
 
-	logger.FileDebug("ffuf input: target=%s wordlist=%s out=%s", targetURL, c.WordlistPath, tmpFfufOut)
-	if err := c.Tb.RunFfufWithFUZZ(stepCtx, targetURL, c.WordlistPath, tmpFfufOut); err == nil && utils.FileExists(tmpFfufOut) {
+	logger.FileDebug("ffuf input: target=%s wordlist=%s rate=%d out=%s", targetURL, c.WordlistPath, maxRate, tmpFfufOut)
+	if err := c.Tb.RunFfufWithFUZZRate(stepCtx, targetURL, c.WordlistPath, tmpFfufOut, maxRate); err == nil && utils.FileExists(tmpFfufOut) {
 		appendFfufResults(tmpFfufOut, allResults, resultsMu)
 	} else if err != nil && stepCtx.Err() == nil {
 		logger.Warning("ffuf failed on host %s: %v", targetURL, err)

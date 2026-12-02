@@ -11,6 +11,10 @@ import (
 )
 
 func (t *ToolBox) buildFfufArgs(url string, wordlist string, outputFile string) []string {
+	return t.buildFfufArgsWithRate(url, wordlist, outputFile, 0)
+}
+
+func (t *ToolBox) buildFfufArgsWithRate(url string, wordlist string, outputFile string, maxRate int) []string {
 	args := []string{
 		"-u", url,
 		"-w", wordlist,
@@ -28,8 +32,12 @@ func (t *ToolBox) buildFfufArgs(url string, wordlist string, outputFile string) 
 		cookieFlag:  "-b",
 		proxyFlag:   "-x",
 	})
-	if rps := t.globalRPS(); rps > 0 {
-		args = append(args, "-rate", strconv.Itoa(rps))
+	rate := t.globalRPS()
+	if maxRate > 0 && (rate == 0 || maxRate < rate) {
+		rate = maxRate
+	}
+	if rate > 0 {
+		args = append(args, "-rate", strconv.Itoa(rate))
 	}
 	return args
 }
@@ -38,6 +46,13 @@ func (t *ToolBox) buildFfufArgs(url string, wordlist string, outputFile string) 
 // No per-host timeout is applied; the caller should wrap the entire
 // fuzzing loop with a single context deadline (ffuf MaxTimeout).
 func (t *ToolBox) RunFfufWithFUZZ(ctx context.Context, baseURL string, wordlist string, outputFile string) error {
+	return t.RunFfufWithFUZZRate(ctx, baseURL, wordlist, outputFile, 0)
+}
+
+// RunFfufWithFUZZRate runs ffuf with a FUZZ placeholder in the URL and an
+// optional per-host rate ceiling (requests/sec) used by concurrent workers
+// and WAF-protected target throttling.
+func (t *ToolBox) RunFfufWithFUZZRate(ctx context.Context, baseURL string, wordlist string, outputFile string, maxRate int) error {
 	if wordlist == "" {
 		return fmt.Errorf("ffuf requires a wordlist path")
 	}
@@ -46,7 +61,7 @@ func (t *ToolBox) RunFfufWithFUZZ(ctx context.Context, baseURL string, wordlist 
 	if !strings.Contains(url, "FUZZ") {
 		url = baseURL + "/FUZZ"
 	}
-	args := t.buildFfufArgs(url, wordlist, outputFile)
+	args := t.buildFfufArgsWithRate(url, wordlist, outputFile, maxRate)
 	_, err := t.Runner.Run(ctx, ToolFfuf, args)
 	return err
 }

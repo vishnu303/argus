@@ -96,57 +96,61 @@ type RunConfig struct {
 
 // Files holds every output file path used across the workflow.
 type Files struct {
-	SubfinderOut        string
-	AssetfinderOut      string
-	Sublist3rOut        string
-	AmassOut            string
-	GithubSubsOut       string
-	WaybackOut          string
-	GauOut              string
-	UncoverOut          string
-	UncoverHostsOut     string
-	ConsolidatedSubs    string
-	HttpxInput          string
-	DnsxOut             string
-	ShufflednsOut       string
-	HttpxOut            string
-	HttpxLiveHosts      string
-	TlsxOut             string
-	NaabuOut            string
-	KatanaOut           string
-	GospiderOut         string
-	GoLinkFinderOut     string // deprecated: kept for resume compat
-	JSEndpointsOut      string
-	JSSecretsOut        string
-	JSSubdomainsOut     string
-	JSMetadataOut       string
-	HakrawlerOut        string // deprecated: kept for resume compat
-	X8Out               string
-	X8URLsOut           string
-	AllURLsRaw          string
-	AllURLsLive         string
-	AllURLsLiveJSON     string
-	JSURLsFile          string
-	ROIMetadataTargets  string
-	FfufOut             string
-	FfufDiscoveredURLs  string
-	NucleiOut           string
-	NucleiURLTargets    string
-	SubjackOut          string
-	ParamURLsFile       string
-	DalfoxOut           string
-	HttpxTechOut        string
-	NucleiWafOut        string
-	NucleiMisconfigOut  string
-	NucleiDASTOut       string
-	TakeoverCandidates  string
-	CnameRefreshOut     string // dedicated dnsx CNAME refresh (never clobbers DnsxOut)
-	ProxyScrapingConfig string // intermediate_files/proxy_scraping_config.toml
-	ProxyPool           string // intermediate_files/proxy_pool.txt
-	TlsSanNewSubs       string
-	TlsSanHttpxOut      string
-	TlsSanHttpxLive     string
-	X8Input             string
+	SubfinderOut          string
+	AssetfinderOut        string
+	Sublist3rOut          string
+	AmassOut              string
+	GithubSubsOut         string
+	WaybackOut            string
+	GauOut                string
+	UncoverOut            string
+	UncoverHostsOut       string
+	ConsolidatedSubs      string
+	HttpxInput            string
+	DnsxOut               string
+	ShufflednsOut         string
+	HttpxOut              string
+	HttpxLiveHosts        string
+	TlsxOut               string
+	NaabuOut              string
+	KatanaOut             string
+	GospiderOut           string
+	GoLinkFinderOut       string // deprecated: kept for resume compat
+	JSEndpointsOut        string
+	JSSecretsOut          string
+	JSSubdomainsOut       string
+	JSMetadataOut         string
+	HakrawlerOut          string // deprecated: kept for resume compat
+	X8Out                 string
+	X8URLsOut             string
+	AllURLsRaw            string
+	AllURLsLive           string
+	AllURLsLiveJSON       string
+	JSURLsFile            string
+	ROIMetadataTargets    string
+	FfufOut               string
+	FfufDiscoveredURLs    string
+	NucleiOut             string
+	NucleiURLTargets      string
+	SubjackOut            string
+	ParamURLsFile         string
+	DalfoxOut             string
+	HttpxTechOut          string
+	NucleiWafOut          string
+	NucleiMisconfigOut    string
+	NucleiDASTOut         string
+	TakeoverCandidates    string
+	CnameRefreshOut       string // dedicated dnsx CNAME refresh (never clobbers DnsxOut)
+	ProxyScrapingConfig   string // intermediate_files/proxy_scraping_config.toml
+	ProxyPool             string // intermediate_files/proxy_pool.txt
+	TlsSanNewSubs         string
+	TlsSanHttpxOut        string
+	TlsSanHttpxLive       string
+	JSSubdomainsHttpxOut  string
+	JSSubdomainsHttpxLive string
+	NaabuInput            string
+	X8Input               string
+	X8PrecheckOut         string
 }
 
 // newFiles builds all output paths from the result directory.
@@ -198,21 +202,25 @@ func newFiles(dir string) Files {
 		NucleiOut: jf(utils.FileNucleiVulns),
 		DalfoxOut: jf(utils.FileDalfoxXSS),
 		// Nuclei working files (URL target lists) stay in intermediate_files/
-		NucleiURLTargets:    j("nuclei_url_targets.txt"),
-		SubjackOut:          j("subjack_takeovers.txt"),
-		ParamURLsFile:       j("param_urls_live.txt"),
-		HttpxTechOut:        jf("httpx_tech.json"),
-		NucleiWafOut:        jf("nuclei_waf.json"),
-		NucleiMisconfigOut:  jf("nuclei_misconfig.json"),
-		NucleiDASTOut:       jf(utils.FileNucleiURLVulns),
-		TakeoverCandidates:  j("takeover_candidates.txt"),
-		CnameRefreshOut:     j("dnsx_cname_refresh.json"),
-		ProxyScrapingConfig: j("proxy_scraping_config.toml"),
-		ProxyPool:           j("proxy_pool.txt"),
-		TlsSanNewSubs:       j("tls_san_new_subs.txt"),
-		TlsSanHttpxOut:      j("tls_san_httpx_out.json"),
-		TlsSanHttpxLive:     j("tls_san_httpx_live.txt"),
-		X8Input:             j("x8_input.txt"),
+		NucleiURLTargets:      j("nuclei_url_targets.txt"),
+		SubjackOut:            j("subjack_takeovers.txt"),
+		ParamURLsFile:         j("param_urls_live.txt"),
+		HttpxTechOut:          jf("httpx_tech.json"),
+		NucleiWafOut:          jf("nuclei_waf.json"),
+		NucleiMisconfigOut:    jf("nuclei_misconfig.json"),
+		NucleiDASTOut:         jf(utils.FileNucleiURLVulns),
+		TakeoverCandidates:    j("takeover_candidates.txt"),
+		CnameRefreshOut:       j("dnsx_cname_refresh.json"),
+		ProxyScrapingConfig:   j("proxy_scraping_config.toml"),
+		ProxyPool:             j("proxy_pool.txt"),
+		TlsSanNewSubs:         j("tls_san_new_subs.txt"),
+		TlsSanHttpxOut:        j("tls_san_httpx_out.json"),
+		TlsSanHttpxLive:       j("tls_san_httpx_live.txt"),
+		JSSubdomainsHttpxOut:  j("js_subdomains_httpx_out.json"),
+		JSSubdomainsHttpxLive: j("js_subdomains_httpx_live.txt"),
+		NaabuInput:            j("naabu_input.txt"),
+		X8Input:               j("x8_input.txt"),
+		X8PrecheckOut:         j("x8_live_check.txt"),
 	}
 }
 
@@ -256,9 +264,13 @@ type Ctx struct {
 	LogFilePath string
 
 	// Proxy rotation
-	Rotator           *proxy_scraping.Rotator // mubeng background process (nil if not using auto-proxy)
-	ProxyTotalScraped int                     // total proxies found during fetch phase
-	ProxyTotalValid   int                     // proxies that passed target domain validation
+	Rotator            *proxy_scraping.Rotator // mubeng background process (nil if not using auto-proxy)
+	ProxyTotalScraped  int                     // total proxies found during fetch phase
+	ProxyTotalValid    int                     // proxies that passed target domain validation
+	ProxyLastRefreshed time.Time               // timestamp of last proxy harvest/revalidation
+
+	// Early passive WAF signals detected from Phase 2 (host -> WAF/CDN name)
+	WAFHosts map[string]string
 
 	// Findings
 	FfufTotalFindings int // total valid fuzzing discoveries
@@ -787,6 +799,9 @@ func stepRangeLabel(first, last int) string {
 
 func executeStep(c *Ctx, stepName string, fn flowkit.StepFunc[Ctx]) bool {
 	alreadyCompleted := c.State != nil && c.State.IsStepCompleted(stepName)
+	if !alreadyCompleted && stepName != "proxy_scraping" {
+		c.ensureFreshProxy()
+	}
 	if c.stepFailedThisRun != nil {
 		delete(c.stepFailedThisRun, stepName)
 	}

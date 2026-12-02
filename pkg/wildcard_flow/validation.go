@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	neturl "net/url"
 	"os"
 	"path/filepath"
@@ -264,8 +265,8 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 // Step 9 — Live Web Server Probing (Httpx)
 // ─────────────────────────────────────────────────────────────
 
-// stepHTTPProbing probes all consolidated subdomains with Httpx.
-// Returns true if the scan should be cancelled.
+// stepHTTPProbing probes resolved subdomains (plus Naabu open ports) with Httpx,
+// falling back to all consolidated subdomains if DNS resolution produced none.
 func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("http_probing", "Step 9: HTTP Probing & Liveness Check"); skipped {
 		return flowkit.StepResult{Cancelled: cancelled}
@@ -273,12 +274,7 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	writeEmptyFile(c.F.HttpxOut)
 	writeEmptyFile(c.F.HttpxLiveHosts)
 
-	// Merge ConsolidatedSubs and NaabuOut into HttpxInput
-	sources := []string{c.F.ConsolidatedSubs}
-	if utils.FileExists(c.F.NaabuOut) {
-		sources = append(sources, c.F.NaabuOut)
-	}
-	if err := utils.MergeAndDeduplicate(sources, c.F.HttpxInput); err != nil {
+	if err := prepareHttpxInput(c); err != nil {
 		c.markStepFailedSafe("http_probing", err)
 		logger.Error("Failed to prepare Httpx input: %v", err)
 		return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -302,6 +298,7 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 
 	if utils.FileExists(c.F.HttpxOut) {
 		collectLiveHostTargetsFromHttpx(c, c.F.HttpxOut, c.F.HttpxLiveHosts)
+		c.refreshPassiveWAFMap()
 	}
 
 	if c.ScanID > 0 && utils.FileExists(c.F.HttpxOut) {
@@ -347,6 +344,10 @@ func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 
 	// Host metadata enrichment (always attempted after step 9)
 	enrichHostMetadata(c)
+	c.refreshPassiveWAFMap()
+	if len(c.WAFHosts) > 0 {
+		logger.Info("Early passive WAF/CDN detection: %d protected hosts flagged for rate-safe fuzzing", len(c.WAFHosts))
+	}
 
 	c.markStepCompleteIfNoFailure("tls_analysis")
 	return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -450,73 +451,70 @@ func extractNewTlsxSANs(c *Ctx) []string {
 // reprobeSANSubdomains runs httpx on new SAN-discovered subdomains and merges
 // the results back into the consolidated outputs.
 func reprobeSANSubdomains(c *Ctx, newSANs []string) {
-	logger.SubStep("Re-probing %d new SAN-discovered subdomains...", len(newSANs))
-	sanSubsInputFile := c.F.TlsSanNewSubs
-	sanHttpxOutFile := c.F.TlsSanHttpxOut
-	sanHttpxLiveFile := c.F.TlsSanHttpxLive
-	writeEmptyFile(sanSubsInputFile)
-	writeEmptyFile(sanHttpxOutFile)
-	writeEmptyFile(sanHttpxLiveFile)
+	reprobeSubdomainsWithHttpx(c, newSANs, c.F.TlsSanNewSubs, c.F.TlsSanHttpxOut, c.F.TlsSanHttpxLive, "SAN")
+}
 
-	fSan, err := os.Create(sanSubsInputFile)
-	if err != nil {
+// reprobeSubdomainsWithHttpx runs httpx on newly discovered subdomains (from TLS
+// SANs or JS bundles), ingests live URLs into the DB, merges live hosts back into
+// HttpxLiveHosts, appends HttpxOut, and updates ConsolidatedSubs.
+func reprobeSubdomainsWithHttpx(c *Ctx, newSubs []string, inputPath, httpxOutPath, httpxLivePath, label string) {
+	if c == nil || len(newSubs) == 0 || c.Tb == nil || c.cancelled() {
 		return
 	}
-	for _, san := range newSANs {
-		_, _ = fSan.WriteString(san + "\n")
-	}
-	fSan.Close()
+	logger.SubStep("Re-probing %d new %s-discovered subdomains...", len(newSubs), label)
+	writeEmptyFile(inputPath)
+	writeEmptyFile(httpxOutPath)
+	writeEmptyFile(httpxLivePath)
 
-	// Run httpx on the new SAN subs. Wrapped in runWithSkip so
-	// the user can interrupt a slow SAN re-probe with the 's' key.
+	if err := utils.WriteLines(inputPath, newSubs); err != nil {
+		return
+	}
+
 	reprobeSkipped := false
-	if err := runWithSkip(c, "httpx (SAN re-probe)", func(sCtx context.Context) error {
-		return c.Tb.RunHttpx(sCtx, sanSubsInputFile, sanHttpxOutFile)
+	if err := runWithSkip(c, "httpx ("+label+" re-probe)", func(sCtx context.Context) error {
+		return c.Tb.RunHttpx(sCtx, inputPath, httpxOutPath)
 	}); err == ErrToolSkipped {
 		reprobeSkipped = true
 	}
 
-	// Process whatever output httpx produced — partial output may
-	// exist even when the run was skipped before completion.
-	if utils.FileExists(sanHttpxOutFile) {
+	if utils.FileExists(httpxOutPath) {
 		if c.ScanID > 0 {
-			scopedSanOut, cleanupSan, fErr := c.filterHttpxFileToScope(sanHttpxOutFile)
+			scopedOut, cleanupScoped, fErr := c.filterHttpxFileToScope(httpxOutPath)
 			if fErr != nil {
-				scopedSanOut = sanHttpxOutFile
-				cleanupSan = func() {}
+				scopedOut = httpxOutPath
+				cleanupScoped = func() {}
 			}
-			if _, err := ingest.ParseHttpxOutput(c.ScanID, scopedSanOut); err != nil {
-				logger.Warning("Failed to parse SAN httpx output: %v", err)
+			if _, err := ingest.ParseHttpxOutput(c.ScanID, scopedOut); err != nil {
+				logger.Warning("Failed to parse %s httpx output: %v", label, err)
 			}
-			cleanupSan()
+			cleanupScoped()
 		}
 
-		// Extract live hosts
-		sanLiveCount := collectLiveHostTargetsFromHttpx(c, sanHttpxOutFile, sanHttpxLiveFile)
-		if sanLiveCount > 0 {
-			reprobeLabel := ""
+		liveCount := collectLiveHostTargetsFromHttpx(c, httpxOutPath, httpxLivePath)
+		if liveCount > 0 {
+			skipLabel := ""
 			if reprobeSkipped {
-				reprobeLabel = " (partial)"
+				skipLabel = " (partial)"
 			}
-			logger.Result(sanLiveCount, "live hosts from SAN subdomains%s", reprobeLabel)
-			// Merge live hosts back (then re-collapse http/https dupes across files)
-			_ = utils.MergeAndDeduplicate([]string{c.F.HttpxLiveHosts, sanHttpxLiveFile}, c.F.HttpxLiveHosts)
+			logger.Result(liveCount, "live hosts from %s subdomains%s", label, skipLabel)
+			_ = utils.MergeAndDeduplicate([]string{c.F.HttpxLiveHosts, httpxLivePath}, c.F.HttpxLiveHosts)
 			dedupeHostURLsFile(c.F.HttpxLiveHosts)
 		}
 
-		// Append sanHttpxOutFile contents to c.F.HttpxOut
-		if fIn, err := os.Open(sanHttpxOutFile); err == nil {
-			fOut, openErr := os.OpenFile(c.F.HttpxOut, os.O_APPEND|os.O_WRONLY, 0644)
+		if fIn, err := os.Open(httpxOutPath); err == nil {
+			fOut, openErr := os.OpenFile(c.F.HttpxOut, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 			if openErr == nil {
 				_, _ = io.Copy(fOut, fIn)
 				fOut.Close()
 			}
 			fIn.Close()
 		}
+		c.refreshPassiveWAFMap()
 	}
 
-	// Merge new SANs back into ConsolidatedSubs
-	_ = utils.MergeAndDeduplicate([]string{c.F.ConsolidatedSubs, sanSubsInputFile}, c.F.ConsolidatedSubs)
+	if c.F.ConsolidatedSubs != "" {
+		_ = utils.MergeAndDeduplicate([]string{c.F.ConsolidatedSubs, inputPath}, c.F.ConsolidatedSubs)
+	}
 }
 
 // enrichHostMetadata marks all live hosts in the DB and collects lightweight
@@ -615,8 +613,8 @@ func rankLiveHosts(scanID int64, hosts []string) []string {
 // Step 8 — Port Scanning (Naabu)
 // ─────────────────────────────────────────────────────────────
 
-// stepPortScanning runs Naabu against all discovered subdomains.
-// Returns true if the scan should be cancelled.
+// stepPortScanning runs Naabu against DNS-resolved hosts/unique IPs (falling
+// back to all consolidated subdomains if DNS resolution produced none).
 func stepPortScanning(c *Ctx) flowkit.StepResult {
 	if skipped, cancelled := c.resumeOrSkip("port_scanning", "Step 8: Port Scanning"); skipped {
 		return flowkit.StepResult{Cancelled: cancelled}
@@ -629,12 +627,12 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 		c.markStepCompleteIfNoFailure("port_scanning")
 	} else {
 		logger.ToolStart("Naabu")
-		inputCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
-		logger.FileDebug("naabu input: %s (%d hosts) out=%s", c.F.ConsolidatedSubs, inputCount, c.F.NaabuOut)
+		naabuInput, ipToHosts, inputCount := prepareNaabuInput(c)
+		logger.FileDebug("naabu input: %s (%d targets) out=%s", naabuInput, inputCount, c.F.NaabuOut)
 
 		var naabuSkipped bool
 		if err := runWithSkip(c, "naabu", func(sCtx context.Context) error {
-			return c.Tb.RunNaabuList(sCtx, c.F.ConsolidatedSubs, c.F.NaabuOut)
+			return c.Tb.RunNaabuList(sCtx, naabuInput, c.F.NaabuOut)
 		}); err != nil {
 			if err == ErrToolSkipped {
 				naabuSkipped = true
@@ -644,6 +642,7 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 			}
 		}
 		if utils.FileExists(c.F.NaabuOut) {
+			expandNaabuIPsToHosts(c.F.NaabuOut, ipToHosts)
 			c.filterNaabuFileInPlace(c.F.NaabuOut)
 		}
 		// Parse and log results regardless of skip/success — partial output may exist
@@ -659,6 +658,281 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 		c.markStepCompleteIfNoFailure("port_scanning")
 	}
 	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+const maxNaabuHostsPerIP = 50
+
+// collectResolvedDNSxRecords reads dnsx_resolved.json and returns in-scope
+// resolved hostnames plus a map of allowed IP -> hostnames sharing that IP.
+func collectResolvedDNSxRecords(c *Ctx) ([]string, map[string][]string) {
+	if c == nil || !utils.FileExists(c.F.DnsxOut) {
+		return nil, nil
+	}
+	f, err := os.Open(c.F.DnsxOut)
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
+
+	type dnsxRec struct {
+		Host string   `json:"host"`
+		A    []string `json:"a"`
+		AAAA []string `json:"aaaa"`
+	}
+
+	var hosts []string
+	seenHost := make(map[string]bool)
+	ipToHosts := make(map[string][]string)
+	ipHostSeen := make(map[string]map[string]bool)
+
+	scanner := utils.NewLargeScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec dnsxRec
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
+		if host == "" || !c.hostInScope(host) {
+			continue
+		}
+
+		allIPs := append(append([]string(nil), rec.A...), rec.AAAA...)
+		hasAllowedIP := false
+		for _, rawIP := range allIPs {
+			ip := strings.TrimSpace(rawIP)
+			if net.ParseIP(ip) == nil || !c.ipAllowed(ip) {
+				continue
+			}
+			hasAllowedIP = true
+			if ipHostSeen[ip] == nil {
+				ipHostSeen[ip] = make(map[string]bool)
+			}
+			if !ipHostSeen[ip][host] && len(ipToHosts[ip]) < maxNaabuHostsPerIP {
+				ipHostSeen[ip][host] = true
+				ipToHosts[ip] = append(ipToHosts[ip], host)
+			}
+		}
+		if len(allIPs) > 0 && !hasAllowedIP {
+			continue
+		}
+		if !seenHost[host] {
+			seenHost[host] = true
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts, ipToHosts
+}
+
+func collectResolvedSubdomains(c *Ctx) ([]string, map[string][]string) {
+	resolvedHosts, ipToHosts := collectResolvedDNSxRecords(c)
+	seen := make(map[string]bool, len(resolvedHosts))
+	for _, h := range resolvedHosts {
+		seen[h] = true
+	}
+
+	if c != nil && utils.FileExists(c.F.ShufflednsOut) {
+		if lines, err := utils.ReadNonEmptyLines(c.F.ShufflednsOut); err == nil {
+			for _, line := range lines {
+				h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(line), "."))
+				if h != "" && !seen[h] && c.hostInScope(h) {
+					seen[h] = true
+					resolvedHosts = append(resolvedHosts, h)
+				}
+			}
+		}
+	}
+	return resolvedHosts, ipToHosts
+}
+
+// prepareNaabuInput deduplicates resolved hosts by IP so naabu scans each unique
+// IP once, while retaining unmapped hosts (e.g. shuffledns additions). Falls back
+// to ConsolidatedSubs if DNS resolution yielded nothing.
+func prepareNaabuInput(c *Ctx) (string, map[string][]string, int) {
+	resolvedHosts, ipToHosts := collectResolvedSubdomains(c)
+	if len(resolvedHosts) == 0 || c.F.NaabuInput == "" {
+		cnt, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
+		return c.F.ConsolidatedSubs, nil, cnt
+	}
+
+	mappedHosts := make(map[string]bool)
+	targets := make([]string, 0, len(ipToHosts)+len(resolvedHosts))
+	for ip, hosts := range ipToHosts {
+		targets = append(targets, ip)
+		for _, h := range hosts {
+			mappedHosts[h] = true
+		}
+	}
+	for _, h := range resolvedHosts {
+		if !mappedHosts[h] {
+			targets = append(targets, h)
+		}
+	}
+	slices.Sort(targets)
+
+	if err := utils.WriteLines(c.F.NaabuInput, targets); err != nil {
+		cnt, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
+		return c.F.ConsolidatedSubs, nil, cnt
+	}
+	return c.F.NaabuInput, ipToHosts, len(targets)
+}
+
+// expandNaabuIPsToHosts maps IP:port lines emitted by Naabu back to all in-scope
+// virtual hostnames that share that IP so downstream HTTP probing preserves SNI/Host headers.
+func expandNaabuIPsToHosts(naabuOutPath string, ipToHosts map[string][]string) {
+	if len(ipToHosts) == 0 || !utils.FileExists(naabuOutPath) {
+		return
+	}
+	lines, err := utils.ReadNonEmptyLines(naabuOutPath)
+	if err != nil || len(lines) == 0 {
+		return
+	}
+
+	var expanded []string
+	seen := make(map[string]bool, len(lines))
+	addLine := func(l string) {
+		if l != "" && !seen[l] {
+			seen[l] = true
+			expanded = append(expanded, l)
+		}
+	}
+
+	for _, line := range lines {
+		h, pStr, splitErr := net.SplitHostPort(line)
+		if splitErr == nil {
+			if hosts, ok := ipToHosts[strings.Trim(h, "[]")]; ok && len(hosts) > 0 {
+				for _, host := range hosts {
+					addLine(net.JoinHostPort(host, pStr))
+				}
+				continue
+			}
+		}
+		addLine(line)
+	}
+	_ = utils.WriteLines(naabuOutPath, expanded)
+}
+
+func prepareHttpxInput(c *Ctx) error {
+	resolvedHosts, _ := collectResolvedSubdomains(c)
+	var sources []string
+	tmpResolved := ""
+	if len(resolvedHosts) > 0 {
+		tmp, err := os.CreateTemp(filepath.Dir(c.F.HttpxInput), "httpx_resolved_*.txt")
+		if err == nil {
+			tmpResolved = tmp.Name()
+			_ = tmp.Close()
+			if wErr := utils.WriteLines(tmpResolved, resolvedHosts); wErr == nil {
+				sources = append(sources, tmpResolved)
+			} else {
+				_ = os.Remove(tmpResolved)
+				tmpResolved = ""
+			}
+		}
+	}
+	if tmpResolved != "" {
+		defer os.Remove(tmpResolved)
+	}
+	if len(sources) == 0 {
+		sources = append(sources, c.F.ConsolidatedSubs)
+	}
+	if utils.FileExists(c.F.NaabuOut) {
+		sources = append(sources, c.F.NaabuOut)
+	}
+	return utils.MergeAndDeduplicate(sources, c.F.HttpxInput)
+}
+
+var passiveWAFSignatures = []struct {
+	marker string
+	label  string
+}{
+	{"cloudflare", "Cloudflare"},
+	{"cf-ray", "Cloudflare"},
+	{"__cf_bm", "Cloudflare"},
+	{"akamaighost", "Akamai"},
+	{"akamai", "Akamai"},
+	{"x-akamai-", "Akamai"},
+	{"imperva", "Imperva"},
+	{"incapsula", "Imperva"},
+	{"x-iinfo", "Imperva"},
+	{"visid_incap", "Imperva"},
+	{"aws waf", "AWS WAF"},
+	{"awswaf", "AWS WAF"},
+	{"x-amzn-waf", "AWS WAF"},
+	{"cloudfront", "CloudFront"},
+	{"x-amz-cf-id", "CloudFront"},
+	{"sucuri", "Sucuri"},
+	{"x-sucuri-id", "Sucuri"},
+	{"big-ip", "F5 BIG-IP"},
+	{"bigip", "F5 BIG-IP"},
+	{"datadome", "DataDome"},
+	{"x-datadome", "DataDome"},
+	{"wordfence", "Wordfence"},
+	{"modsecurity", "ModSecurity"},
+	{"mod_security", "ModSecurity"},
+	{"fastly", "Fastly"},
+	{"barracuda", "Barracuda"},
+}
+
+func detectWAFLabel(text string) string {
+	lower := strings.ToLower(text)
+	for _, sig := range passiveWAFSignatures {
+		if strings.Contains(lower, sig.marker) {
+			return sig.label
+		}
+	}
+	return ""
+}
+
+// refreshPassiveWAFMap inspects httpx tech/web-server outputs and collected
+// host_metadata headers to record WAF/CDN-fronted hosts in c.WAFHosts without
+// sending noisy active WAF payloads.
+func (c *Ctx) refreshPassiveWAFMap() {
+	if c == nil {
+		return
+	}
+	if c.WAFHosts == nil {
+		c.WAFHosts = make(map[string]string)
+	}
+	if utils.FileExists(c.F.HttpxOut) {
+		if f, err := os.Open(c.F.HttpxOut); err == nil {
+			type httpxWAFProbe struct {
+				URL       string   `json:"url"`
+				Tech      []string `json:"tech"`
+				WebServer string   `json:"webserver"`
+			}
+			scanner := utils.NewLargeScanner(f)
+			for scanner.Scan() {
+				var rec httpxWAFProbe
+				if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
+					continue
+				}
+				host := hostFromRawURL(rec.URL)
+				if host == "" {
+					continue
+				}
+				if label := detectWAFLabel(strings.Join(rec.Tech, " ") + " " + rec.WebServer); label != "" {
+					c.WAFHosts[host] = label
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	if c.ScanID > 0 {
+		if metas, err := database.GetHostMetadata(c.ScanID); err == nil {
+			for _, m := range metas {
+				host := strings.ToLower(strings.TrimSpace(m.Host))
+				if host == "" || m.HeadersJSON == "" {
+					continue
+				}
+				if label := detectWAFLabel(m.HeadersJSON); label != "" {
+					c.WAFHosts[host] = label
+				}
+			}
+		}
+	}
 }
 
 func (c *Ctx) filterSubsToScope(filePath string) {

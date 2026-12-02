@@ -41,6 +41,10 @@ All installers within `pkg/setup/` (e.g., `go_tools.go`, `python_tools.go`, `mas
 
 ## Process Group Isolation (PGID Execution Invariants)
 
+External processes launched via `pkg/runner/` (`NativeRunner`, `DockerRunner`) share `executeCmd` with:
+- **Streaming & Memory Caps:** Stdout-emitting tools (`gau`, `waybackurls`, `gospider`, `assetfinder`, `jsluice`, `metabigor`) stream line-by-line via `runner.WithStdoutFilterFile` in $O(1)$ RAM so huge outputs never buffer fully in memory and partial lines survive timeouts/skips; unstreamed buffers are capacity-capped (`32 MiB` stdout, `1 MiB` stderr).
+- **Smart Retry Classification:** `retryRun` checks `isPermanentError` to avoid wasting retries/delays on missing binaries, unsupported Docker stubs, or invalid CLI flags.
+
 External processes launched by workflow runners can spawn multi-tiered child processes (e.g., subprocess shells, secondary scrapers). To prevent orphan zombie processes when scans cancel or time out:
 - **Set PGID:** Standard external commands executed outside the `pkg/runner` package (e.g., custom scripts, raw command calls) must be group-isolated. Ensure you configure `Setpgid: true` inside the system attributes (`SysProcAttr`):
   ```go

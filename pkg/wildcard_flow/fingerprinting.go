@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -36,17 +37,10 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	// 1. HTTPX Tech Detection
+	// 1. HTTPX Tech Detection — reuse Step 9 / reprobe fingerprints in HttpxOut
+	// when present, only probing any live hosts missing from HttpxOut.
 	if utils.FileExists(c.F.HttpxLiveHosts) {
-		logger.ToolStart("HTTPX Tech Detection")
-		if err := runWithSkip(c, "httpx-tech", func(sCtx context.Context) error {
-			return c.Tb.RunHttpxFingerprint(sCtx, c.F.HttpxLiveHosts, c.F.HttpxTechOut)
-		}); err != nil {
-			if err != ErrToolSkipped {
-				c.markStepFailedSafe("tech_waf_fingerprinting", err)
-				logger.ToolFail("HTTPX Tech Detection", err.Error())
-			}
-		}
+		runTechFingerprinting(c)
 	} else {
 		logger.ToolSkip("HTTPX Tech Detection", "no live hosts")
 	}
@@ -97,6 +91,136 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 
 	c.markStepCompleteIfNoFailure("tech_waf_fingerprinting")
 	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+// runTechFingerprinting builds HttpxTechOut by reusing tech-detect records
+// already collected during Step 9 (HttpxOut) and reprobes, invoking httpx only
+// for live hosts not yet present in HttpxOut.
+func runTechFingerprinting(c *Ctx) {
+	liveHosts, _ := utils.ReadNonEmptyLines(c.F.HttpxLiveHosts)
+	if len(liveHosts) == 0 {
+		logger.ToolSkip("HTTPX Tech Detection", "no live hosts")
+		return
+	}
+
+	covered, reusedLines := collectExistingHttpxTechLines(c.F.HttpxOut)
+	var missing []string
+	for _, h := range liveHosts {
+		key := strings.ToLower(strings.TrimSpace(h))
+		if key != "" && !covered[key] {
+			missing = append(missing, h)
+		}
+	}
+
+	if len(reusedLines) > 0 {
+		_ = utils.WriteLines(c.F.HttpxTechOut, reusedLines)
+	}
+
+	if len(missing) == 0 {
+		logger.Info("HTTPX Tech Detection: reused fingerprints from %d live host records", len(reusedLines))
+		return
+	}
+
+	inputPath := c.F.HttpxLiveHosts
+	tmpMissing := ""
+	tmpOut := ""
+	if len(reusedLines) > 0 {
+		if f, err := os.CreateTemp(filepath.Dir(c.F.HttpxTechOut), "httpx_tech_missing_*.txt"); err == nil {
+			tmpMissing = f.Name()
+			_ = f.Close()
+			if wErr := utils.WriteLines(tmpMissing, missing); wErr == nil {
+				inputPath = tmpMissing
+			} else {
+				_ = os.Remove(tmpMissing)
+				tmpMissing = ""
+			}
+		}
+		if f, err := os.CreateTemp(filepath.Dir(c.F.HttpxTechOut), "httpx_tech_delta_*.json"); err == nil {
+			tmpOut = f.Name()
+			_ = f.Close()
+		}
+	}
+	if tmpMissing != "" {
+		defer os.Remove(tmpMissing)
+	}
+	if tmpOut != "" {
+		defer os.Remove(tmpOut)
+	}
+
+	outTarget := c.F.HttpxTechOut
+	if tmpOut != "" {
+		outTarget = tmpOut
+	}
+
+	logger.ToolStart("HTTPX Tech Detection")
+	if err := runWithSkip(c, "httpx-tech", func(sCtx context.Context) error {
+		return c.Tb.RunHttpxFingerprint(sCtx, inputPath, outTarget)
+	}); err != nil {
+		if err != ErrToolSkipped {
+			c.markStepFailedSafe("tech_waf_fingerprinting", err)
+			logger.ToolFail("HTTPX Tech Detection", err.Error())
+		}
+	}
+
+	if tmpOut != "" && utils.FileExists(tmpOut) {
+		appendFileLines(tmpOut, c.F.HttpxTechOut)
+	}
+}
+
+func collectExistingHttpxTechLines(httpxOutPath string) (map[string]bool, []string) {
+	covered := make(map[string]bool)
+	if !utils.FileExists(httpxOutPath) {
+		return covered, nil
+	}
+	f, err := os.Open(httpxOutPath)
+	if err != nil {
+		return covered, nil
+	}
+	defer f.Close()
+
+	var lines []string
+	seenLine := make(map[string]bool)
+	scanner := utils.NewLargeScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.URL == "" {
+			continue
+		}
+		covered[strings.ToLower(strings.TrimSpace(rec.URL))] = true
+		if !seenLine[line] {
+			seenLine[line] = true
+			lines = append(lines, line)
+		}
+	}
+	return covered, lines
+}
+
+func appendFileLines(srcPath, dstPath string) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dstPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer out.Close()
+
+	scanner := utils.NewLargeScanner(in)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			_, _ = out.WriteString(line + "\n")
+		}
+	}
 }
 
 // sendWafNotifications sends alerts explicitly for WAF findings
