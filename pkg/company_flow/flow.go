@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/vishnu303/argus/pkg/config"
@@ -100,6 +101,13 @@ func (c *Ctx) cancelled() bool {
 
 // Run executes the full Company Reconnaissance Workflow.
 func Run(cfg RunConfig) error {
+	_, err := RunWithDomains(cfg)
+	return err
+}
+
+// RunWithDomains executes the Company Reconnaissance Workflow and returns
+// the deduplicated, validated root domains discovered in root_domains.txt.
+func RunWithDomains(cfg RunConfig) ([]string, error) {
 	startTime := time.Now()
 
 	// ── Context & signal plumbing ────────────────────────────
@@ -128,12 +136,12 @@ func Run(cfg RunConfig) error {
 	stateMgr := scan.NewManager(paths.StateDir())
 	scanID, scanState, err := prepareCompanyScan(&cfg, stateMgr, configJSON)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if cfg.ResultDir != "" {
 		if err := os.MkdirAll(cfg.ResultDir, 0755); err != nil {
-			return fmt.Errorf("cannot create result dir %q: %w", cfg.ResultDir, err)
+			return nil, fmt.Errorf("cannot create result dir %q: %w", cfg.ResultDir, err)
 		}
 	}
 
@@ -151,7 +159,7 @@ func Run(cfg RunConfig) error {
 			if scanID > 0 {
 				_ = database.UpdateScanStatus(scanID, database.StatusFailed)
 			}
-			return fmt.Errorf("cannot create scan state: %w", err)
+			return nil, fmt.Errorf("cannot create scan state: %w", err)
 		}
 		scanState = created
 	} else {
@@ -200,12 +208,38 @@ func Run(cfg RunConfig) error {
 	} {
 		if executeStep(c, step.name, step.fn) {
 			finalizeScan(c, database.StatusCancelled)
-			return nil
+			return nil, nil
 		}
 	}
 
 	finalizeScan(c, database.StatusCompleted)
-	return nil
+	return DiscoverRootDomains(c.ResultDir), nil
+}
+
+// DiscoverRootDomains reads root_domains.txt from resultDir and returns
+// unique, validated lowercase root domains in first-seen order.
+func DiscoverRootDomains(resultDir string) []string {
+	if resultDir == "" {
+		return nil
+	}
+	path := filepath.Join(resultDir, "root_domains.txt")
+	lines, err := utils.ReadNonEmptyLines(path)
+	if err != nil || len(lines) == 0 {
+		return nil
+	}
+	var domains []string
+	seen := make(map[string]bool)
+	for _, line := range lines {
+		for _, tok := range strings.Fields(line) {
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(tok), "."))
+			if d == "" || seen[d] || utils.ValidateDomain(d) != nil {
+				continue
+			}
+			seen[d] = true
+			domains = append(domains, d)
+		}
+	}
+	return domains
 }
 
 func prepareCompanyScan(cfg *RunConfig, stateMgr *scan.Manager, configJSON []byte) (int64, *scan.State, error) {

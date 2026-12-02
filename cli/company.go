@@ -13,6 +13,7 @@ import (
 
 	cf "github.com/vishnu303/argus/pkg/company_flow"
 	"github.com/vishnu303/argus/pkg/logger"
+	wf "github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -26,6 +27,7 @@ var (
 	skipAmassIntel   bool
 	companyProxy     string
 	companyRateLimit int
+	cascadeWildcard  bool
 )
 
 // ─────────────────────────────────────────────────────────────
@@ -41,6 +43,7 @@ Runs a full organization discovery workflow:
   2. Root Domain Discovery (Amass Intel) [Optional, --skip-amass-intel]
   3. Cloud Enumeration (Cloud Enum) [Optional, --skip-cloud-enum]
 
+Pass --wildcard to automatically launch wildcard recon on discovered root domains.
 All results are stored in the database for querying and reporting.
 `,
 	Run: runCompany,
@@ -54,6 +57,7 @@ func init() {
 	companyCmd.Flags().StringVar(&companyProxy, "proxy", "", "Proxy URL for target-facing tools (e.g., socks5://127.0.0.1:9050)")
 	companyCmd.Flags().IntVar(&companyRateLimit, "rate-limit", 0, "Global rate limit (requests/sec) for all tools (0 = per-tool defaults)")
 	companyCmd.Flags().BoolVar(&saveLog, "log", false, "Save scan output to ~/.argus/logs/ (plain text, ANSI stripped)")
+	companyCmd.Flags().BoolVar(&cascadeWildcard, "wildcard", false, "Automatically run wildcard recon on discovered root domains")
 	companyCmd.PostRun = func(cmd *cobra.Command, args []string) { resetCompanyFlags() }
 	_ = companyCmd.MarkFlagRequired("name")
 	rootCmd.AddCommand(companyCmd)
@@ -67,6 +71,7 @@ func resetCompanyFlags() {
 	companyProxy = ""
 	companyRateLimit = 0
 	saveLog = false
+	cascadeWildcard = false
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -94,7 +99,7 @@ func runCompany(cmd *cobra.Command, args []string) {
 
 	overrideConfigOverrides(companyProxy, companyRateLimit)
 
-	if err := cf.Run(cf.RunConfig{
+	domains, err := cf.RunWithDomains(cf.RunConfig{
 		Company:        safe,
 		ResultDir:      resultDir,
 		Mode:           Mode,
@@ -104,8 +109,53 @@ func runCompany(cmd *cobra.Command, args []string) {
 		SkipAmassIntel: skipAmassIntel,
 		SkipCloudEnum:  skipCloudEnum,
 		SaveLog:        saveLog,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Error("Company scan failed: %v", err)
+		return
+	}
+
+	if cascadeWildcard {
+		cascadeCompanyDomains(domains)
+	}
+}
+
+func cascadeCompanyDomains(domains []string) {
+	if len(domains) == 0 {
+		logger.Info("No valid root domains discovered to cascade into wildcard scans")
+		return
+	}
+	logger.Info("Cascading %d discovered root domain(s) into wildcard recon...", len(domains))
+
+	var token, wl, dnsWl, resolvers string
+	if Cfg != nil {
+		token = Cfg.GetAPIKey("github")
+		wl = Cfg.General.Wordlists.Directories
+		dnsWl = Cfg.General.Wordlists.Subdomains
+		resolvers = Cfg.General.ResolversFile
+	}
+
+	for _, domain := range domains {
+		domainDir, err := CreateOutputDir(domain)
+		if err != nil {
+			logger.Error("Skipping cascade for %s — error creating output dir: %v", domain, err)
+			continue
+		}
+		if err := wf.Run(wf.RunConfig{
+			Domain:          domain,
+			ResultDir:       domainDir,
+			Mode:            Mode,
+			Verbose:         Verbose,
+			Cfg:             Cfg,
+			WordlistPath:    wl,
+			DNSWordlistPath: dnsWl,
+			ResolversPath:   resolvers,
+			GitHubToken:     token,
+			GenerateReport:  true,
+			SaveLog:         saveLog,
+		}); err != nil {
+			logger.Error("Cascaded wildcard scan for %s failed: %v", domain, err)
+		}
 	}
 }
 

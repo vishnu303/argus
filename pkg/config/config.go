@@ -215,6 +215,7 @@ type NucleiConfig struct {
 }
 
 type DalfoxConfig struct {
+	Concurrency    int   `yaml:"concurrency"`      // concurrent worker threads for XSS fuzzing (default: 20)
 	MaxURLs        int   `yaml:"max_urls"`         // cap parameterized URLs (default: 500)
 	SkipThirdParty *bool `yaml:"skip_third_party"` // filter non-target domains (default: true)
 	MaxTimeout     int   `yaml:"max_timeout_min"`  // hard process timeout per run in minutes (default: 120)
@@ -238,10 +239,11 @@ type NaabuConfig struct {
 }
 
 type FfufConfig struct {
-	Threads    int   `yaml:"threads"`         // concurrent fuzzing threads (default: 50)
-	Timeout    int   `yaml:"timeout"`         // per-request timeout in seconds (default: 10)
-	MatchCodes []int `yaml:"match_codes"`     // HTTP status codes to report as findings (default: 200,201,204,301,...)
-	MaxTimeout int   `yaml:"max_timeout_min"` // hard process timeout per ffuf run in minutes (default: 180)
+	Threads         int   `yaml:"threads"`          // concurrent fuzzing threads per host (default: 50)
+	HostConcurrency int   `yaml:"host_concurrency"` // concurrent hosts to fuzz in parallel (default: 4)
+	Timeout         int   `yaml:"timeout"`          // per-request timeout in seconds (default: 10)
+	MatchCodes      []int `yaml:"match_codes"`      // HTTP status codes to report as findings (default: 200,201,204,301,...)
+	MaxTimeout      int   `yaml:"max_timeout_min"`  // hard process timeout per ffuf run in minutes (default: 180)
 }
 
 type KatanaConfig struct {
@@ -349,6 +351,9 @@ type ProxyScrapingConfig struct {
 
 	// Rotate proxy after every N requests (default: 1 = every request)
 	RotateEvery int `yaml:"rotate_every"`
+
+	// Re-validate/refresh scraped proxy pool after this many minutes (default: 30; 0 disables)
+	RefreshIntervalMin int `yaml:"refresh_interval_min"`
 }
 
 // expectedKeys maps each config path ("" for root, "general",
@@ -542,11 +547,12 @@ func DefaultConfig() *Config {
 				SkipValidation: false,
 			},
 			ProxyScraping: ProxyScrapingConfig{
-				TimeoutMin:    10,
-				MaxConcurrent: 256,
-				ProxyTypes:    []string{"socks5", "http", "socks4"},
-				RotateMethod:  "random",
-				RotateEvery:   1,
+				TimeoutMin:         10,
+				MaxConcurrent:      256,
+				ProxyTypes:         []string{"socks5", "http", "socks4"},
+				RotateMethod:       "random",
+				RotateEvery:        1,
+				RefreshIntervalMin: 30,
 			},
 		},
 		// APIKeys starts empty; runtime resolution via GetAPIKey() handles env
@@ -588,12 +594,14 @@ func DefaultConfig() *Config {
 				Timeout: 240,
 			},
 			Ffuf: FfufConfig{
-				Threads:    50,
-				Timeout:    10,
-				MatchCodes: []int{200, 201, 204, 301, 302, 307, 401, 403, 405, 500},
-				MaxTimeout: 180,
+				Threads:         50,
+				HostConcurrency: 4,
+				Timeout:         10,
+				MatchCodes:      []int{200, 201, 204, 301, 302, 307, 401, 403, 405, 500},
+				MaxTimeout:      180,
 			},
 			Dalfox: DalfoxConfig{
+				Concurrency:    20,
 				MaxURLs:        DefaultMaxURLs,
 				SkipThirdParty: newBool(true),
 				MaxTimeout:     DefaultHTTPTimeout,

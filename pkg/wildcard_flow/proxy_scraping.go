@@ -5,7 +5,8 @@
 // then starts mubeng as a background rotating proxy server so all
 // subsequent tools route through different IP addresses.
 //
-// Runs once at Step 1 only — proxy pool is not re-scraped between phases.
+// Runs once at Step 1 to initialize the pool, then automatically revalidates
+// and refreshes stale/dead proxies before downstream steps during long scans.
 //
 // Activation:  --auto-proxy flag (skipped otherwise)
 // Override:    --proxy takes precedence (manual proxy always wins)
@@ -45,7 +46,7 @@ func stepProxyScraping(c *Ctx) flowkit.StepResult {
 
 	// ── Resume check ────────────────────────────────────────
 	if skipped, cancelled := c.resumeOrSkip(stepName, "Proxy Scraping + Rotation (mubeng)"); skipped {
-		if !cancelled && c.AutoProxy && c.Proxy == "" {
+		if !cancelled && c.AutoProxy && c.Proxy == "" && c.hasPendingStepsAfter(stepName) {
 			c.restoreProxyRotatorOnResume()
 		}
 		return flowkit.StepResult{Cancelled: c.cancelled()}
@@ -57,25 +58,29 @@ func stepProxyScraping(c *Ctx) flowkit.StepResult {
 	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
-// runProxyScrapingAndRotation scrapes proxies, validates them against the target,
-// and starts a mubeng rotator. Called once at Step 1; the pool persists for the
-// remainder of the scan.
-func (c *Ctx) runProxyScrapingAndRotation() {
-	if c.Rotator != nil {
-		logger.Info("Stopping existing proxy rotator...")
-		c.Rotator.Stop()
-		c.Rotator = nil
-		c.Proxy = ""
-		if c.Cfg != nil {
-			c.Cfg.General.Proxy = ""
+const minHealthyProxies = 3
+
+func (c *Ctx) hasPendingStepsAfter(stepName string) bool {
+	if c == nil || c.State == nil {
+		return true
+	}
+	seen := false
+	for _, s := range wildcardStepRegistry() {
+		if s.name == stepName {
+			seen = true
+			continue
+		}
+		if seen && !c.State.IsStepCompleted(s.name) {
+			return true
 		}
 	}
+	return false
+}
 
+func (c *Ctx) proxyHarvestConfig() proxy_scraping.HarvestConfig {
 	timeoutMin := 10
 	maxConcurrent := 512
 	proxyTypes := []string{"socks5", "http", "socks4"}
-	rotateMethod := "random"
-	rotateEvery := 1
 
 	if c.Cfg != nil {
 		scrapeCfg := c.Cfg.General.ProxyScraping
@@ -88,54 +93,77 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 		if len(scrapeCfg.ProxyTypes) > 0 {
 			proxyTypes = scrapeCfg.ProxyTypes
 		}
-		if scrapeCfg.RotateMethod != "" {
-			rotateMethod = scrapeCfg.RotateMethod
-		}
-		if scrapeCfg.RotateEvery > 0 {
-			rotateEvery = scrapeCfg.RotateEvery
-		}
 	}
 
-	harvestCfg := proxy_scraping.HarvestConfig{
+	return proxy_scraping.HarvestConfig{
 		TimeoutMin:    timeoutMin,
 		ProxyTypes:    proxyTypes,
 		MaxConcurrent: maxConcurrent,
 		OutputDir:     filepath.Join(c.ResultDir, "intermediate_files"),
 	}
+}
 
+func (c *Ctx) proxyRotatorConfig(proxyListFile, listenAddr string) proxy_scraping.RotatorConfig {
+	rotateMethod := "random"
+	rotateEvery := 1
+	if c.Cfg != nil {
+		if c.Cfg.General.ProxyScraping.RotateMethod != "" {
+			rotateMethod = c.Cfg.General.ProxyScraping.RotateMethod
+		}
+		if c.Cfg.General.ProxyScraping.RotateEvery > 0 {
+			rotateEvery = c.Cfg.General.ProxyScraping.RotateEvery
+		}
+	}
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+	return proxy_scraping.RotatorConfig{
+		ProxyListFile: proxyListFile,
+		ListenAddr:    listenAddr,
+		RotateEvery:   rotateEvery,
+		Method:        rotateMethod,
+		Verbose:       c.Verbose,
+	}
+}
+
+func (c *Ctx) proxyRefreshInterval() time.Duration {
+	if c.Cfg == nil {
+		return 30 * time.Minute
+	}
+	mins := c.Cfg.General.ProxyScraping.RefreshIntervalMin
+	if mins <= 0 {
+		return 0
+	}
+	return time.Duration(mins) * time.Minute
+}
+
+func (c *Ctx) stopRotator() {
+	if c.Rotator == nil {
+		return
+	}
+	c.Rotator.Stop()
+	c.Rotator = nil
+	c.applyRotatorProxy("")
+}
+
+// runProxyScrapingAndRotation scrapes proxies, validates them against the target,
+// and starts a mubeng rotator.
+func (c *Ctx) runProxyScrapingAndRotation() {
+	if c.Rotator != nil {
+		logger.Info("Stopping existing proxy rotator...")
+		c.stopRotator()
+	}
+
+	harvestCfg := c.proxyHarvestConfig()
 	logger.ToolStart("Proxy Scraping")
 
-	type harvestOutcome struct {
-		res *proxy_scraping.HarvestResult
-		err error
-	}
-	outcomeCh := make(chan harvestOutcome, 1)
-	var harvestSkipped bool
-
-	err := runWithSkip(c, "mubeng proxy check", func(sCtx context.Context) error {
-		res, hErr := proxy_scraping.RunHarvest(sCtx, harvestCfg)
-		outcomeCh <- harvestOutcome{res: res, err: hErr}
-		return hErr
+	result, harvestSkipped, harvestErr := c.runHarvestWithSkip("mubeng proxy check", func(sCtx context.Context) (*proxy_scraping.HarvestResult, error) {
+		return proxy_scraping.RunHarvest(sCtx, harvestCfg)
 	})
-
-	if err == ErrToolSkipped {
-		harvestSkipped = true
-	}
-
-	var result *proxy_scraping.HarvestResult
-	var harvestErr error
-	select {
-	case out := <-outcomeCh:
-		result = out.res
-		harvestErr = out.err
-	default:
-	}
-
 	if harvestErr != nil && !harvestSkipped {
 		logger.ToolFail("Proxy Scraping", harvestErr.Error())
 		return
 	}
-
 	if result == nil || result.TotalValid == 0 {
 		logger.ToolSkip("Proxy Scraping", "no valid proxies found")
 		return
@@ -152,16 +180,35 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 		result.TotalScraped, result.TotalValid, label,
 		result.Duration.Round(time.Second))
 
-	logger.ToolStart("mubeng")
+	c.startRotatorWithPool(result.ProxyListFile, "", result.TotalValid, false)
+}
 
-	rotatorCfg := proxy_scraping.RotatorConfig{
-		ProxyListFile: result.ProxyListFile,
-		ListenAddr:    "127.0.0.1:0",
-		RotateEvery:   rotateEvery,
-		Method:        rotateMethod,
-		Verbose:       c.Verbose,
+func (c *Ctx) runHarvestWithSkip(label string, fn func(context.Context) (*proxy_scraping.HarvestResult, error)) (*proxy_scraping.HarvestResult, bool, error) {
+	type harvestOutcome struct {
+		res *proxy_scraping.HarvestResult
+		err error
 	}
+	outcomeCh := make(chan harvestOutcome, 1)
+	err := runWithSkip(c, label, func(sCtx context.Context) error {
+		res, hErr := fn(sCtx)
+		outcomeCh <- harvestOutcome{res: res, err: hErr}
+		return hErr
+	})
 
+	var result *proxy_scraping.HarvestResult
+	var harvestErr error
+	select {
+	case out := <-outcomeCh:
+		result = out.res
+		harvestErr = out.err
+	default:
+	}
+	return result, err == ErrToolSkipped, harvestErr
+}
+
+func (c *Ctx) startRotatorWithPool(poolFile, listenAddr string, validCount int, resumed bool) {
+	logger.ToolStart("mubeng")
+	rotatorCfg := c.proxyRotatorConfig(poolFile, listenAddr)
 	rotator, err := proxy_scraping.StartRotator(c.GoCtx, rotatorCfg)
 	if err != nil {
 		logger.ToolFail("mubeng", err.Error())
@@ -169,10 +216,15 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 	}
 
 	c.Rotator = rotator
+	c.ProxyLastRefreshed = time.Now()
 	c.applyRotatorProxy(rotator.ProxyURL)
 
+	if resumed {
+		logger.Success("Rotating proxy restarted for resumed scan: %s (%d proxies in pool)", rotator.ProxyURL, validCount)
+		return
+	}
 	logger.Success("Rotating proxy active: %s (%d proxies in pool, method: %s, rotate every: %d req)",
-		rotator.ProxyURL, result.TotalValid, rotateMethod, rotateEvery)
+		rotator.ProxyURL, validCount, rotatorCfg.Method, rotatorCfg.RotateEvery)
 }
 
 func (c *Ctx) applyRotatorProxy(proxyURL string) {
@@ -203,34 +255,44 @@ func (c *Ctx) restoreProxyRotatorOnResume() {
 		return
 	}
 
-	logger.ToolStart("mubeng")
-	rotateMethod := "random"
-	rotateEvery := 1
-	if c.Cfg != nil {
-		if c.Cfg.General.ProxyScraping.RotateMethod != "" {
-			rotateMethod = c.Cfg.General.ProxyScraping.RotateMethod
-		}
-		if c.Cfg.General.ProxyScraping.RotateEvery > 0 {
-			rotateEvery = c.Cfg.General.ProxyScraping.RotateEvery
-		}
-	}
+	c.startRotatorWithPool(c.F.ProxyPool, "", lines, true)
+}
 
-	rotatorCfg := proxy_scraping.RotatorConfig{
-		ProxyListFile: c.F.ProxyPool,
-		ListenAddr:    "127.0.0.1:0",
-		RotateEvery:   rotateEvery,
-		Method:        rotateMethod,
-		Verbose:       c.Verbose,
-	}
-
-	rotator, err := proxy_scraping.StartRotator(c.GoCtx, rotatorCfg)
-	if err != nil {
-		logger.ToolFail("mubeng", err.Error())
+// ensureFreshProxy keeps the auto-proxy rotator healthy during long scans by
+// checking process liveness and revalidating/refreshing the proxy pool once
+// the configured refresh interval elapses.
+func (c *Ctx) ensureFreshProxy() {
+	if c == nil || !c.AutoProxy || c.Rotator == nil || c.cancelled() {
 		return
 	}
 
-	c.Rotator = rotator
-	c.applyRotatorProxy(rotator.ProxyURL)
+	alive := c.Rotator.IsAlive()
+	interval := c.proxyRefreshInterval()
+	stale := interval > 0 && !c.ProxyLastRefreshed.IsZero() && time.Since(c.ProxyLastRefreshed) >= interval
+	if alive && !stale {
+		return
+	}
 
-	logger.Success("Rotating proxy restarted for resumed scan: %s (%d proxies in pool)", rotator.ProxyURL, lines)
+	if !alive {
+		logger.Warning("Rotating proxy stopped unexpectedly — revalidating proxy pool...")
+	} else {
+		logger.Info("Proxy pool refresh interval (%s) reached — revalidating proxies...", interval)
+	}
+
+	c.stopRotator()
+	harvestCfg := c.proxyHarvestConfig()
+	res, skipped, err := c.runHarvestWithSkip("proxy pool refresh", func(sCtx context.Context) (*proxy_scraping.HarvestResult, error) {
+		return proxy_scraping.RevalidateOrRefreshPool(sCtx, harvestCfg, c.F.ProxyPool, minHealthyProxies)
+	})
+	if err != nil && !skipped {
+		logger.Warning("Proxy refresh failed (%v) — continuing without proxy", err)
+		return
+	}
+	if res == nil || res.TotalValid == 0 {
+		logger.Warning("No healthy proxies survived refresh — continuing without proxy")
+		return
+	}
+
+	c.ProxyTotalValid = res.TotalValid
+	c.startRotatorWithPool(res.ProxyListFile, "", res.TotalValid, false)
 }

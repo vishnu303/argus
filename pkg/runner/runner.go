@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -38,11 +40,13 @@ type DockerRunner struct {
 
 // RunOptions are per-run execution knobs set via Option funcs.
 type RunOptions struct {
-	Dir     string
-	Env     []string
-	Timeout time.Duration // per-tool timeout (0 = use context timeout)
-	Stdin   func() io.Reader
-	NoRetry bool // if true, disables retries for this run
+	Dir              string
+	Env              []string
+	Timeout          time.Duration // per-tool timeout (0 = use context timeout)
+	Stdin            func() io.Reader
+	NoRetry          bool              // if true, disables retries for this run
+	StdoutFilterPath string            // if set, stream stdout line-by-line to this file in O(1) RAM
+	StdoutFilter     func(string) bool // optional predicate for StdoutFilterPath (nil keeps all non-empty lines)
 }
 
 // Option configures one field of RunOptions.
@@ -59,6 +63,17 @@ func WithDir(dir string) Option {
 func WithNoRetry() Option {
 	return func(o *RunOptions) {
 		o.NoRetry = true
+	}
+}
+
+// WithStdoutFilterFile streams process stdout line-by-line directly to path in
+// O(1) memory, writing only trimmed non-empty lines for which keep returns true
+// (or all non-empty lines when keep is nil). Partial lines written before a
+// timeout or skip are preserved on disk.
+func WithStdoutFilterFile(path string, keep func(string) bool) Option {
+	return func(o *RunOptions) {
+		o.StdoutFilterPath = path
+		o.StdoutFilter = keep
 	}
 }
 
@@ -123,9 +138,13 @@ func retryRun(ctx context.Context, command string, maxRetries int, retryDelay ti
 		lastOut = output
 		lastErr = err
 
-		// Don't retry on context cancellation (user pressed Ctrl+C)
+		// Don't retry on context cancellation (user pressed Ctrl+C) or permanent errors
+		// (missing binary, invalid CLI flags, missing local files, unsupported Docker stub).
 		if ctx.Err() != nil {
 			return output, fmt.Errorf("cancelled: %w", err)
+		}
+		if isPermanentError(err) {
+			return output, err
 		}
 
 		// Log retry
@@ -185,49 +204,14 @@ func (r *NativeRunner) Run(ctx context.Context, command string, args []string, o
 
 func (r *NativeRunner) runOnce(ctx context.Context, command string, args []string, options *RunOptions) (string, error) {
 	cmd := exec.CommandContext(ctx, command, args...)
-
 	if options.Dir != "" {
 		cmd.Dir = options.Dir
 	}
 	if len(options.Env) > 0 {
 		cmd.Env = append(os.Environ(), options.Env...)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
 	cmdStr := formatCmdStr(command, args, options)
-	// Always write command to log file (file-only, no terminal noise)
-	logger.LogCommand(cmdStr)
-	if r.Verbose {
-		logger.Command(cmdStr)
-	}
-
-	var stdout, stderr syncBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if options.Stdin != nil {
-		cmd.Stdin = options.Stdin()
-	}
-
-	err := startAndWait(ctx, cmd)
-	if err != nil {
-		// Distinguish user-skipped tools from real errors in log file
-		if ctx.Err() != nil {
-			logger.LogToolSkipped(command, cmdStr)
-		} else {
-			logger.LogToolFailure(command, cmdStr, stderr.String(), err)
-		}
-		if r.Verbose {
-			logger.Debug("CMD Error: %v | Stderr: %s", err, stderr.String())
-		}
-		// Return stderr as error description if available
-		if stderr.Len() > 0 {
-			return stdout.String(), fmt.Errorf("%w: %s", err, stderr.String())
-		}
-		return stdout.String(), err
-	}
-
-	return stdout.String(), nil
+	return executeCmd(ctx, cmd, command, cmdStr, options, r.Verbose)
 }
 
 // ── DockerRunner ────────────────────────────────────────────────────────────
@@ -293,40 +277,194 @@ func (r *DockerRunner) runOnce(ctx context.Context, command string, args []strin
 	dockerArgs = append(dockerArgs, translatedArgs...)
 
 	cmdStr := formatDockerCmdStr(command, dockerArgs, options)
-	// Always write command to log file (file-only, no terminal noise)
+	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
+	return executeCmd(ctx, cmd, command, cmdStr, options, r.Verbose)
+}
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+const (
+	maxStdoutBufferBytes = 32 << 20 // 32 MiB cap for unstreamed stdout
+	maxStderrBufferBytes = 1 << 20  // 1 MiB cap for stderr
+	maxStreamLineBytes   = 4 << 20  // 4 MiB max single line when streaming
+)
+
+func executeCmd(ctx context.Context, cmd *exec.Cmd, command, cmdStr string, options *RunOptions, verbose bool) (string, error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	logger.LogCommand(cmdStr)
-	if r.Verbose {
+	if verbose {
 		logger.Command(cmdStr)
 	}
 
-	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr syncBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdoutWriter, finalizeStdout, streamErr := setupStdoutSink(options)
+	if streamErr != nil {
+		return "", streamErr
+	}
 
-	if options.Stdin != nil {
+	stderr := &syncBuffer{maxBytes: maxStderrBufferBytes}
+	cmd.Stdout = stdoutWriter
+	cmd.Stderr = stderr
+	if options != nil && options.Stdin != nil {
 		cmd.Stdin = options.Stdin()
 	}
 
 	err := startAndWait(ctx, cmd)
+	outStr, sinkErr := finalizeStdout()
 	if err != nil {
-		// Distinguish user-skipped tools from real errors in log file
 		if ctx.Err() != nil {
 			logger.LogToolSkipped(command, cmdStr)
 		} else {
 			logger.LogToolFailure(command, cmdStr, stderr.String(), err)
 		}
-		if stderr.Len() > 0 {
-			return stdout.String(), fmt.Errorf("%w: %s", err, stderr.String())
+		if verbose {
+			logger.Debug("CMD Error: %v | Stderr: %s", err, stderr.String())
 		}
-		return stdout.String(), err
+		if stderr.Len() > 0 {
+			return outStr, fmt.Errorf("%w: %s", err, stderr.String())
+		}
+		return outStr, err
 	}
-
-	return stdout.String(), nil
+	if sinkErr != nil {
+		return outStr, sinkErr
+	}
+	return outStr, nil
 }
 
-// ── Shared helpers ──────────────────────────────────────────────────────────
+func setupStdoutSink(options *RunOptions) (io.Writer, func() (string, error), error) {
+	if options == nil || options.StdoutFilterPath == "" {
+		stdout := &syncBuffer{maxBytes: maxStdoutBufferBytes}
+		return stdout, func() (string, error) { return stdout.String(), nil }, nil
+	}
+
+	outPath := options.StdoutFilterPath
+	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+		return nil, nil, err
+	}
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	pr, pw := io.Pipe()
+	doneCh := make(chan error, 1)
+	keep := options.StdoutFilter
+	go func() {
+		doneCh <- streamFilteredLines(pr, outFile, keep)
+	}()
+
+	var once sync.Once
+	var streamErr error
+	finalize := func() (string, error) {
+		once.Do(func() {
+			_ = pw.Close()
+			streamErr = <-doneCh
+			_ = pr.Close()
+		})
+		return "", streamErr
+	}
+	return pw, finalize, nil
+}
+
+// streamFilteredLines reads lines from r, trims whitespace, keeps non-empty lines
+// accepted by keep (or all non-empty lines if keep is nil), and writes them to out.
+// Buffered chunks are flushed periodically so skipped/timed-out runs retain partial data.
+func streamFilteredLines(r io.Reader, out *os.File, keep func(string) bool) error {
+	defer out.Close()
+	reader := bufio.NewReaderSize(r, 64*1024)
+	writer := bufio.NewWriterSize(out, 32*1024)
+
+	written := 0
+	for {
+		lineBytes, readErr := readBoundedLine(reader)
+		if len(lineBytes) > 0 {
+			line := strings.TrimSpace(string(lineBytes))
+			if line != "" && (keep == nil || keep(line)) {
+				if _, wErr := writer.WriteString(line + "\n"); wErr != nil {
+					return wErr
+				}
+				written++
+				if written%32 == 0 {
+					if fErr := writer.Flush(); fErr != nil {
+						return fErr
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			_ = writer.Flush()
+			return readErr
+		}
+	}
+	return writer.Flush()
+}
+
+// readBoundedLine reads up to '\n' or EOF, capping memory for pathological lines
+// beyond maxStreamLineBytes by draining the remainder of that oversized line.
+func readBoundedLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(line)+len(frag) > maxStreamLineBytes {
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if err == nil {
+			return line, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
+}
+
+func isPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+	permanentMarkers := []string{
+		"has no docker image",
+		"executable file not found",
+		"flag provided but not defined",
+		"unknown flag",
+		"unknown shorthand flag",
+		"unrecognized option",
+		"invalid option",
+		"unknown option",
+		"no such file or directory",
+		"permission denied",
+		"cannot connect to the docker daemon",
+		"is the docker daemon running",
+	}
+	for _, marker := range permanentMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+		if strings.Contains(msg, "usage:") || strings.Contains(msg, "flag") || strings.Contains(msg, "option") {
+			return true
+		}
+	}
+	return false
+}
 
 // startAndWait ensures context cancellation terminates the entire process group,
 // not just the top-level command. Many recon tools spawn child processes, and
@@ -362,16 +500,28 @@ func startAndWait(ctx context.Context, cmd *exec.Cmd) error {
 	}
 }
 
-// syncBuffer is a mutex-guarded bytes.Buffer so lingering child I/O copy
-// goroutines after a cancellation timeout cannot race with String()/Len().
+// syncBuffer is a mutex-guarded, optionally capacity-capped bytes.Buffer so
+// lingering child I/O copy goroutines after cancellation cannot race with
+// String()/Len() or exhaust host RAM on runaway process output.
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	maxBytes int
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.maxBytes > 0 {
+		rem := b.maxBytes - b.buf.Len()
+		if rem <= 0 {
+			return len(p), nil
+		}
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+			return len(p), nil
+		}
+	}
 	return b.buf.Write(p)
 }
 

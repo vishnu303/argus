@@ -72,7 +72,7 @@ organised into 6 clean phases:
   PHASE 2 — VALIDATION & PROBING (Steps 6–10)
   6. Consolidation & DNS Resolution (DNSx)
   7. DNS Brute-force (ShuffleDNS/MassDNS) [Optional, --skip-shuffledns]
-  8. Port Scanning on ALL subdomains (Naabu) [Optional, --skip-naabu]
+  8. Port Scanning on resolved hosts/unique IPs (Naabu) [Optional, --skip-naabu]
   9. Live Web Probing (Httpx) [+ host metadata collection for ROI]
   10. TLS Certificate Analysis (tlsx) [Optional, --skip-tlsx]
 

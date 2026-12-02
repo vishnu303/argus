@@ -2,9 +2,12 @@ package wildcard_flow_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -277,5 +280,58 @@ func TestStep16URLConsolidation_JSONMetadataAndFallback(t *testing.T) {
 	_, totalLiveFallback, err := database.QueryURLsPage(scanFallback.ID, true, "", 50, 0)
 	if err != nil || totalLiveFallback != 0 {
 		t.Fatalf("expected 0 URLs in --live query for unverified fallback, got total=%d err=%v", totalLiveFallback, err)
+	}
+}
+
+type ffufWorkerFakeRunner struct {
+	calls atomic.Int32
+}
+
+func (f *ffufWorkerFakeRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	f.calls.Add(1)
+	if cmd == "ffuf" {
+		for i, a := range args {
+			if a == "-o" && i+1 < len(args) {
+				payload, _ := json.Marshal(map[string]any{
+					"results": []map[string]any{
+						{"url": "https://example.com/found", "status": http.StatusOK, "input": map[string]string{"FUZZ": "found"}},
+					},
+				})
+				_ = os.WriteFile(args[i+1], payload, 0644)
+			}
+		}
+	}
+	return "", nil
+}
+
+func TestFuzzAllHostsWithFfuf_ConcurrentWorkers(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.FfufOut), 0755)
+
+	wl := filepath.Join(tmpDir, "wl.txt")
+	_ = os.WriteFile(wl, []byte("admin\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	cfg.Tools.Ffuf.HostConcurrency = 3
+	fr := &ffufWorkerFakeRunner{}
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain:       "example.com",
+			WordlistPath: wl,
+			Cfg:          cfg,
+		},
+		F:  files,
+		Tb: tools.New(fr),
+	}
+
+	hosts := []string{"https://a.example.com", "https://b.example.com", "https://c.example.com", "https://d.example.com"}
+	results, err := wildcard_flow.FuzzAllHostsWithFfufForTest(c, context.Background(), hosts)
+	if err != nil {
+		t.Fatalf("FuzzAllHostsWithFfufForTest: %v", err)
+	}
+	if len(results) != 4 || fr.calls.Load() != 4 {
+		t.Errorf("expected 4 results and 4 ffuf runs across concurrent workers, got results=%d calls=%d", len(results), fr.calls.Load())
 	}
 }

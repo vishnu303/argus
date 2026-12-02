@@ -1,6 +1,7 @@
 package wildcard_flow_test
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/tools"
 	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
@@ -106,5 +109,38 @@ func TestIsHighSignalURL(t *testing.T) {
 		if got := wildcard_flow.IsHighSignalURL(parsed, extensions, keywords); got != tc.want {
 			t.Errorf("IsHighSignalURL(%q) = %t, want %t", tc.raw, got, tc.want)
 		}
+	}
+}
+
+type x8PrecheckRunner struct{}
+
+func (x *x8PrecheckRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	if cmd == "httpx" {
+		for i, a := range args {
+			if a == "-o" && i+1 < len(args) {
+				_ = os.WriteFile(args[i+1], []byte("https://live.example.com/search?q=1\n"), 0644)
+			}
+		}
+	}
+	return "", nil
+}
+
+func TestCollectLiveX8Targets_PrechecksBeforeCap(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.KatanaOut), 0755)
+
+	_ = os.WriteFile(files.KatanaOut, []byte("https://live.example.com/search?q=1\nhttps://live.example.com/dead?q=1\n"), 0644)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		F:         files,
+		Tb:        tools.New(&x8PrecheckRunner{}),
+	}
+
+	targets := wildcard_flow.CollectLiveX8Targets(c)
+	if len(targets) != 1 || targets[0] != "https://live.example.com/search?q=1" {
+		t.Errorf("expected only live prechecked x8 target, got %v", targets)
 	}
 }

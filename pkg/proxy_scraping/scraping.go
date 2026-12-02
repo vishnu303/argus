@@ -134,8 +134,72 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 
 	// 5. Phase 2: Validate with mubeng
 	liveProxiesPath := filepath.Join(workDir, "live_proxies.txt")
+	allValid, err := runMubengPoolCheck(ctx, harvestCtx, mubengPath, workDir, rawProxiesPath, liveProxiesPath, cfg)
+	if err != nil {
+		return nil, err
+	}
 
-	// mubeng checking args
+	// 6. Write to pool only when at least one valid proxy was verified.
+	proxyListFile := writeValidatedPool(cfg.OutputDir, allValid)
+
+	return &HarvestResult{
+		ProxyListFile: proxyListFile,
+		TotalScraped:  totalScraped,
+		TotalValid:    len(allValid),
+		AllValid:      allValid,
+		Duration:      time.Since(start),
+	}, nil
+}
+
+// RevalidateOrRefreshPool quickly re-checks an existing proxy pool file with mubeng.
+// If at least minValid proxies remain alive, it writes the pruned pool without
+// re-scraping upstream feeds; otherwise it falls back to a full RunHarvest.
+func RevalidateOrRefreshPool(ctx context.Context, cfg HarvestConfig, existingPoolFile string, minValid int) (*HarvestResult, error) {
+	if minValid <= 0 {
+		minValid = 1
+	}
+	existing := readProxyLines(existingPoolFile)
+	if len(existing) == 0 {
+		return RunHarvest(ctx, cfg)
+	}
+
+	mubengPath, err := exec.LookPath("mubeng")
+	if err != nil {
+		return nil, fmt.Errorf("mubeng not found: install via 'argus setup' or 'go install github.com/mubeng/mubeng@latest'")
+	}
+
+	workDir := filepath.Join(cfg.OutputDir, "proxy_scraping_work")
+	if err := os.MkdirAll(workDir, 0755); err != nil {
+		return nil, fmt.Errorf("cannot create proxy scraping work dir: %w", err)
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	recheckOut := filepath.Join(workDir, "recheck_live_proxies.txt")
+	_ = os.Remove(recheckOut)
+
+	start := time.Now()
+	valid, err := runMubengPoolCheck(ctx, checkCtx, mubengPath, workDir, existingPoolFile, recheckOut, cfg)
+	if err == nil && len(valid) >= minValid {
+		poolFile := writeValidatedPool(cfg.OutputDir, valid)
+		return &HarvestResult{
+			ProxyListFile: poolFile,
+			TotalScraped:  len(existing),
+			TotalValid:    len(valid),
+			AllValid:      valid,
+			Duration:      time.Since(start),
+		}, nil
+	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	return RunHarvest(ctx, cfg)
+}
+
+func runMubengPoolCheck(ctx, checkCtx context.Context, mubengPath, workDir, inputPath, outputPath string, cfg HarvestConfig) ([]string, error) {
 	maxConcurrent := cfg.MaxConcurrent
 	if maxConcurrent <= 0 {
 		maxConcurrent = 256
@@ -149,16 +213,15 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 	}
 
 	cmd := exec.Command(mubengPath,
-		"-f", rawProxiesPath,
+		"-f", inputPath,
 		"--check",
-		"--output", liveProxiesPath,
+		"--output", outputPath,
 		"-g", fmt.Sprintf("%d", maxConcurrent),
 		"-t", fmt.Sprintf("%ds", checkTimeoutSec),
 	)
 	cmd.Dir = workDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	// Capture output
 	logPath := filepath.Join(workDir, "mubeng-check.log")
 	logFile, err := os.Create(logPath)
 	if err != nil {
@@ -173,31 +236,23 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 		return nil, err
 	}
 
-	if runErr := runMubengCheck(ctx, harvestCtx, cmd); runErr != nil {
-		// Log but don't strictly fail, maybe some proxies were saved
+	if runErr := runMubengCheck(ctx, checkCtx, cmd); runErr != nil {
 		logger.FileDebug("mubeng check exited with error: %v", runErr)
 	}
 
-	// 6. Read valid proxies
-	allValid := readProxyLines(liveProxiesPath)
+	return readProxyLines(outputPath), nil
+}
 
-	// 7. Write to pool only when at least one valid proxy was verified.
-	proxyListFile := ""
-	if len(allValid) > 0 {
-		candidate := filepath.Join(cfg.OutputDir, "proxy_pool.txt")
-		if err := os.WriteFile(candidate, []byte(strings.Join(allValid, "\n")+"\n"), 0644); err != nil {
-			return nil, fmt.Errorf("cannot write proxy pool file: %w", err)
-		}
-		proxyListFile = candidate
+func writeValidatedPool(outputDir string, valid []string) string {
+	if len(valid) == 0 {
+		return ""
 	}
-
-	return &HarvestResult{
-		ProxyListFile: proxyListFile,
-		TotalScraped:  totalScraped,
-		TotalValid:    len(allValid),
-		AllValid:      allValid,
-		Duration:      time.Since(start),
-	}, nil
+	candidate := filepath.Join(outputDir, "proxy_pool.txt")
+	if err := os.WriteFile(candidate, []byte(strings.Join(valid, "\n")+"\n"), 0644); err != nil {
+		logger.FileDebug("cannot write proxy pool file: %v", err)
+		return ""
+	}
+	return candidate
 }
 
 // runMubengCheck waits for the mubeng process to finish, stopping it

@@ -115,7 +115,7 @@ func (t *ToolBox) RunDalfox(ctx context.Context, inputFile string, outputFile st
 	if err != nil {
 		return err
 	}
-	concurrency := 20 // Default parallel worker threads for XSS fuzzing
+	concurrency := t.dalfoxConcurrency()
 	var maxTimeout time.Duration
 	if t.config().Dalfox.MaxTimeout > 0 {
 		maxTimeout = time.Duration(t.config().Dalfox.MaxTimeout) * time.Minute
@@ -126,6 +126,16 @@ func (t *ToolBox) RunDalfox(ctx context.Context, inputFile string, outputFile st
 		Concurrency: concurrency,
 		MaxTimeout:  maxTimeout,
 	})
+}
+
+func (t *ToolBox) dalfoxConcurrency() int {
+	if val := t.config().Dalfox.Concurrency; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Dalfox.Concurrency; def > 0 {
+		return def
+	}
+	return 20
 }
 
 // --- TLS/SSL Analysis ---

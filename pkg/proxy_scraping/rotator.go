@@ -29,6 +29,7 @@ type Rotator struct {
 	Addr     string // actual listen address (e.g. "127.0.0.1:38291")
 	ProxyURL string // full proxy URL for tools (e.g. "http://127.0.0.1:38291")
 	cmd      *exec.Cmd
+	waitCh   chan error
 }
 
 // StartRotator launches mubeng as a background rotating proxy server.
@@ -104,10 +105,16 @@ func StartRotator(ctx context.Context, cfg RotatorConfig) (*Rotator, error) {
 
 	logger.FileDebug("mubeng started: pid=%d addr=%s", cmd.Process.Pid, listenAddr)
 
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
 	return &Rotator{
 		Addr:     listenAddr,
 		ProxyURL: proxyURL,
 		cmd:      cmd,
+		waitCh:   waitCh,
 	}, nil
 }
 
@@ -191,21 +198,49 @@ func retryRotatorOnNewPort(ctx context.Context, cfg RotatorConfig, binPath strin
 	return cmd, logFile, listenAddr, nil
 }
 
+// IsAlive reports whether the mubeng process is still running and accepting
+// TCP connections on its local listener address.
+func (r *Rotator) IsAlive() bool {
+	if r == nil || r.cmd == nil || r.cmd.Process == nil || r.Addr == "" {
+		return false
+	}
+	if r.waitCh != nil {
+		select {
+		case <-r.waitCh:
+			return false
+		default:
+		}
+	}
+	conn, err := net.DialTimeout("tcp", r.Addr, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 // Stop kills the mubeng process and its entire process group.
 func (r *Rotator) Stop() {
 	if r == nil || r.cmd == nil || r.cmd.Process == nil {
 		return
 	}
 	killProcessGroup(r.cmd)
-	// Wait briefly for clean exit
-	done := make(chan struct{})
-	go func() {
-		_ = r.cmd.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
+	if r.waitCh != nil {
+		select {
+		case <-r.waitCh:
+		case <-time.After(3 * time.Second):
+		}
+	} else {
+		// Wait briefly for clean exit
+		done := make(chan struct{})
+		go func() {
+			_ = r.cmd.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	logger.FileDebug("mubeng stopped: pid=%d", r.cmd.Process.Pid)
 }

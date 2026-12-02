@@ -166,3 +166,21 @@ func TestResumeRestoresPersistedOptionsWhenUnsetOnCLI(t *testing.T) {
 		t.Fatalf("Run resume: %v", err)
 	}
 }
+
+func TestHasPendingStepsAfter(t *testing.T) {
+	_, tempDir := setupTestEnv(t)
+
+	mgr := scan.NewManager(paths.StateDir())
+	state, err := mgr.CreateState(55, "example.com", "wildcard", tempDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range scan.WildcardSteps {
+		_ = mgr.MarkStepComplete(state, s.Name)
+	}
+
+	c := &wildcard_flow.Ctx{State: state}
+	if c.HasPendingStepsAfter("proxy_scraping") {
+		t.Error("expected HasPendingStepsAfter('proxy_scraping') to be false when all steps are completed")
+	}
+}

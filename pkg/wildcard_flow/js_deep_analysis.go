@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -54,18 +55,12 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 
 	// ── 14.1 Collect JS URLs ──────────────────────────────────
 	jsLimit := jsURLLimit(c)
-	allJSURLs := gatherJSURLs(c)
+	allJSURLs := gatherAndRankJSURLs(c, jsLimit)
 
 	if len(allJSURLs) == 0 {
 		logger.Info("No JavaScript files found in crawled content")
 		c.markStepCompleteIfNoFailure("js_deep_analysis")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
-	}
-
-	// Rank and cap
-	allJSURLs = rankJSURLs(allJSURLs)
-	if len(allJSURLs) > jsLimit {
-		allJSURLs = allJSURLs[:jsLimit]
 	}
 
 	// Write selected URLs to file for reference
@@ -144,10 +139,17 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 	validateJSSecrets(c, secretClient, cfg, agg.secretFindings)
 
 	// ── 14.5 Output Routing ───────────────────────────────────
+	freshJSSubs := filterNewConsolidatedSubs(c, agg.subdomains)
 	endpoints, subdomains := writeJSOutputFiles(c, agg.endpoints, agg.secretFindings, agg.subdomains)
 
 	// DB persistence
 	persistJSFindingsToDB(c, endpoints, agg.secretFindings)
+
+	// Re-probe newly discovered JS subdomains so live hosts enter HttpxLiveHosts/HttpxOut
+	// before Phase 4 vulnerability scanning.
+	if len(freshJSSubs) > 0 && !c.cancelled() {
+		reprobeJSSubdomains(c, freshJSSubs)
+	}
 
 	// Re-sync the DB against the consolidated file now that JS-discovered
 	// subdomains were merged into it (the Step-6 purge predates this
@@ -184,39 +186,94 @@ func jsURLLimit(c *Ctx) int {
 }
 
 // gatherJSURLs collects unique, useful JS URLs from all crawler outputs and
-// ffuf discoveries. The consolidated live URL set is deliberately not used:
-// url_consolidation (Step 16) has not run yet at this point in the flow.
-// Files are streamed line-by-line so huge wayback/gau outputs never load
-// fully into memory.
+// ffuf discoveries. Live crawl/fuzz sources are scanned first, archive-only
+// sources (wayback/gau) are filtered to confirmed live hosts when available,
+// and cache-buster query variants of the same bundle path are deduplicated.
 func gatherJSURLs(c *Ctx) []string {
-	// Gather JS URLs from all crawler outputs
-	var allJSURLs []string
-	seen := make(map[string]bool)
-	crawlerFiles := []string{
-		c.F.WaybackOut,
-		c.F.GauOut,
-		c.F.KatanaOut,
-		c.F.GospiderOut,
-		c.F.FfufDiscoveredURLs,
+	urls, _ := gatherJSURLsWithLiveMap(c)
+	return urls
+}
+
+func gatherAndRankJSURLs(c *Ctx, limit int) []string {
+	urls, liveURLs := gatherJSURLsWithLiveMap(c)
+	if len(urls) == 0 {
+		return nil
 	}
-	for _, file := range crawlerFiles {
-		if !utils.FileExists(file) {
+	type scored struct {
+		url   string
+		score int
+	}
+	scoredURLs := make([]scored, 0, len(urls))
+	for _, u := range urls {
+		s := scoreJSURL(u)
+		if liveURLs[u] {
+			s += 40 // prefer live crawler/ffuf bundles over stale archive URLs
+		}
+		scoredURLs = append(scoredURLs, scored{url: u, score: s})
+	}
+	slices.SortStableFunc(scoredURLs, func(a, b scored) int {
+		return cmp.Compare(b.score, a.score)
+	})
+	if limit > 0 && len(scoredURLs) > limit {
+		scoredURLs = scoredURLs[:limit]
+	}
+	out := make([]string, len(scoredURLs))
+	for i, s := range scoredURLs {
+		out[i] = s.url
+	}
+	return out
+}
+
+func gatherJSURLsWithLiveMap(c *Ctx) ([]string, map[string]bool) {
+	var allJSURLs []string
+	seenURL := make(map[string]bool)
+	seenPath := make(map[string]bool)
+	liveSourceURLs := make(map[string]bool)
+
+	liveHosts := loadLiveHostSet(c)
+
+	type jsSource struct {
+		path    string
+		archive bool
+	}
+	sources := []jsSource{
+		{path: c.F.KatanaOut, archive: false},
+		{path: c.F.GospiderOut, archive: false},
+		{path: c.F.FfufDiscoveredURLs, archive: false},
+		{path: c.F.WaybackOut, archive: true},
+		{path: c.F.GauOut, archive: true},
+	}
+
+	for _, src := range sources {
+		if !utils.FileExists(src.path) {
 			continue
 		}
-		f, err := os.Open(file)
+		f, err := os.Open(src.path)
 		if err != nil {
 			continue
 		}
 		scanner := utils.NewLargeScanner(f)
 		for scanner.Scan() {
 			u := extractPrimaryURL(scanner.Text())
-			if u == "" || seen[u] || !isUsefulJSURL(u) {
+			if u == "" || seenURL[u] || !isUsefulJSURL(u) {
 				continue
 			}
-			if parsed, err := url.Parse(u); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !c.hostInScope(parsed.Hostname()) {
+			parsed, err := url.Parse(u)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !c.hostInScope(parsed.Hostname()) {
 				continue
 			}
-			seen[u] = true
+			if src.archive && len(liveHosts) > 0 && !liveHosts[strings.ToLower(parsed.Hostname())] {
+				continue
+			}
+			pk := pathKey(u)
+			if seenPath[pk] {
+				continue
+			}
+			seenURL[u] = true
+			seenPath[pk] = true
+			if !src.archive {
+				liveSourceURLs[u] = true
+			}
 			allJSURLs = append(allJSURLs, u)
 		}
 		f.Close()
@@ -225,7 +282,50 @@ func gatherJSURLs(c *Ctx) []string {
 	if len(allJSURLs) == 0 {
 		logger.FileDebug("js_deep_analysis: no JS URLs in crawler/ffuf outputs (url_consolidation has not run yet)")
 	}
-	return allJSURLs
+	return allJSURLs, liveSourceURLs
+}
+
+func filterNewConsolidatedSubs(c *Ctx, subdomains []string) []string {
+	deduped := filterJSSubdomainsToScope(c, utils.DedupeLines(subdomains))
+	if len(deduped) == 0 {
+		return nil
+	}
+	existing := make(map[string]bool)
+	if c != nil && c.F.ConsolidatedSubs != "" && utils.FileExists(c.F.ConsolidatedSubs) {
+		if f, err := os.Open(c.F.ConsolidatedSubs); err == nil {
+			scanner := utils.NewLargeScanner(f)
+			for scanner.Scan() {
+				if line := strings.ToLower(strings.TrimSpace(scanner.Text())); line != "" {
+					existing[line] = true
+				}
+			}
+			f.Close()
+		}
+	}
+	var fresh []string
+	for _, s := range deduped {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm != "" && !existing[norm] {
+			existing[norm] = true
+			fresh = append(fresh, norm)
+		}
+	}
+	return fresh
+}
+
+func reprobeJSSubdomains(c *Ctx, freshSubs []string) {
+	if c == nil || len(freshSubs) == 0 || c.Tb == nil || c.F.JSSubdomainsHttpxOut == "" {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(c.F.JSSubdomainsHttpxOut), "js_new_subs_*.txt")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+
+	reprobeSubdomainsWithHttpx(c, freshSubs, tmpPath, c.F.JSSubdomainsHttpxOut, c.F.JSSubdomainsHttpxLive, "JS")
 }
 
 // writeStringLinesFile writes lines to path, ignoring create errors

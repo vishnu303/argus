@@ -2,6 +2,7 @@ package proxy_scraping_test
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,5 +98,24 @@ func TestFetchProxySources(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(content), "\n")
 	if len(lines) != 3 {
 		t.Errorf("expected 3 lines in output file, got %d:\n%s", len(lines), content)
+	}
+}
+
+func TestRotatorIsAlive(t *testing.T) {
+	var nilRotator *proxy_scraping.Rotator
+	if nilRotator.IsAlive() {
+		t.Error("expected nil Rotator IsAlive() to be false")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Rotator without running cmd returns false cleanly.
+	r := &proxy_scraping.Rotator{Addr: ln.Addr().String()}
+	if r.IsAlive() {
+		t.Error("expected Rotator without backing process to report IsAlive() == false")
 	}
 }

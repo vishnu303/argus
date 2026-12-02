@@ -129,11 +129,15 @@ func (t *ToolBox) writeSubfinderProviderConfig() (string, error) {
 
 func (t *ToolBox) RunAssetfinder(ctx context.Context, domain string, outputFile string) error {
 	args := []string{"--subs-only", domain}
-	output, err := t.Runner.Run(ctx, ToolAssetfinder, args, runner.WithTimeout(t.assetfinderTimeout()))
-	// Keep only valid domain lines — assetfinder may emit banner/error noise on stdout.
-	output = utils.FilterOutputLines(output, func(line string) bool {
+	keepDomain := func(line string) bool {
 		return utils.ValidateDomain(line) == nil
-	})
+	}
+	output, err := t.Runner.Run(ctx, ToolAssetfinder, args,
+		runner.WithTimeout(t.assetfinderTimeout()),
+		runner.WithStdoutFilterFile(outputFile, keepDomain),
+	)
+	// Fallback for mock runners (tests) that return buffered stdout directly.
+	output = utils.FilterOutputLines(output, keepDomain)
 	if output != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
 			return writeErr
@@ -234,7 +238,7 @@ func (t *ToolBox) RunNaabuList(ctx context.Context, inputFile string, outputFile
 
 func (t *ToolBox) RunMetabigorNet(ctx context.Context, org string, outputFile string) error {
 	args := []string{"net", "--org", "-v", org}
-	output, err := t.Runner.Run(ctx, ToolMetabigor, args)
+	output, err := t.Runner.Run(ctx, ToolMetabigor, args, runner.WithStdoutFilterFile(outputFile, nil))
 	if strings.TrimSpace(output) != "" {
 		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
 			return writeErr
