@@ -120,8 +120,12 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 
 	wg.Wait()
 
-	// On user skip or cancellation, save partial output and exit gracefully
+	// On user skip or cancellation, save partial output (validating secrets when non-cancelled) and exit gracefully
 	if userSkipped.Load() {
+		if !c.cancelled() && len(agg.secretFindings) > 0 {
+			secretClient := newJSSecretValidationClient(c)
+			validateJSSecrets(c, secretClient, cfg, agg.secretFindings)
+		}
 		logger.Skip("Skipped JS Deep Analysis — saving %d endpoints, %d secrets collected so far", len(agg.endpoints), len(agg.secretFindings))
 		writeJSPartialOutput(c, agg.endpoints, agg.secretFindings, agg.subdomains, agg.filesFetched, agg.mapsFetched, agg.totalBytes)
 		persistJSPartialFindingsToDB(c, agg.secretFindings)
@@ -240,6 +244,7 @@ func gatherJSURLsWithLiveMap(c *Ctx) ([]string, map[string]bool) {
 		{path: c.F.KatanaOut, archive: false},
 		{path: c.F.GospiderOut, archive: false},
 		{path: c.F.FfufDiscoveredURLs, archive: false},
+		{path: c.F.UncoverURLsOut, archive: false},
 		{path: c.F.WaybackOut, archive: true},
 		{path: c.F.GauOut, archive: true},
 	}
@@ -457,12 +462,16 @@ func (agg *jsAnalysisAgg) analyzeJSFile(c *Ctx, fetchCtx context.Context, client
 	// [A] jsluice endpoint extraction (via temp file)
 	localEndpoints := runJsluiceOnContent(c, fetchCtx, body, jsURL)
 
-	// [C] Secret pattern scan
+	// [C] Secret pattern scan (+ jsluice secrets AST extraction when available)
 	localSecrets := scanSecrets(body, jsURL)
+	if astSecrets := runJsluiceSecretsOnContent(c, fetchCtx, body, jsURL); len(astSecrets) > 0 {
+		localSecrets = append(localSecrets, astSecrets...)
+	}
 
-	// [D] Source map harvesting
+	// [D] Source map harvesting (including inline data: source maps)
 	var mapSecrets []secretFinding
 	var mapEndpoints []string
+	var mapSubs []string
 	mapBody := fetchSourceMap(c, fetchCtx, client, jsURL, body, mapMaxBytes, c.hostInScope)
 	if mapBody != nil {
 		agg.mu.Lock()
@@ -470,6 +479,7 @@ func (agg *jsAnalysisAgg) analyzeJSFile(c *Ctx, fetchCtx context.Context, client
 		agg.mu.Unlock()
 		mapSecrets = scanSourceMapContent(mapBody, jsURL)
 		mapEndpoints = extractEndpointsFromSourceMap(mapBody)
+		mapSubs = extractSubdomainsFromSourceMap(mapBody, c.Domain)
 	}
 
 	// [E] Subdomain extraction
@@ -481,6 +491,7 @@ func (agg *jsAnalysisAgg) analyzeJSFile(c *Ctx, fetchCtx context.Context, client
 	agg.secretFindings = append(agg.secretFindings, localSecrets...)
 	agg.secretFindings = append(agg.secretFindings, mapSecrets...)
 	agg.subdomains = append(agg.subdomains, localSubs...)
+	agg.subdomains = append(agg.subdomains, mapSubs...)
 	agg.mu.Unlock()
 }
 
@@ -623,9 +634,10 @@ func persistJSPartialFindingsToDB(c *Ctx, secretFindings []secretFinding) {
 		var parsed []database.GFMatch
 		for _, sf := range secretFindings {
 			parsed = append(parsed, database.GFMatch{
-				URL:     sf.URL,
-				Pattern: sf.Pattern,
-				Status:  sf.Status,
+				URL:      sf.URL,
+				Pattern:  sf.Pattern,
+				Status:   sf.Status,
+				Evidence: sf.Context,
 			})
 		}
 		if err := database.InsertGFMatches(c.ScanID, parsed); err != nil {
@@ -660,9 +672,10 @@ func persistJSFindingsToDB(c *Ctx, endpoints []string, secretFindings []secretFi
 		var parsed []database.GFMatch
 		for _, sf := range secretFindings {
 			parsed = append(parsed, database.GFMatch{
-				URL:     sf.URL,
-				Pattern: sf.Pattern,
-				Status:  sf.Status,
+				URL:      sf.URL,
+				Pattern:  sf.Pattern,
+				Status:   sf.Status,
+				Evidence: sf.Context,
 			})
 		}
 		if err := database.InsertGFMatches(c.ScanID, parsed); err != nil {

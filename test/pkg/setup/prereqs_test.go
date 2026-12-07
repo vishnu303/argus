@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/setup"
 )
 
@@ -104,5 +105,45 @@ func TestAppendLinesToFile(t *testing.T) {
 	contentSecond := string(contentBytesSecond)
 	if contentSecond != content {
 		t.Errorf("file content changed on second run: %s", contentSecond)
+	}
+}
+
+func TestWarnShadowedBinaries(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	paths.ResetForTest()
+	defer paths.ResetForTest()
+
+	shadowDir := filepath.Join(tmpDir, "usr-bin")
+	goPath := filepath.Join(tmpDir, "go")
+	goBinDir := filepath.Join(goPath, "bin")
+	_ = os.MkdirAll(shadowDir, 0755)
+	_ = os.MkdirAll(goBinDir, 0755)
+
+	shadowBin := filepath.Join(shadowDir, "subfinder")
+	managedBin := filepath.Join(goBinDir, "subfinder")
+	_ = os.WriteFile(shadowBin, []byte("old"), 0755)
+	_ = os.WriteFile(managedBin, []byte("new"), 0755)
+	t.Setenv("GOPATH", goPath)
+
+	logger, err := setup.NewSetupLogger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	ctx := &setup.SetupContext{
+		InitialPATH: shadowDir + string(os.PathListSeparator) + goBinDir,
+		Logger:      logger,
+	}
+	setup.WarnShadowedBinaries(ctx)
+	_ = logger.Close()
+
+	logBytes, err := os.ReadFile(logger.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), "[path-shadow]") || !strings.Contains(string(logBytes), shadowBin) {
+		t.Errorf("expected path-shadow warning mentioning %s, got:\n%s", shadowBin, string(logBytes))
 	}
 }

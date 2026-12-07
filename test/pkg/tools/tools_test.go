@@ -4,10 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/runner"
 	"github.com/vishnu303/argus/pkg/tools"
 	"github.com/vishnu303/argus/test/pkg/runner/runnerfaketest"
 )
@@ -683,5 +686,149 @@ func TestRunFfufWithFUZZRate(t *testing.T) {
 	joined := strings.Join(dr.LastArgs, " ")
 	if !strings.Contains(joined, "-rate 10") {
 		t.Errorf("expected capped rate -rate 10, got %q", joined)
+	}
+}
+
+func TestRunGoSpider_FlagsAndGlobalRPS(t *testing.T) {
+	dummy := &runnerfaketest.DummyRunner{}
+	cfg := config.DefaultConfig()
+	tb := tools.New(dummy, &cfg.Tools).
+		WithRateLimits(&config.RateLimitConfig{GlobalRPS: 10})
+
+	err := tb.RunGoSpider(context.Background(), "/tmp/hosts.txt", "/tmp/gospider.txt")
+	if err != nil {
+		t.Fatalf("RunGoSpider: %v", err)
+	}
+	for _, want := range []string{"-t", "-m", "--sitemap", "-a", "-r", "--subs"} {
+		if !slices.Contains(dummy.LastArgs, want) {
+			t.Errorf("expected gospider flag %q in args %v", want, dummy.LastArgs)
+		}
+	}
+	mIdx := slices.Index(dummy.LastArgs, "-m")
+	if mIdx < 0 || dummy.LastArgs[mIdx+1] != "15" {
+		t.Errorf("expected -m 15 in gospider args, got %v", dummy.LastArgs)
+	}
+	cIdx := slices.Index(dummy.LastArgs, "-c")
+	if cIdx < 0 || dummy.LastArgs[cIdx+1] != "10" {
+		t.Errorf("expected -c 10 throttled by GlobalRPS=10 in gospider args, got %v", dummy.LastArgs)
+	}
+}
+
+func TestRunNaabuList_ProxySchemeGuard(t *testing.T) {
+	dummy := &runnerfaketest.DummyRunner{}
+	cfg := config.DefaultConfig()
+	cfg.General.Proxy = "http://127.0.0.1:8080"
+	tb := tools.New(dummy, &cfg.Tools).WithGeneral(&cfg.General)
+
+	if err := tb.RunNaabuList(context.Background(), "/tmp/ips.txt", "/tmp/naabu.txt"); err != nil {
+		t.Fatalf("RunNaabuList(http proxy): %v", err)
+	}
+	if slices.Contains(dummy.LastArgs, "-proxy") {
+		t.Errorf("did not expect HTTP proxy to be passed to naabu: %v", dummy.LastArgs)
+	}
+
+	cfg.General.Proxy = "socks5://127.0.0.1:1080"
+	tb = tools.New(dummy, &cfg.Tools).WithGeneral(&cfg.General)
+	if err := tb.RunNaabuList(context.Background(), "/tmp/ips.txt", "/tmp/naabu.txt"); err != nil {
+		t.Fatalf("RunNaabuList(socks5 proxy): %v", err)
+	}
+	pIdx := slices.Index(dummy.LastArgs, "-proxy")
+	if pIdx < 0 || dummy.LastArgs[pIdx+1] != "socks5://127.0.0.1:1080" {
+		t.Errorf("expected socks5 proxy to be passed to naabu, got %v", dummy.LastArgs)
+	}
+}
+
+func TestRunKatana_JSONLExtraction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	argsLog := filepath.Join(tmpDir, "katana_args.txt")
+	stubPath := filepath.Join(binDir, "katana")
+	stubScript := `#!/bin/sh
+echo "$@" > "` + argsLog + `"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+cat > "$out" << 'EOF'
+{"request":{"method":"GET","endpoint":"https://app.example.com/api/v1"}}
+{"request":{"method":"POST","endpoint":"https://app.example.com/login","body":"a=1","source":"form"}}
+EOF
+`
+	if err := os.WriteFile(stubPath, []byte(stubScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	inFile := filepath.Join(tmpDir, "hosts.txt")
+	outFile := filepath.Join(tmpDir, "katana.txt")
+	_ = os.WriteFile(inFile, []byte("https://app.example.com\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	tb := tools.New(&runner.NativeRunner{}, &cfg.Tools)
+	if err := tb.RunKatana(context.Background(), inFile, outFile); err != nil {
+		t.Fatalf("RunKatana: %v", err)
+	}
+
+	rawArgs, _ := os.ReadFile(argsLog)
+	argStr := string(rawArgs)
+	for _, flag := range []string{"-fx", "-xhr", "-pc", "-fsu", "-jsonl"} {
+		if !strings.Contains(argStr, flag) {
+			t.Errorf("expected %s in katana args: %q", flag, argStr)
+		}
+	}
+
+	jsonlBytes, err := os.ReadFile(outFile + ".jsonl")
+	if err != nil || !strings.Contains(string(jsonlBytes), `"source":"form"`) {
+		t.Errorf("expected raw JSONL preserved at %s.jsonl, got %q (err=%v)", outFile, string(jsonlBytes), err)
+	}
+
+	plainBytes, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", outFile, err)
+	}
+	got := strings.TrimSpace(string(plainBytes))
+	if !strings.Contains(got, "https://app.example.com/api/v1") || !strings.Contains(got, "https://app.example.com/login") {
+		t.Errorf("expected plain extracted URLs in %s, got %q", outFile, got)
+	}
+}
+
+func TestRunJsluiceSecretsAndUncoverQuery(t *testing.T) {
+	dummy := &runnerfaketest.DummyRunner{}
+	cfg := config.DefaultConfig().Tools
+	cfg.Uncover.Limit = 250
+	tb := tools.New(dummy, &cfg).WithAPIKeys(&config.APIKeysConfig{Shodan: "test-shodan-key"})
+
+	if err := tb.RunJsluiceSecrets(context.Background(), "/tmp/app.js", "/tmp/js_secrets.json"); err != nil {
+		t.Fatalf("RunJsluiceSecrets: %v", err)
+	}
+	if !slices.Contains(dummy.LastArgs, "secrets") || !slices.Contains(dummy.LastArgs, "/tmp/app.js") {
+		t.Errorf("unexpected RunJsluiceSecrets args: %v", dummy.LastArgs)
+	}
+	if opts := dummy.GetOptions(); opts.StdoutFilterPath != "/tmp/js_secrets.json" {
+		t.Errorf("expected StdoutFilterPath=/tmp/js_secrets.json, got %q", opts.StdoutFilterPath)
+	}
+
+	if err := tb.RunUncoverQuery(context.Background(), `ssl:"example.com"`, "/tmp/uncover_ssl.json"); err != nil {
+		t.Fatalf("RunUncoverQuery: %v", err)
+	}
+	if !slices.Contains(dummy.LastArgs, `ssl:"example.com"`) {
+		t.Errorf("expected ssl query in RunUncoverQuery args: %v", dummy.LastArgs)
+	}
+	lIdx := slices.Index(dummy.LastArgs, "-limit")
+	if lIdx < 0 || dummy.LastArgs[lIdx+1] != "250" {
+		t.Errorf("expected configured -limit 250 in uncover args: %v", dummy.LastArgs)
 	}
 }

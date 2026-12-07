@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -333,5 +335,114 @@ func TestFuzzAllHostsWithFfuf_ConcurrentWorkers(t *testing.T) {
 	}
 	if len(results) != 4 || fr.calls.Load() != 4 {
 		t.Errorf("expected 4 results and 4 ffuf runs across concurrent workers, got results=%d calls=%d", len(results), fr.calls.Load())
+	}
+}
+
+func TestContentSelectors_BaseDirsX8BodyAndOpenRedirects(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.KatanaOut), 0755)
+
+	_ = os.WriteFile(files.KatanaOut, []byte("https://app.example.com/admin/users\nhttps://app.example.com/logo.png\n"), 0644)
+	_ = os.WriteFile(files.KatanaOut+".jsonl", []byte(`{"request":{"method":"POST","endpoint":"https://app.example.com/submit","body":"k=1","source":"form"}}`+"\n"), 0644)
+	_ = os.WriteFile(files.X8Input, []byte("https://app.example.com/api/v1/login\nhttps://app.example.com/about\n"), 0644)
+	_ = os.WriteFile(files.AllURLsRaw, []byte("https://app.example.com/sso?next=/dash\n"), 0644)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain: "example.com",
+			Cfg:    config.DefaultConfig(),
+		},
+		F: files,
+	}
+
+	dirs := wildcard_flow.CollectDiscoveredBaseDirs(c)
+	if !slices.Contains(dirs["app.example.com"], "/admin/FUZZ") {
+		t.Errorf("expected /admin/FUZZ in base dirs, got %v", dirs)
+	}
+
+	bodyTargets := wildcard_flow.CollectX8BodyTargets(c, 10)
+	if !slices.Contains(bodyTargets, "https://app.example.com/submit") || !slices.Contains(bodyTargets, "https://app.example.com/api/v1/login") {
+		t.Errorf("unexpected X8 body targets: %v", bodyTargets)
+	}
+
+	wildcard_flow.CollectPreRedirectOpenRedirectCandidates(c)
+	redirLines := readLines(t, files.OpenRedirectCandidates)
+	if !slices.Contains(redirLines, "https://app.example.com/sso?next=/dash") {
+		t.Errorf("expected open redirect candidate, got %v", redirLines)
+	}
+}
+
+func TestStepDirFuzzing_RetainsPartialFfufOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+	wordlist := filepath.Join(tmpDir, "words.txt")
+	_ = os.WriteFile(wordlist, []byte("admin\nbackup\n"), 0644)
+
+	stub := `#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+cat > "$out" << 'EOF'
+{"results":[{"input":{"FUZZ":"admin"},"position":1,"status":200,"length":42,"url":"https://app.example.com/admin"}]}
+EOF
+exit 1
+`
+	_ = os.WriteFile(filepath.Join(binDir, "ffuf"), []byte(stub), 0755)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxLiveHosts), 0755)
+	_ = os.MkdirAll(filepath.Dir(files.FfufOut), 0755)
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte("https://app.example.com\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	cfg.Tools.Ffuf.BaseDirCap = 0
+	cfg.Tools.Ffuf.Extensions = nil
+	tb := tools.New(&runner.NativeRunner{MaxRetries: 0}, &cfg.Tools)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain:       "example.com",
+			WordlistPath: wordlist,
+			Cfg:          cfg,
+		},
+		GoCtx: context.Background(),
+		Tb:    tb,
+		F:     files,
+	}
+
+	res := wildcard_flow.StepDirFuzzing(c)
+	if res.Cancelled {
+		t.Fatal("did not expect step to be cancelled")
+	}
+
+	disc := readLines(t, files.FfufDiscoveredURLs)
+	if !slices.Contains(disc, "https://app.example.com/admin") {
+		t.Errorf("expected partial ffuf result to be preserved, got %v", disc)
+	}
+
+	var parsed struct {
+		Results []struct {
+			URL string `json:"url"`
+		} `json:"results"`
+	}
+	rawFfuf, err := os.ReadFile(files.FfufOut)
+	if err != nil {
+		t.Fatalf("ReadFile(FfufOut): %v", err)
+	}
+	if json.Unmarshal(rawFfuf, &parsed) != nil || len(parsed.Results) == 0 {
+		t.Errorf("expected consolidated ffuf_out.json with partial results, got %q", string(rawFfuf))
 	}
 }

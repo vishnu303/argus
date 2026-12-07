@@ -52,3 +52,23 @@ func fileModifiedAfter(path string, after time.Time) bool {
 func writeEmptyFile(path string) {
 	_ = os.WriteFile(path, nil, 0644)
 }
+
+func appendLinesToFile(path string, lines []string) {
+	if path == "" || len(lines) == 0 {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for _, line := range lines {
+		_, _ = f.WriteString(line + "\n")
+	}
+}
+
+func removeFileIfExists(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}

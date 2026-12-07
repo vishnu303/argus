@@ -47,6 +47,9 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	skippedCount := 0
 	invalidCount := 0
 	for _, t := range pyTools {
+		if ctx != nil && !ctx.WantsAny(t.name, "python", "python_tools") {
+			continue
+		}
 		if !isValidPythonModule(t.module) {
 			progress.ItemFail(t.name, fmt.Sprintf("invalid module identifier: %s", t.module))
 			invalidCount++
@@ -61,9 +64,13 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	}
 
 	totalToInstall := len(toInstall)
-	detail := fmt.Sprintf("%d to install, %d already installed", totalToInstall, skippedCount)
+	verb := "to install"
+	if ctx.IsForceUpdate() {
+		verb = "to update"
+	}
+	detail := fmt.Sprintf("%d %s, %d already installed", totalToInstall, verb, skippedCount)
 	if skippedCount == 0 {
-		detail = fmt.Sprintf("%d to install", totalToInstall)
+		detail = fmt.Sprintf("%d %s", totalToInstall, verb)
 	}
 	progress.Section("[3/6] Python Tools", detail)
 
@@ -76,10 +83,11 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 
 	tracker := startSectionTracker(ctx, totalToInstall)
 	breakSysPkgs := pipSupportsBreakSystemPackages(ctx, pip)
+	upgrade := ctx.IsForceUpdate()
 
 	for _, t := range toInstall {
 		tracker.Start(t.name)
-		args := pipInstallArgs(breakSysPkgs, t.pkg)
+		args := pipInstallArgs(breakSysPkgs, upgrade, strings.HasPrefix(t.pkg, "git+"), t.pkg)
 		err := ctx.RunCommand(t.name, pip, args...)
 		if err != nil {
 			tracker.Fail(t.name, err.Error())
@@ -92,7 +100,7 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 		if t.name == "sublist3r" {
 			pinArgs := sublist3rPinArgs
 			if !breakSysPkgs {
-				pinArgs = pipInstallArgs(false, "requests", "urllib3<2")
+				pinArgs = pipInstallArgs(false, false, false, "requests", "urllib3<2")
 			}
 			pinErr := ctx.RunCommand(t.name+" (urllib3/requests pin)", pip, pinArgs...)
 			if pinErr != nil {
@@ -122,12 +130,18 @@ func pipSupportsBreakSystemPackages(ctx *SetupContext, pip string) bool {
 }
 
 // pipInstallArgs constructs arguments for `pip install`, adding
-// --break-system-packages only when supported by the host pip version.
-func pipInstallArgs(breakSysPkgs bool, pkgs ...string) []string {
-	args := make([]string, 0, len(pkgs)+2)
+// --break-system-packages and --upgrade / --no-cache-dir when requested.
+func pipInstallArgs(breakSysPkgs, upgrade, noCache bool, pkgs ...string) []string {
+	args := make([]string, 0, len(pkgs)+5)
 	args = append(args, "install")
 	if breakSysPkgs {
 		args = append(args, "--break-system-packages")
+	}
+	if upgrade {
+		args = append(args, "--upgrade")
+	}
+	if noCache {
+		args = append(args, "--no-cache-dir")
 	}
 	return append(args, pkgs...)
 }

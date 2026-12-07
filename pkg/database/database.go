@@ -300,6 +300,7 @@ func createTables() error {
 		url TEXT NOT NULL,
 		pattern TEXT NOT NULL,
 		confirmed TEXT NOT NULL DEFAULT 'unverified',
+		evidence TEXT,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		FOREIGN KEY (scan_id) REFERENCES scans(id),
 		UNIQUE(scan_id, url, pattern)
@@ -332,6 +333,7 @@ func createTables() error {
 func migrateSchema() error {
 	alters := []string{
 		`ALTER TABLE gf_matches ADD COLUMN confirmed TEXT NOT NULL DEFAULT 'unverified'`,
+		`ALTER TABLE gf_matches ADD COLUMN evidence TEXT`,
 		`ALTER TABLE ports ADD COLUMN norm_host TEXT`,
 		`ALTER TABLE vulnerabilities ADD COLUMN norm_host TEXT`,
 		`ALTER TABLE endpoints ADD COLUMN norm_host TEXT`,

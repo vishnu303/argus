@@ -513,3 +513,55 @@ func TestExtractTarStripTopDir_AllowsSafeLinks(t *testing.T) {
 		t.Errorf("unexpected hardlink contents: %q, err=%v", string(hardBytes), err)
 	}
 }
+
+func TestInstallSecListsSection_UpdateSkipsWhenETagMatches(t *testing.T) {
+	argusHome, logger := newTestSecListsEnv(t)
+	archiveBytes := buildTestSecListsTarGz(t, "SecLists-master", true)
+
+	var gets, heads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"seclists-v123"`)
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		gets.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer srv.Close()
+
+	restore := setup.SetSecListsConfigForTest(
+		"https://invalid.example/SecLists.git",
+		[]string{srv.URL + "/master.tar.gz"},
+		30*time.Second,
+		5*time.Second,
+		10*time.Millisecond,
+	)
+	defer restore()
+
+	ctx := &setup.SetupContext{
+		Context: context.Background(),
+		Config:  setup.RunConfig{ForceUpdate: true},
+		Logger:  logger,
+	}
+	installed, skipped, failed := setup.InstallSecListsSection(ctx)
+	if installed != 1 || skipped != 0 || failed != 0 {
+		t.Fatalf("initial install = (%d, %d, %d), want (1, 0, 0)", installed, skipped, failed)
+	}
+
+	revData, err := os.ReadFile(filepath.Join(argusHome, "seclists", setup.SecListsRevFileName))
+	if err != nil || !strings.Contains(string(revData), `"seclists-v123"`) {
+		t.Fatalf("expected revision stamp written cleanly, got %q (err=%v)", string(revData), err)
+	}
+
+	// Second ForceUpdate run must match ETag via HEAD and skip downloading again.
+	installed, skipped, failed = setup.InstallSecListsSection(ctx)
+	if installed != 0 || skipped != 1 || failed != 0 {
+		t.Fatalf("up-to-date update = (%d, %d, %d), want (0, 1, 0)", installed, skipped, failed)
+	}
+	if gets.Load() != 1 || heads.Load() == 0 {
+		t.Errorf("expected exactly 1 GET and >=1 HEAD request, got gets=%d heads=%d", gets.Load(), heads.Load())
+	}
+}

@@ -65,11 +65,18 @@ func filterTargetsByAllowHost(targets []string, allowHost func(string) bool) []s
 
 const (
 	defaultConcurrency = 4
-	// maxBodyBytes limits the response body reading to 64KB.
-	// Note: Any form or input fields located past the first 64KB
-	// of the HTML response will not be analyzed or counted.
-	maxBodyBytes = 65536
+	// maxBodyBytes limits the response body reading to 256KB.
+	maxBodyBytes = 262144
 )
+
+// CollectorOptions configures authenticated metadata probing and rate limiting.
+type CollectorOptions struct {
+	Proxy     string
+	AllowHost func(string) bool
+	Cookie    string
+	Headers   []string
+	GlobalRPS int
+}
 
 // sessionCookiePrefixes are common cookie name patterns that indicate
 // session or authentication cookies.
@@ -108,15 +115,24 @@ func CollectHostMetadata(ctx context.Context, scanID int64, urls []string, proxy
 // CollectHostMetadataScoped is like CollectHostMetadata, but enforces
 // allowHost on HTTP redirects so out-of-scope targets are not followed.
 func CollectHostMetadataScoped(ctx context.Context, scanID int64, urls []string, proxy string, allowHost func(string) bool) (int, error) {
-	if _, err := parseProxyURL(proxy); err != nil {
+	return CollectHostMetadataWithOptions(ctx, scanID, urls, CollectorOptions{
+		Proxy:     proxy,
+		AllowHost: allowHost,
+	})
+}
+
+// CollectHostMetadataWithOptions fetches lightweight metadata for live host URLs
+// with optional custom auth headers, cookies, proxy, and GlobalRPS throttling.
+func CollectHostMetadataWithOptions(ctx context.Context, scanID int64, urls []string, opts CollectorOptions) (int, error) {
+	if _, err := parseProxyURL(opts.Proxy); err != nil {
 		return 0, err
 	}
-	targets := filterTargetsByAllowHost(DedupeByHost(urls), allowHost)
+	targets := filterTargetsByAllowHost(DedupeByHost(urls), opts.AllowHost)
 	if len(targets) == 0 {
 		return 0, nil
 	}
 
-	results := collectSignals(ctx, targets, proxy, allowHost)
+	results := collectSignals(ctx, targets, opts)
 	count := 0
 	for _, signal := range results {
 		err := database.UpsertHostMetadata(scanID, database.HostMetadata{
@@ -152,15 +168,24 @@ func CollectURLMetadata(ctx context.Context, scanID int64, urls []string, proxy 
 // CollectURLMetadataScoped is like CollectURLMetadata, but enforces
 // allowHost on HTTP redirects so out-of-scope targets are not followed.
 func CollectURLMetadataScoped(ctx context.Context, scanID int64, urls []string, proxy string, allowHost func(string) bool) (int, error) {
-	if _, err := parseProxyURL(proxy); err != nil {
+	return CollectURLMetadataWithOptions(ctx, scanID, urls, CollectorOptions{
+		Proxy:     proxy,
+		AllowHost: allowHost,
+	})
+}
+
+// CollectURLMetadataWithOptions fetches lightweight metadata for selected URLs
+// with optional custom auth headers, cookies, proxy, and GlobalRPS throttling.
+func CollectURLMetadataWithOptions(ctx context.Context, scanID int64, urls []string, opts CollectorOptions) (int, error) {
+	if _, err := parseProxyURL(opts.Proxy); err != nil {
 		return 0, err
 	}
-	targets := filterTargetsByAllowHost(DedupeByURL(urls), allowHost)
+	targets := filterTargetsByAllowHost(DedupeByURL(urls), opts.AllowHost)
 	if len(targets) == 0 {
 		return 0, nil
 	}
 
-	results := collectSignals(ctx, targets, proxy, allowHost)
+	results := collectSignals(ctx, targets, opts)
 	count := 0
 	for _, signal := range results {
 		err := database.UpsertURLMetadata(scanID, database.URLMetadata{
@@ -185,8 +210,8 @@ func CollectURLMetadataScoped(ctx context.Context, scanID int64, urls []string, 
 	return count, nil
 }
 
-func collectSignals(ctx context.Context, urls []string, proxy string, allowHost func(string) bool) []httpSignal {
-	client := newMetadataHTTPClient(proxy, allowHost)
+func collectSignals(ctx context.Context, urls []string, opts CollectorOptions) []httpSignal {
+	client := newMetadataHTTPClient(opts.Proxy, opts.AllowHost)
 
 	jobs := make(chan string)
 	results := make(chan httpSignal, defaultConcurrency*4)
@@ -200,7 +225,7 @@ func collectSignals(ctx context.Context, urls []string, proxy string, allowHost 
 				if ctx.Err() != nil {
 					return
 				}
-				if signal, ok := fetchSignal(ctx, client, target); ok {
+				if signal, ok := fetchSignalWithOptions(ctx, client, target, opts); ok {
 					results <- signal
 				}
 			}
@@ -208,10 +233,17 @@ func collectSignals(ctx context.Context, urls []string, proxy string, allowHost 
 	}
 
 	go func() {
-		// Rate limit: max 5 requests/sec to avoid WAF bans on targets.
-		// Each URL triggers a GET + an OPTIONS request, so effective rate
-		// is ~10 HTTP requests/sec across all workers.
-		limiter := time.NewTicker(200 * time.Millisecond)
+		// Each target runs GET + OPTIONS (2 requests). Default is 5 targets/sec
+		// (~10 HTTP reqs/sec); honor GlobalRPS when set.
+		interval := 200 * time.Millisecond
+		if opts.GlobalRPS > 0 {
+			targetsPerSec := max(1, opts.GlobalRPS/2)
+			interval = time.Second / time.Duration(targetsPerSec)
+			if interval < 10*time.Millisecond {
+				interval = 10 * time.Millisecond
+			}
+		}
+		limiter := time.NewTicker(interval)
 		defer limiter.Stop()
 		for _, target := range urls {
 			select {
@@ -289,6 +321,31 @@ func newMetadataHTTPClient(proxy string, allowHost func(string) bool) *http.Clie
 }
 
 func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpSignal, bool) {
+	return fetchSignalWithOptions(ctx, client, rawURL, CollectorOptions{})
+}
+
+func applyRequestAuthHeaders(req *http.Request, opts CollectorOptions) {
+	hasCookieHeader := false
+	for _, h := range opts.Headers {
+		k, v, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if strings.EqualFold(key, "Cookie") {
+			hasCookieHeader = true
+		}
+		req.Header.Set(key, strings.TrimSpace(v))
+	}
+	if opts.Cookie != "" && !hasCookieHeader {
+		req.Header.Set("Cookie", opts.Cookie)
+	}
+}
+
+func fetchSignalWithOptions(ctx context.Context, client *http.Client, rawURL string, opts CollectorOptions) (httpSignal, bool) {
 	parsed, err := neturl.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Hostname() == "" {
 		return httpSignal{}, false
@@ -300,6 +357,7 @@ func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpS
 	}
 	req.Header.Set("User-Agent", tools.RandomUA())
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+	applyRequestAuthHeaders(req, opts)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -330,7 +388,7 @@ func fetchSignal(ctx context.Context, client *http.Client, rawURL string) (httpS
 	hasInsecureCookies, hasSessionCookie := AnalyzeCookies(resp.Header["Set-Cookie"])
 
 	// OPTIONS method detection (follow-up request for dangerous methods)
-	hasDangerousMethods := checkDangerousMethods(ctx, client, finalURL)
+	hasDangerousMethods := checkDangerousMethodsWithOptions(ctx, client, finalURL, opts)
 
 	return httpSignal{
 		URL:                 finalURL,
@@ -476,14 +534,15 @@ func AnalyzeCookies(setCookies []string) (bool, bool) {
 	return hasInsecure, hasSession
 }
 
-// checkDangerousMethods sends an OPTIONS request and checks if the server
+// checkDangerousMethodsWithOptions sends an OPTIONS request and checks if the server
 // advertises PUT or DELETE in the Allow header.
-func checkDangerousMethods(ctx context.Context, client *http.Client, rawURL string) bool {
+func checkDangerousMethodsWithOptions(ctx context.Context, client *http.Client, rawURL string, opts CollectorOptions) bool {
 	req, err := http.NewRequestWithContext(ctx, "OPTIONS", rawURL, nil)
 	if err != nil {
 		return false
 	}
 	req.Header.Set("User-Agent", tools.RandomUA())
+	applyRequestAuthHeaders(req, opts)
 
 	resp, err := client.Do(req)
 	if err != nil {

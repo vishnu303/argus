@@ -2,6 +2,7 @@ package report_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/report"
 )
 
@@ -280,5 +282,98 @@ func TestPhase4_ReportNilGuardsAndFormatParity(t *testing.T) {
 	}
 	if !strings.Contains(txtStr, "UNKNOWN: 2") {
 		t.Errorf("expected UNKNOWN severity in text report, got:\n%s", txtStr)
+	}
+}
+
+func TestReport_IncludesJSSecretsAndTLSIssues(t *testing.T) {
+	paths.ResetForTest()
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	if err := paths.Init(); err != nil {
+		t.Fatalf("paths.Init: %v", err)
+	}
+	if err := database.Initialize(filepath.Join(tmpDir, "argus.db")); err != nil {
+		t.Fatalf("database.Initialize: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = database.Close()
+	})
+
+	sc, err := database.CreateScan("example.com", "wildcard", tmpDir, "{}")
+	if err != nil {
+		t.Fatalf("CreateScan: %v", err)
+	}
+
+	if err := database.InsertGFMatches(sc.ID, []database.GFMatch{
+		{
+			URL:      "https://app.example.com/main.js",
+			Pattern:  "github-token",
+			Status:   "confirmed",
+			Evidence: "ghp_...1234",
+		},
+	}); err != nil {
+		t.Fatalf("InsertGFMatches: %v", err)
+	}
+
+	if err := database.UpsertHostMetadata(sc.ID, database.HostMetadata{
+		Host:         "legacy.example.com",
+		BaseURL:      "https://legacy.example.com",
+		SSLExpired:   true,
+		WeakTLS:      true,
+		CORSWildcard: true,
+	}); err != nil {
+		t.Fatalf("UpsertHostMetadata: %v", err)
+	}
+
+	rep, err := report.Generate(sc.ID)
+	if err != nil {
+		t.Fatalf("report.Generate: %v", err)
+	}
+	if len(rep.JSSecrets) != 1 || rep.JSSecrets[0].Evidence != "ghp_...1234" {
+		t.Fatalf("expected 1 JS secret in report, got %+v", rep.JSSecrets)
+	}
+	if len(rep.TLSIssues) != 1 || !rep.TLSIssues[0].SSLExpired || !rep.TLSIssues[0].CORSWildcard {
+		t.Fatalf("expected 1 TLS/hygiene issue in report, got %+v", rep.TLSIssues)
+	}
+
+	formats := []struct {
+		fmt  report.ReportFormat
+		name string
+	}{
+		{report.FormatMarkdown, "report.md"},
+		{report.FormatHTML, "report.html"},
+		{report.FormatText, "report.txt"},
+		{report.FormatJSON, "report.json"},
+	}
+	for _, tc := range formats {
+		outPath := filepath.Join(tmpDir, tc.name)
+		if expErr := rep.Export(tc.fmt, outPath); expErr != nil {
+			t.Fatalf("rep.Export(%s): %v", tc.fmt, expErr)
+		}
+		data, rErr := os.ReadFile(outPath)
+		if rErr != nil {
+			t.Fatalf("ReadFile(%s): %v", outPath, rErr)
+		}
+		body := string(data)
+		if !strings.Contains(body, "github-token") || !strings.Contains(body, "legacy.example.com") {
+			t.Errorf("Export(%s) missing JS secret or TLS hygiene section: %s", tc.fmt, body)
+		}
+		if tc.fmt == report.FormatJSON {
+			var decoded report.Report
+			if uErr := json.Unmarshal(data, &decoded); uErr != nil {
+				t.Errorf("JSON report unmarshal failed: %v", uErr)
+			} else if len(decoded.JSSecrets) != 1 || len(decoded.TLSIssues) != 1 {
+				t.Errorf("JSON report missing JSSecrets/TLSIssues: %+v", decoded)
+			}
+		}
+	}
+
+	mdPath := filepath.Join(tmpDir, "exportscan.md")
+	summary, err := report.ExportScan(context.Background(), sc.ID, report.FormatMarkdown, mdPath)
+	if err != nil || !strings.Contains(summary, "example.com") {
+		t.Errorf("ExportScan(markdown) returned (%q, %v)", summary, err)
+	}
+	if _, sErr := os.Stat(mdPath); sErr != nil {
+		t.Errorf("expected ExportScan output file at %s: %v", mdPath, sErr)
 	}
 }

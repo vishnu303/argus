@@ -106,7 +106,10 @@ argus delete list                        # Catalog and list all scans flagged as
 
 # Tooling Checks & Provisioning
 argus setup                              # Install missing external third-party dependencies
-argus setup --update                     # Force rebuild and update all 25 third-party tools to latest
+argus setup --update                     # Update outdated tools, Nuclei templates, and wordlists (version-checked)
+argus setup --update --force             # Force rebuild/reinstall all dependencies regardless of version
+argus setup --update --tool nuclei,x8    # Update only specific tools or sections (go, python, x8, massdns, seclists, templates)
+argus setup --update --skip-seclists     # Update tools while skipping SecLists check/download
 argus tools list                         # Show categorization list of all 25 integrated engines
 argus tools check                        # Perform disk audits and check binary paths for all tools
 ```
@@ -196,23 +199,23 @@ Argus orchestrates complex multi-stage recon chains, consolidating raw outputs i
 | 2 | `subfinder`, `assetfinder`, `sublist3r` | Passive domain enumeration | - |
 | 3 | `amass` | High-depth active DNS brute-forcing | `--skip-amass` |
 | 4 | `github-subdomains` | Scraping Github public repos for references | Needs `--github-token` |
-| 5 | `uncover` | Passive search engine dorking (Shodan, FOFA) | `--skip-uncover` |
-| 6 | `dnsx` | Subdomain validation & initial DNS filtering | - |
-| 7 | `shuffledns` | Active DNS wild-card filtering and resolution | `--skip-shuffledns` |
-| 8 | `naabu` | Multi-port scanning on DNS-resolved hosts & unique IPs (mapped back to virtual hosts) | `--skip-naabu` |
-| 9 | `httpx` | Live web probing on resolved hosts + passive WAF/tech fingerprinting | - |
-| 10 | `tlsx` | SSL/TLS certificate analysis, SAN mining/re-probe, and early passive WAF summary | `--skip-tlsx` |
-| 11 | `waybackurls`, `gau` | Querying historical web archives for endpoints (streamed to disk) | - |
-| 12 | `katana`, `gospider` | Dynamic web spiders crawling client assets | `--skip-crawl` |
-| 13 | `ffuf` | Parallel multi-host path fuzzing with ROI ranking & WAF-safe rate throttling | Needs `--wordlist` |
-| 14 | `jsluice` | JavaScript Deep Analysis (live-prioritized JS, AST URLs + secrets + source maps + JS subdomain re-probe) | `--skip-js` |
-| 15 | `x8` | Query parameter discovery on live-checked, ROI-ranked dynamic endpoints + fuzzing results | `--skip-x8` |
-| 16 | `httpx` | Live verification of extracted discovery links | - |
-| 17 | `nuclei` | Proactive subdomain takeover analysis (findings live-verified before reporting) | `--skip-takeovers` |
-| 18 | `nuclei` | General infra misconfiguration & public CVE auditing | `--skip-nuclei` |
-| 19 | `nuclei` | Dynamic application testing (DAST) payload fuzzing | `--skip-nuclei` |
-| 20 | `dalfox` | Configurable-concurrency parameterized cross-site scripting (XSS) audit | `--skip-dalfox` |
-| 21 | `httpx`, `nuclei` | Technology classification (reusing Step 9/reprobe fingerprints) & active WAF identification | `--skip-fingerprint` |
+| 5 | `uncover` | Passive search engine dorking (`domain` + `ssl:` queries, URL extraction) | `--skip-uncover` |
+| 6 | `dnsx` | Subdomain DNS resolution, IP persistence, record mining, and bounded permutations | - |
+| 7 | `shuffledns` | Active DNS wild-card brute-forcing, subzone expansion, and resolution | `--skip-shuffledns` |
+| 8 | `naabu` | Multi-port scanning on resolved IPs + Uncover IPs/ports (mapped back to hosts) | `--skip-naabu` |
+| 9 | `httpx` | Live web probing (`-efqdn`, chains, header subdomain harvest) + passive WAF/tech | - |
+| 10 | `tlsx` | SSL/TLS cert analysis (`subject_cn` + SAN mining/re-probe) & metadata enrichment | `--skip-tlsx` |
+| 11 | `waybackurls`, `gau` | Historical archive URL discovery (retry-safe streaming + subdomain harvest) | - |
+| 12 | `katana`, `gospider` | Dynamic web spiders with Katana form/XHR JSONL extraction & sitemap crawl | `--skip-crawl` |
+| 13 | `ffuf` | Multi-host path, discovered-dir, & targeted-extension fuzzing with ROI ranking | Needs `--wordlist` |
+| 14 | `jsluice` | JS Deep Analysis (`jsluice` AST/secrets + regex + inline/external source maps + re-probe) | `--skip-js` |
+| 15 | `x8` | Query + POST body parameter discovery on ROI-ranked dynamic/form/XHR endpoints | `--skip-x8` |
+| 16 | `httpx` | Live URL validation (`urlSignatureKey` dedup, open-redirect capture, ROI scoring) | - |
+| 17 | `nuclei` | Subdomain takeover detection (HTTP fingerprint & dangling NXDOMAIN CNAME verified) | `--skip-takeovers` |
+| 18 | `nuclei` | Multi-pass infra scanning (smart-CVE, misconfig, exposure, paths, network ports) | `--skip-nuclei` |
+| 19 | `nuclei` | Dynamic application testing (DAST) across live, x8, and open-redirect URLs | `--skip-nuclei` |
+| 20 | `dalfox` | Rate-aligned `--context-aware` XSS scanning (+ optional blind XSS callback) | `--skip-dalfox` |
+| 21 | `httpx`, `nuclei` | Technology classification (reusing & persisting fingerprints) + active WAF ID | `--skip-fingerprint` |
 
 </details>
 

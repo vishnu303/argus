@@ -589,7 +589,7 @@ func scoreSources(source string, addPoints pointAdder) {
 		if s == "katana" || s == "gospider" {
 			hasCrawler = true
 		}
-		if s == "httpx" {
+		if s == "httpx" || s == "httpx-url-check" {
 			hasHTTPX = true
 		}
 	}

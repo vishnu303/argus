@@ -20,6 +20,7 @@ func TestProgressHelpers(t *testing.T) {
 	progress.ItemPending("python3")
 	progress.ItemInfo("Using BlackArch repositories")
 	progress.Summary(1, 0, 1, 15*time.Second)
+	progress.UpdateSummary(2, 5, 0, 12*time.Second)
 	progress.Tip("Add ~/.local/bin to PATH")
 }
 

@@ -98,30 +98,39 @@ func ensureSystemGoOnPath() {
 	}
 }
 
-// downloadLatestGo fetches the latest Go version string from go.dev, falling back to go1.26.0 on failure.
-func downloadLatestGo(ctx context.Context) string {
-	progress.ItemPending("Checking latest Go version on go.dev...")
-	resp, err := setupHTTPGet(ctx, 30*time.Second, "https://go.dev/VERSION?m=text")
+// checkLatestGoVersion queries go.dev/VERSION?m=text and returns ("", false) on network/parse error.
+func checkLatestGoVersion(ctx context.Context) (string, bool) {
+	resp, err := setupHTTPGet(ctx, 15*time.Second, "https://go.dev/VERSION?m=text")
 	if err != nil {
-		progress.ItemInfo("Failed to check go.dev/VERSION (using go1.26.0 as fallback)")
-		return "go1.26.0"
+		return "", false
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
 	if err != nil {
-		progress.ItemInfo("Failed to read go.dev/VERSION (using go1.26.0 as fallback)")
-		return "go1.26.0"
+		return "", false
 	}
 	version := strings.TrimSpace(string(body))
 	if idx := strings.Index(version, "\n"); idx >= 0 {
 		version = strings.TrimSpace(version[:idx])
 	}
 	if !strings.HasPrefix(version, "go") {
-		progress.ItemInfo("Invalid go.dev/VERSION output (using go1.26.0 as fallback)")
-		return "go1.26.0"
+		return "", false
 	}
-	progress.ItemOK(fmt.Sprintf("Latest Go version: %s", version))
-	return version
+	return version, true
+}
+
+// downloadLatestGo fetches the latest Go version string from go.dev, falling back to go1.26.0 on failure.
+func downloadLatestGo(ctx context.Context) string {
+	progress.ItemPending("Checking latest Go version on go.dev...")
+	if version, ok := checkLatestGoVersion(ctx); ok {
+		progress.ItemOK(fmt.Sprintf("Latest Go version: %s", version))
+		return version
+	}
+	progress.ItemInfo("Failed to check go.dev/VERSION (using go1.26.0 as fallback)")
+	return "go1.26.0"
 }
 
 // downloadTarball downloads the Go binary and its sha256 checksum from go.dev, verifies it,
@@ -195,7 +204,8 @@ func downloadTarball(ctx context.Context, version, destPath string) error {
 	return nil
 }
 
-// installGoBinary extracts the tarball to ~/.local/go.
+// installGoBinary extracts the tarball into a temporary staging directory under ~/.local
+// and atomically swaps it into ~/.local/go so failures preserve any working installation.
 func installGoBinary(ctx *SetupContext, tarPath string) error {
 	progress.ItemPending("Extracting Go tarball to ~/.local...")
 
@@ -209,15 +219,53 @@ func installGoBinary(ctx *SetupContext, tarPath string) error {
 		return fmt.Errorf("failed to create ~/.local directory: %w", err)
 	}
 
-	localGo := filepath.Join(localDir, "go")
-	_ = os.RemoveAll(localGo) // remove old custom installation if exists
+	stageParent, err := os.MkdirTemp(localDir, ".go-stage-*")
+	if err != nil {
+		return fmt.Errorf("failed to create Go staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageParent)
 
-	// Extract new package to ~/.local (which creates ~/.local/go)
-	if err := runSysCmd(ctx, "tar", "-C", localDir, "-xzf", tarPath); err != nil {
-		return fmt.Errorf("tar extract to ~/.local failed: %w", err)
+	if err := runSysCmd(ctx, "tar", "-C", stageParent, "-xzf", tarPath); err != nil {
+		return fmt.Errorf("tar extract failed: %w", err)
 	}
 
+	stagedGo := filepath.Join(stageParent, "go")
+	if _, err := os.Stat(filepath.Join(stagedGo, "bin", "go")); err != nil {
+		return fmt.Errorf("extracted archive missing bin/go: %w", err)
+	}
+
+	localGo := filepath.Join(localDir, "go")
+	backupGo := ""
+	if _, statErr := os.Stat(localGo); statErr == nil {
+		backupGo = filepath.Join(localDir, fmt.Sprintf(".go-old-%d", time.Now().UnixNano()))
+		if err := os.Rename(localGo, backupGo); err != nil {
+			return fmt.Errorf("failed to stage old ~/.local/go: %w", err)
+		}
+	}
+
+	if err := os.Rename(stagedGo, localGo); err != nil {
+		if backupGo != "" {
+			_ = os.Rename(backupGo, localGo)
+		}
+		return fmt.Errorf("failed to activate new ~/.local/go: %w", err)
+	}
+	if backupGo != "" {
+		_ = os.RemoveAll(backupGo)
+	}
 	return nil
+}
+
+func isUserManagedGo() bool {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	localGoDir := filepath.Clean(filepath.Join(home, ".local", "go")) + string(filepath.Separator)
+	return strings.HasPrefix(filepath.Clean(goBin), localGoDir)
 }
 
 // ensureGoPATH adds ~/.local/go/bin to the configuration files of common shells.
@@ -274,20 +322,28 @@ func ensureGoInstalledWithCtx(goCtx context.Context, ctx *SetupContext) (bool, e
 
 	ensureSystemGoOnPath()
 	ok, currentVer := checkGoVersion()
+	version := ""
 	if ok {
-		progress.ItemOK(fmt.Sprintf("Go is ready (version: %s)", currentVer))
-		return true, nil
+		if ctx != nil && ctx.IsForceUpdate() {
+			version = maybePlanGoUpgrade(goCtx, ctx, currentVer)
+			if version == "" {
+				return true, nil
+			}
+		} else {
+			progress.ItemOK(fmt.Sprintf("Go is ready (version: %s)", currentVer))
+			return true, nil
+		}
 	}
 
-	if currentVer != "" {
-		progress.ItemInfo(fmt.Sprintf("Go version %s is too old (minimum required: Go 1.%d)", currentVer, minGoVersion))
-	} else {
-		progress.ItemInfo("Go is not installed on the system")
+	if !ok {
+		if currentVer != "" {
+			progress.ItemInfo(fmt.Sprintf("Go version %s is too old (minimum required: Go 1.%d)", currentVer, minGoVersion))
+		} else {
+			progress.ItemInfo("Go is not installed on the system")
+		}
+		progress.ItemPending("Preparing Go installer...")
+		version = downloadLatestGo(goCtx)
 	}
-
-	progress.ItemPending("Preparing Go installer...")
-
-	version := downloadLatestGo(goCtx)
 
 	// Create temp folder inside user space to avoid global /tmp pollution or permissions issues
 	tempDir := filepath.Join(paths.ArgusHome(), "temp")
@@ -314,6 +370,32 @@ func ensureGoInstalledWithCtx(goCtx context.Context, ctx *SetupContext) (bool, e
 		return false, fmt.Errorf("Go installation completed but verification failed (version check resolved: %s)", newVer)
 	}
 
-	progress.ItemOK(fmt.Sprintf("Go version %s successfully installed", newVer))
+	if currentVer != "" && currentVer != newVer {
+		progress.ItemOK(fmt.Sprintf("Go updated (%s -> %s)", currentVer, newVer))
+	} else {
+		progress.ItemOK(fmt.Sprintf("Go version %s successfully installed", newVer))
+	}
 	return true, nil
+}
+
+func maybePlanGoUpgrade(goCtx context.Context, ctx *SetupContext, currentVer string) string {
+	latestVer, ok := checkLatestGoVersion(goCtx)
+	if !ok {
+		progress.ItemOK(fmt.Sprintf("Go is ready (version: %s; could not reach go.dev)", currentVer))
+		return ""
+	}
+	if latestVer == currentVer && !ctx.IsForceReinstall() {
+		progress.ItemOK(fmt.Sprintf("Go is up-to-date (%s)", currentVer))
+		return ""
+	}
+	if !isUserManagedGo() {
+		if latestVer != currentVer {
+			progress.ItemInfo(fmt.Sprintf("Go %s ready (latest on go.dev: %s; managed outside ~/.local/go)", currentVer, latestVer))
+		} else {
+			progress.ItemOK(fmt.Sprintf("Go is ready (version: %s)", currentVer))
+		}
+		return ""
+	}
+	progress.ItemPending(fmt.Sprintf("Updating user-local Go (%s -> %s)...", currentVer, latestVer))
+	return latestVer
 }

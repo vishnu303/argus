@@ -102,6 +102,28 @@ func Summary(installed, skipped, failed int32, duration time.Duration) {
 	logger.Print("  %s%s%s\n", Dim, line, Reset)
 }
 
+// UpdateSummary prints the final aggregated summary bar for `setup --update`.
+func UpdateSummary(updated, upToDate, failed int32, duration time.Duration) {
+	logger.Print("\n")
+	line := strings.Repeat("━", 50)
+	logger.Print("  %s%s%s\n", Dim, line, Reset)
+
+	var parts []string
+	if updated > 0 {
+		parts = append(parts, fmt.Sprintf("%s✓ %d updated%s", Green, updated, Reset))
+	}
+	if upToDate > 0 {
+		parts = append(parts, fmt.Sprintf("%s= %d up-to-date%s", Cyan, upToDate, Reset))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%s✗ %d failed%s", Red, failed, Reset))
+	}
+	parts = append(parts, fmt.Sprintf("%s⏱  %s%s", Dim, fmtDuration(duration), Reset))
+
+	logger.Print("  %s\n", strings.Join(parts, "  "))
+	logger.Print("  %s%s%s\n", Dim, line, Reset)
+}
+
 // Tip prints a dim tip line.
 func Tip(msg string) {
 	logger.Print("\n  %s▸ %s%s\n\n", Dim, msg, Reset)

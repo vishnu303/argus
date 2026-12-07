@@ -13,6 +13,7 @@ package wildcard_flow
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -112,6 +113,9 @@ func sourceMapCandidates(jsURL string, body []byte) []string {
 // back to the conventional .map suffix. Only HTTP(S) URLs permitted by allowHost
 // are fetched so directives cannot steer requests off-scope or to non-HTTP schemes.
 func fetchSourceMap(c *Ctx, fetchCtx context.Context, client *http.Client, jsURL string, body []byte, maxBytes int64, allowHost func(string) bool) []byte {
+	if inline := extractInlineSourceMap(body, maxBytes); inline != nil {
+		return inline
+	}
 	for _, mapURL := range sourceMapCandidates(jsURL, body) {
 		if parsed, err := url.Parse(mapURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || (allowHost != nil && !allowHost(parsed.Hostname())) {
 			continue
@@ -140,6 +144,50 @@ func fetchSourceMap(c *Ctx, fetchCtx context.Context, client *http.Client, jsURL
 		return mapBody
 	}
 	return nil
+}
+
+func extractInlineSourceMap(body []byte, maxBytes int64) []byte {
+	if len(body) == 0 {
+		return nil
+	}
+	tail := body
+	if len(tail) > 2*1024*1024 {
+		tail = tail[len(tail)-2*1024*1024:]
+	}
+	m := sourceMappingURLRe.FindSubmatch(tail)
+	if m == nil {
+		return nil
+	}
+	ref := strings.TrimSpace(string(m[1]))
+	if !strings.HasPrefix(strings.ToLower(ref), "data:") {
+		return nil
+	}
+	comma := strings.IndexByte(ref, ',')
+	if comma <= 0 {
+		return nil
+	}
+	meta := strings.ToLower(ref[:comma])
+	payload := ref[comma+1:]
+	var decoded []byte
+	var err error
+	if strings.Contains(meta, ";base64") {
+		decoded, err = base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(payload)
+		}
+	} else {
+		var unescaped string
+		unescaped, err = url.PathUnescape(payload)
+		decoded = []byte(unescaped)
+	}
+	if err != nil || len(decoded) == 0 || (maxBytes > 0 && int64(len(decoded)) > maxBytes) {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(decoded)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	return trimmed
 }
 
 // ─────────────────────────────────────────────────────────────

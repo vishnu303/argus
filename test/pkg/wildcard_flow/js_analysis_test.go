@@ -1,9 +1,18 @@
 package wildcard_flow_test
 
 import (
+	"context"
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/tools"
 	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
@@ -96,5 +105,74 @@ func TestScanSourceMapContentRetainsHTTPURL(t *testing.T) {
 	}
 	if !strings.Contains(findings[0].Context, "webpack:///./src/config.js") {
 		t.Errorf("expected source map path in context, got %q", findings[0].Context)
+	}
+}
+
+func TestIsUsefulJSURL_EdgeCases(t *testing.T) {
+	accept := []string{
+		"https://app.example.com/assets/cloud3.js",
+		"https://app.example.com/assets/revenue.js",
+		"https://app.example.com/assets/app.mjs",
+		"https://app.example.com/assets/worker.cjs",
+		"https://app.example.com/assets/app.js.map",
+	}
+	for _, u := range accept {
+		if !wildcard_flow.IsUsefulJSURL(u) {
+			t.Errorf("expected IsUsefulJSURL(%q) == true", u)
+		}
+	}
+	reject := []string{
+		"https://app.example.com/vendor/lodash.min.js",
+		"https://app.example.com/static/jquery.min.js",
+	}
+	for _, u := range reject {
+		if wildcard_flow.IsUsefulJSURL(u) {
+			t.Errorf("expected IsUsefulJSURL(%q) == false", u)
+		}
+	}
+}
+
+func TestExtractSubdomainsFromJS_TLDDomains(t *testing.T) {
+	js := `const urls = ["https://portal.mov.example.com/v1", "https://logo.png.example.com/x", "bundle.js"];`
+	subs := wildcard_flow.ExtractSubdomainsFromJS(js, "example.com")
+	if !slices.Contains(subs, "portal.mov.example.com") || slices.Contains(subs, "logo.png.example.com") {
+		t.Errorf("expected portal.mov.example.com kept and asset filename logo.png.example.com filtered, got %v", subs)
+	}
+	zipTLDSubs := wildcard_flow.ExtractSubdomainsFromJS(`https://api.acme.zip/v1 https://dev.brand.mov/app`, "acme.zip")
+	if !slices.Contains(zipTLDSubs, "api.acme.zip") {
+		t.Errorf("expected subdomain on .zip TLD domain to be preserved, got %v", zipTLDSubs)
+	}
+}
+
+func TestExtractInlineSourceMap(t *testing.T) {
+	mapJSON := `{"version":3,"sources":["src/config.ts"],"sourcesContent":["const SECRET = 'demo';"]}`
+	b64 := base64.StdEncoding.EncodeToString([]byte(mapJSON))
+	jsBody := []byte("console.log('hi');\n//# sourceMappingURL=data:application/json;charset=utf-8;base64," + b64 + "\n")
+
+	decoded := wildcard_flow.ExtractInlineSourceMap(jsBody, 1024*1024)
+	if string(decoded) != mapJSON {
+		t.Fatalf("expected inline source map JSON %q, got %q", mapJSON, string(decoded))
+	}
+}
+
+func TestRunJsluiceSecretsOnContent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+	stub := `#!/bin/sh
+echo '{"kind":"AWSAccessKey","severity":"low","data":{"key":"AKIA1234567890ABCDEF"},"context":{"key":"AKIA1234567890ABCDEF"}}'
+`
+	_ = os.WriteFile(filepath.Join(binDir, "jsluice"), []byte(stub), 0755)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := config.DefaultConfig()
+	tb := tools.New(&runner.NativeRunner{}, &cfg.Tools)
+	c := &wildcard_flow.Ctx{Tb: tb}
+	findings := wildcard_flow.RunJsluiceSecretsOnContent(c, context.Background(), []byte("var k='AKIA1234567890ABCDEF';"), "https://app.example.com/app.js")
+	if len(findings) == 0 {
+		t.Fatal("expected jsluice secret finding from content")
 	}
 }

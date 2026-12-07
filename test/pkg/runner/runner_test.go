@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -167,5 +168,101 @@ func TestNativeRunner_TransientErrorRetriesAndSucceeds(t *testing.T) {
 	}
 	if strings.TrimSpace(out) != "recovered" {
 		t.Errorf("expected 'recovered' output, got %q", out)
+	}
+}
+
+func TestWithStdoutFilterFile_RetryPreservesAndMerges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh (run in WSL)")
+	}
+
+	tmpDir := t.TempDir()
+	counterFile := filepath.Join(tmpDir, "count.txt")
+	scriptPath := filepath.Join(tmpDir, "tool.sh")
+
+	// Attempt 1 writes URL-A and exits 1; Attempt 2 writes URL-A (dup) + URL-B and exits 0.
+	script := `#!/bin/sh
+c=0
+if [ -f "` + counterFile + `" ]; then
+  c=$(cat "` + counterFile + `")
+fi
+c=$((c + 1))
+echo "$c" > "` + counterFile + `"
+if [ "$c" -eq 1 ]; then
+  echo "https://a.example.com/one"
+  exit 1
+fi
+echo "https://a.example.com/one"
+echo "https://b.example.com/two"
+exit 0
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatalf("failed to write test script: %v", err)
+	}
+
+	outFile := filepath.Join(tmpDir, "filtered.txt")
+	nr := &runner.NativeRunner{MaxRetries: 1, RetryDelay: time.Millisecond}
+	_, err := nr.Run(context.Background(), scriptPath, nil, runner.WithStdoutFilterFile(outFile, nil))
+	if err != nil {
+		t.Fatalf("expected retry attempt 2 to succeed, got err: %v", err)
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("failed to read filtered file: %v", err)
+	}
+	lines := strings.Fields(strings.TrimSpace(string(raw)))
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 merged unique lines, got %d (%v)", len(lines), lines)
+	}
+	if lines[0] != "https://a.example.com/one" || lines[1] != "https://b.example.com/two" {
+		t.Errorf("unexpected merged lines: %v", lines)
+	}
+
+	matches, _ := filepath.Glob(outFile + ".retry.*")
+	if len(matches) != 0 {
+		t.Errorf("expected retry temp files to be cleaned up, found: %v", matches)
+	}
+}
+
+func TestWithStdoutFilterFile_RetryFailurePreservesAttempt1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh (run in WSL)")
+	}
+
+	tmpDir := t.TempDir()
+	counterFile := filepath.Join(tmpDir, "count.txt")
+	scriptPath := filepath.Join(tmpDir, "fail_tool.sh")
+
+	// Attempt 1 writes URL-1 and exits 1; Attempt 2 writes nothing and exits 1.
+	script := `#!/bin/sh
+c=0
+if [ -f "` + counterFile + `" ]; then
+  c=$(cat "` + counterFile + `")
+fi
+c=$((c + 1))
+echo "$c" > "` + counterFile + `"
+if [ "$c" -eq 1 ]; then
+  echo "https://keep.example.com/asset"
+fi
+exit 1
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatalf("failed to write test script: %v", err)
+	}
+
+	outFile := filepath.Join(tmpDir, "filtered.txt")
+	nr := &runner.NativeRunner{MaxRetries: 1, RetryDelay: time.Millisecond}
+	_, err := nr.Run(context.Background(), scriptPath, nil, runner.WithStdoutFilterFile(outFile, nil))
+	if err == nil {
+		t.Fatal("expected failing command to return error")
+	}
+
+	raw, readErr := os.ReadFile(outFile)
+	if readErr != nil {
+		t.Fatalf("failed to read filtered file: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(raw)); got != "https://keep.example.com/asset" {
+		t.Errorf("expected attempt 1 line to remain intact after failing retry, got %q", got)
 	}
 }

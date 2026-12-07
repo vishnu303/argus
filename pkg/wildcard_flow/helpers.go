@@ -319,10 +319,12 @@ func hostURLKey(u *url.URL) string {
 }
 
 // collectLiveHostTargetsFromHttpx reads a JSONL httpx output file and writes
-// unique in-scope host URLs to outputFile. Redirect destinations outside the
-// scope are dropped, and a host seen under both http:// and https:// is kept
-// once (https preferred). Explicit host:port variants (naabu discoveries)
-// stay separate targets. Returns the number written.
+// unique in-scope host URLs to outputFile. When httpx follows a cross-host
+// redirect, both the final landing target and the original in-scope input
+// origin are retained so redirecting hosts are not lost before fuzzing/scanning.
+// Redirect destinations outside scope are dropped, and a host seen under both
+// http:// and https:// is kept once (https preferred). Explicit host:port
+// variants stay separate targets. Returns the number written.
 func collectLiveHostTargetsFromHttpx(c *Ctx, inputFile, outputFile string) int {
 	file, err := os.Open(inputFile)
 	if err != nil {
@@ -330,69 +332,122 @@ func collectLiveHostTargetsFromHttpx(c *Ctx, inputFile, outputFile string) int {
 	}
 	defer file.Close()
 
-	type httpxTarget struct {
-		URL string `json:"url"`
-	}
-
-	// Dedup key -> chosen URL, preserving first-seen order; https wins over
-	// http for the same host key.
 	best := make(map[string]string)
 	var order []string
-	seenURLs := make(map[string]bool)
-
-	scanner := utils.NewLargeScanner(file)
-	// Keep 4 MB buffer for httpx JSONL lines that embed extensive tech/header data.
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	addTarget := func(u *url.URL, raw string) {
+		if u == nil || u.Hostname() == "" || !c.urlInScope(u) {
+			return
 		}
-		var result httpxTarget
-		if err := json.Unmarshal([]byte(line), &result); err != nil {
-			continue
-		}
-		if result.URL == "" || seenURLs[result.URL] {
-			continue
-		}
-		seenURLs[result.URL] = true
-
-		// httpx with -follow-redirects records the final redirect target in
-		// "url", which can sit outside the scan scope — never emit those.
-		u, err := url.Parse(result.URL)
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		if !c.urlInScope(u) {
-			continue
-		}
-
 		key := hostURLKey(u)
-
 		existing, ok := best[key]
 		if !ok {
-			best[key] = result.URL
+			best[key] = raw
 			order = append(order, key)
-			continue
+			return
 		}
-		if strings.HasPrefix(existing, "http://") && strings.HasPrefix(result.URL, "https://") {
-			best[key] = result.URL
+		if strings.HasPrefix(existing, "http://") && strings.HasPrefix(raw, "https://") {
+			best[key] = raw
 		}
+	}
+
+	scanner := utils.NewLargeScanner(file)
+	seenRaw := make(map[string]bool)
+	for scanner.Scan() {
+		recordHttpxTargetLine(scanner.Text(), seenRaw, addTarget)
 	}
 	if err := scanner.Err(); err != nil {
 		logger.Warning("httpx JSONL scanner error (some lines may have been skipped): %v", err)
 	}
 
+	return writeLiveTargetsAndOrigins(c, outputFile, order, best)
+}
+
+func recordHttpxTargetLine(line string, seenRaw map[string]bool, addTarget func(*url.URL, string)) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
+	}
+	var result struct {
+		URL   string `json:"url"`
+		Input string `json:"input"`
+	}
+	if json.Unmarshal([]byte(line), &result) != nil || result.URL == "" || seenRaw[result.URL] {
+		return
+	}
+	seenRaw[result.URL] = true
+	u, err := url.Parse(result.URL)
+	if err != nil {
+		return
+	}
+	addTarget(u, result.URL)
+	if inURL := deriveInputOriginURL(result.Input, u); inURL != nil {
+		addTarget(inURL, inURL.String())
+	}
+}
+
+func writeLiveTargetsAndOrigins(c *Ctx, outputFile string, order []string, best map[string]string) int {
 	f, err := os.Create(outputFile)
 	if err != nil {
 		return 0
 	}
 	defer f.Close()
 
+	origins := make([]string, 0, len(order))
+	seenOrigin := make(map[string]bool, len(order))
 	for _, key := range order {
-		fmt.Fprintln(f, best[key])
+		targetURL := best[key]
+		fmt.Fprintln(f, targetURL)
+		if u, pErr := url.Parse(targetURL); pErr == nil {
+			origin := canonicalOriginURL(u)
+			if origin != "" && !seenOrigin[origin] {
+				seenOrigin[origin] = true
+				origins = append(origins, origin)
+			}
+		}
+	}
+	if c != nil && outputFile == c.F.HttpxLiveHosts && c.F.HttpxLiveOrigins != "" && len(origins) > 0 {
+		_ = utils.WriteLines(c.F.HttpxLiveOrigins, origins)
 	}
 	return len(order)
+}
+
+func deriveInputOriginURL(rawInput string, landed *url.URL) *url.URL {
+	rawInput = strings.TrimSpace(rawInput)
+	if rawInput == "" || landed == nil {
+		return nil
+	}
+	candidate := rawInput
+	if !strings.Contains(candidate, "://") {
+		scheme := landed.Scheme
+		if strings.HasSuffix(candidate, ":80") {
+			scheme = "http"
+		} else if scheme == "" {
+			scheme = "https"
+		}
+		candidate = scheme + "://" + candidate
+	}
+	inURL, err := url.Parse(candidate)
+	if err != nil || inURL.Hostname() == "" {
+		return nil
+	}
+	if hostURLKey(inURL) == hostURLKey(landed) {
+		return nil
+	}
+	inURL.Path = ""
+	inURL.RawQuery = ""
+	inURL.Fragment = ""
+	return inURL
+}
+
+func canonicalOriginURL(u *url.URL) string {
+	if u == nil || u.Scheme == "" || u.Hostname() == "" {
+		return ""
+	}
+	hostPort := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && !isDefaultSchemePort(u.Scheme, port) {
+		hostPort = net.JoinHostPort(hostPort, port)
+	}
+	return strings.ToLower(u.Scheme) + "://" + hostPort
 }
 
 // dedupeHostURLsFile rewrites a host URL list file in place, keeping one URL
@@ -491,6 +546,97 @@ func extractUncoverHosts(uncoverJSON, outputFile string, targetDomain string, c 
 		count++
 	}
 	return count
+}
+
+// extractUncoverURLs writes valid in-scope explicit URLs surfaced by uncover JSONL to outputFile.
+func extractUncoverURLs(uncoverJSON, outputFile, targetDomain string, c *Ctx) int {
+	type uncoverLine struct {
+		URL  string `json:"url"`
+		IP   string `json:"ip"`
+		Port int    `json:"port"`
+	}
+	f, err := os.Open(uncoverJSON)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	seen := make(map[string]bool)
+	var urls []string
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec uncoverLine
+		if json.Unmarshal([]byte(line), &rec) != nil || !utils.IsValidHTTPURL(rec.URL) {
+			continue
+		}
+		if c != nil && (!c.ipAllowed(rec.IP) || !c.portAllowed(rec.Port)) {
+			continue
+		}
+		if parsed, err := url.Parse(rec.URL); err == nil && parsed.Hostname() != "" {
+			if (c != nil && c.urlInScope(parsed)) || (c == nil && (targetDomain == "" || strings.EqualFold(parsed.Hostname(), targetDomain) || strings.HasSuffix(strings.ToLower(parsed.Hostname()), "."+strings.ToLower(targetDomain)))) {
+				if !seen[rec.URL] {
+					seen[rec.URL] = true
+					urls = append(urls, rec.URL)
+				}
+			}
+		}
+	}
+	if len(urls) > 0 {
+		_ = utils.WriteLines(outputFile, urls)
+	}
+	return len(urls)
+}
+
+// extractUncoverNaabuTargets returns valid in-scope IPs (for Naabu input) and explicit
+// host:port strings discovered by Uncover (to enrich NaabuOut).
+func extractUncoverNaabuTargets(uncoverJSON string, c *Ctx) ([]string, []string) {
+	if !utils.FileExists(uncoverJSON) {
+		return nil, nil
+	}
+	type uncoverRec struct {
+		Host string `json:"host"`
+		IP   string `json:"ip"`
+		Port int    `json:"port"`
+	}
+	f, err := os.Open(uncoverJSON)
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
+
+	var ips, hostPorts []string
+	seenIP := make(map[string]bool)
+	seenHP := make(map[string]bool)
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		var rec uncoverRec
+		if json.Unmarshal([]byte(strings.TrimSpace(sc.Text())), &rec) != nil {
+			continue
+		}
+		ip := strings.TrimSpace(rec.IP)
+		if net.ParseIP(ip) != nil && (c == nil || c.ipAllowed(ip)) && !seenIP[ip] {
+			seenIP[ip] = true
+			ips = append(ips, ip)
+		}
+		if rec.Port >= 1 && rec.Port <= 65535 && (c == nil || (c.portAllowed(rec.Port) && c.ipAllowed(ip))) {
+			target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
+			if target == "" {
+				target = ip
+			}
+			if target != "" && (c == nil || c.hostInScope(target)) {
+				hp := net.JoinHostPort(target, strconv.Itoa(rec.Port))
+				if !seenHP[hp] {
+					seenHP[hp] = true
+					hostPorts = append(hostPorts, hp)
+				}
+			}
+		}
+	}
+	return ips, hostPorts
 }
 
 func (c *Ctx) filterURLTextFileToScope(src string) (string, func(), error) {
