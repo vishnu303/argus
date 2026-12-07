@@ -1,7 +1,10 @@
 package tools
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"os"
 	"strconv"
 	"strings"
 
@@ -40,7 +43,8 @@ func (t *ToolBox) RunHttpx(ctx context.Context, domainsFile string, outputFile s
 		"-ports", t.httpxPorts(),
 		"-threads", strconv.Itoa(t.httpxThreads()),
 		"-timeout", strconv.Itoa(t.httpxTimeout()),
-		"-tech-detect", "-title", "-status-code", "-content-length", "-web-server", "-json",
+		"-tech-detect", "-title", "-status-code", "-content-length", "-web-server",
+		"-efqdn", "-include-chain", "-irh", "-json",
 		"-o", outputFile,
 	}
 	if t.Config != nil && t.Config.Httpx.FollowRedirects {
@@ -64,7 +68,22 @@ func (t *ToolBox) RunHttpx(ctx context.Context, domainsFile string, outputFile s
 // RunNaabuList port-scans all hosts from a file (the correct way for recon).
 
 func (t *ToolBox) RunGoSpider(ctx context.Context, inputFile string, outputFile string) error {
-	args := []string{"-S", inputFile, "-q", "-c", "10", "-d", "3", "-t", "10", "--include-subs"} // -t = per-request timeout (seconds)
+	conc := 10
+	if rps := t.globalRPS(); rps > 0 && rps < conc {
+		conc = rps
+	}
+	args := []string{
+		"-S", inputFile,
+		"-q",
+		"-t", "5",
+		"-c", strconv.Itoa(conc),
+		"-d", "3",
+		"-m", "15", // per-request timeout in seconds (-t is site threads)
+		"--sitemap", "-a", "-r", "--subs", "--include-subs",
+	}
+	if rps := t.globalRPS(); rps == 1 {
+		args = append(args, "-k", "1")
+	}
 	args = t.appendGoSpiderUA(args)
 	args = t.appendCommon(args, appendOptions{
 		customHFlag: "-H",
@@ -86,15 +105,21 @@ func (t *ToolBox) RunGoSpider(ctx context.Context, inputFile string, outputFile 
 }
 
 func (t *ToolBox) RunKatana(ctx context.Context, inputFile string, outputFile string) error {
+	rawJSONL := outputFile + ".jsonl"
 	args := []string{
 		"-list", inputFile,
-		"-o", outputFile,
+		"-o", rawJSONL,
 		"-jc",
-		"-d", "3",
+		"-d", "4",
 		"-aff",
+		"-fx",
+		"-xhr",
+		"-pc",
+		"-fsu",
 		"-kf", "all",
 		"-c", "10",
 		"-timeout", "15", // seconds per request; extra headroom for proxy pools
+		"-jsonl",
 	}
 	args = t.appendCommon(args, appendOptions{
 		uaHeader:    true,
@@ -107,7 +132,71 @@ func (t *ToolBox) RunKatana(ctx context.Context, inputFile string, outputFile st
 		args = append(args, "-rate-limit", strconv.Itoa(rps))
 	}
 	_, err := t.Runner.Run(ctx, ToolKatana, args, runner.WithTimeout(t.katanaMaxTimeout()))
+	// Always salvage any partial JSONL endpoints into plain URLs in outputFile so
+	// downstream consumers keep reading clean URL lines while rawJSONL retains form/XHR details.
+	if extractErr := extractKatanaURLsFile(rawJSONL, outputFile); extractErr != nil && err == nil {
+		return extractErr
+	}
 	return err
+}
+
+func extractKatanaURLsFile(rawJSONL, plainOut string) error {
+	info, err := os.Stat(rawJSONL)
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	in, err := os.Open(rawJSONL)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	seen := make(map[string]struct{})
+	var urls []string
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var u string
+		if strings.HasPrefix(line, "{") {
+			var rec struct {
+				URL     string `json:"url"`
+				Request struct {
+					Endpoint string `json:"endpoint"`
+					URL      string `json:"url"`
+				} `json:"request"`
+			}
+			if json.Unmarshal([]byte(line), &rec) == nil {
+				u = rec.Request.Endpoint
+				if u == "" {
+					u = rec.Request.URL
+				}
+				if u == "" {
+					u = rec.URL
+				}
+			}
+		} else if utils.IsValidHTTPURL(line) {
+			u = line
+		}
+		u = strings.TrimSpace(u)
+		if u == "" || !utils.IsValidHTTPURL(u) {
+			continue
+		}
+		if _, ok := seen[u]; !ok {
+			seen[u] = struct{}{}
+			urls = append(urls, u)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	return utils.WriteLines(plainOut, urls)
 }
 
 // RunWaybackurls fetches historical URLs from Wayback Machine

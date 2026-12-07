@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/vishnu303/argus/pkg/progress"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 // distroFamily identifies the Linux distribution family for package management.
@@ -304,4 +305,63 @@ func appendLinesToFile(filePath string, lines []string, comment string) (bool, e
 	}
 
 	return true, nil
+}
+
+// warnShadowedBinaries warns when an earlier directory in InitialPATH contains an executable
+// that shadows an Argus-managed binary in $GOPATH/bin or ~/.local/bin.
+func warnShadowedBinaries(ctx *SetupContext) {
+	if ctx == nil || ctx.InitialPATH == "" {
+		return
+	}
+	candidates := managedBinaryPaths()
+	if len(candidates) == 0 {
+		return
+	}
+	pathDirs := filepath.SplitList(ctx.InitialPATH)
+	for name, managedPath := range candidates {
+		if _, sErr := os.Stat(managedPath); sErr != nil {
+			continue
+		}
+		if alt := findShadowingBinary(name, managedPath, pathDirs); alt != "" {
+			msg := fmt.Sprintf("Warning: %s resolves to %s before %s — update PATH order to use newly updated binary", name, alt, managedPath)
+			progress.ItemInfo(msg)
+			logSetupEvent(ctx, "path-shadow", msg, nil)
+		}
+	}
+}
+
+func managedBinaryPaths() map[string]string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	goBinDir := filepath.Join(home, "go", "bin")
+	if gp, gpErr := resolveGOPATH(); gpErr == nil && gp != "" {
+		goBinDir = filepath.Join(gp, "bin")
+	}
+	localBinDir := filepath.Join(home, ".local", "bin")
+
+	candidates := make(map[string]string)
+	for _, t := range tools.GoInstallableTools() {
+		candidates[t.Name] = filepath.Join(goBinDir, t.Name)
+	}
+	candidates["massdns"] = filepath.Join(goBinDir, "massdns")
+	candidates["x8"] = filepath.Join(localBinDir, "x8")
+	candidates["sublist3r"] = filepath.Join(localBinDir, "sublist3r")
+	candidates["cloud_enum"] = filepath.Join(localBinDir, "cloud_enum")
+	return candidates
+}
+
+func findShadowingBinary(name, managedPath string, pathDirs []string) string {
+	managedClean := filepath.Clean(filepath.Dir(managedPath))
+	for _, dir := range pathDirs {
+		if filepath.Clean(dir) == managedClean {
+			return ""
+		}
+		alt := filepath.Join(dir, name)
+		if info, err := os.Stat(alt); err == nil && !info.IsDir() {
+			return alt
+		}
+	}
+	return ""
 }

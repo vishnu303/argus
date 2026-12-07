@@ -147,6 +147,57 @@ func UpdateSubdomainsLiveBulk(scanID int64, domains []string) error {
 	return nil
 }
 
+// UpdateSubdomainsLiveWithIPsBulk marks domains live and sets ip_address when non-empty.
+func UpdateSubdomainsLiveWithIPsBulk(scanID int64, domainIPs map[string]string) error {
+	return updateSubdomainIPs(scanID, domainIPs, true)
+}
+
+// UpdateSubdomainsIPBulk stores resolved IP addresses on existing subdomains without changing is_live.
+func UpdateSubdomainsIPBulk(scanID int64, domainIPs map[string]string) error {
+	return updateSubdomainIPs(scanID, domainIPs, false)
+}
+
+func updateSubdomainIPs(scanID int64, domainIPs map[string]string, markLive bool) error {
+	if DB == nil {
+		return ErrDBNotInitialized
+	}
+	if len(domainIPs) == 0 {
+		return nil
+	}
+	tx, err := DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := `UPDATE subdomains SET ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END WHERE scan_id = ? AND domain = ?`
+	if markLive {
+		query = `UPDATE subdomains SET is_live = TRUE, ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END WHERE scan_id = ? AND domain = ?`
+	}
+	stmt, err := tx.Prepare(query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for domain, ip := range domainIPs {
+		domain = strings.ToLower(strings.TrimSpace(domain))
+		ip = strings.TrimSpace(ip)
+		if domain == "" {
+			continue
+		}
+		if _, err := stmt.Exec(ip, ip, scanID, domain); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	bumpDataVersion()
+	return nil
+}
+
 func GetSubdomains(scanID int64) ([]Subdomain, error) {
 	if DB == nil {
 		return nil, ErrDBNotInitialized

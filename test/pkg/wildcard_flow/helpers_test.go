@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -456,5 +457,45 @@ func TestExtractSubdomainsFromJS_CaseInsensitiveAndAllowedPorts(t *testing.T) {
 	outBytes, _ := os.ReadFile(outFile)
 	if strings.Contains(string(outBytes), "http://") || !strings.Contains(string(outBytes), "https://") {
 		t.Errorf("unexpected AllowedPorts output: %q", string(outBytes))
+	}
+}
+
+func TestURLSignatureKey_PreservesDistinctParamNames(t *testing.T) {
+	sigQ1 := wildcard_flow.URLSignatureKey("https://app.example.com/search?q=one&sort=asc")
+	sigQ2 := wildcard_flow.URLSignatureKey("https://app.example.com/search?q=two&sort=desc")
+	sigFilter := wildcard_flow.URLSignatureKey("https://app.example.com/search?filter=admin")
+
+	if sigQ1 != sigQ2 {
+		t.Errorf("expected same signature for identical param names, got %q vs %q", sigQ1, sigQ2)
+	}
+	if sigQ1 == sigFilter {
+		t.Errorf("expected distinct signatures for different param names, both gave %q", sigQ1)
+	}
+	if wildcard_flow.PathKey("https://app.example.com/search?q=1") != wildcard_flow.PathKey("https://app.example.com/search?filter=2") {
+		t.Error("expected legacy PathKey to remain path-based")
+	}
+}
+
+func TestExtractUncoverTargets(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.UncoverURLsOut), 0755)
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain: "example.com",
+			Cfg:    config.DefaultConfig(),
+		},
+		F: files,
+	}
+
+	uncoverFile := filepath.Join(tmpDir, "uncover.json")
+	_ = os.WriteFile(uncoverFile, []byte(`{"host":"new.example.com","ip":"10.0.0.5","port":8443,"url":"https://new.example.com:8443/panel"}`+"\n"), 0644)
+
+	if nURLs := wildcard_flow.ExtractUncoverURLs(uncoverFile, files.UncoverURLsOut, "example.com", c); nURLs != 1 {
+		t.Errorf("expected 1 uncover URL extracted, got %d", nURLs)
+	}
+	ips, hostPorts := wildcard_flow.ExtractUncoverNaabuTargets(uncoverFile, c)
+	if !slices.Contains(ips, "10.0.0.5") || !slices.Contains(hostPorts, "new.example.com:8443") {
+		t.Errorf("unexpected uncover naabu targets: ips=%v hostPorts=%v", ips, hostPorts)
 	}
 }

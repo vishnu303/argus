@@ -44,10 +44,11 @@ var secListsSentinelFiles = []string{
 	filepath.Join("Discovery", "Web-Content", "burp-parameter-names.txt"),
 }
 
-// installSecListsSection installs SecLists wordlists into ~/.argus/seclists.
-// It skips installation if valid SecLists wordlists are already available (unless --update is set).
-// Installation streams the GitHub release archive into a staging directory first (low RAM,
-// no .git pack overhead) and falls back to a hardened shallow git clone on failure.
+const secListsRevFile = ".argus-seclists-rev"
+
+// installSecListsSection installs or updates SecLists wordlists in ~/.argus/seclists.
+// It skips installation if valid SecLists wordlists are already available (unless --update is set),
+// and in --update mode skips re-downloading 1GB+ if the upstream revision stamp already matches.
 func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) {
 	progress.Section("[6/6] Wordlists (SecLists)", "")
 
@@ -61,6 +62,13 @@ func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) 
 				return 0, 1, 0
 			}
 		}
+	}
+
+	if ctx.IsForceUpdate() && !ctx.IsForceReinstall() && isSecListsUpToDate(setupCtx(ctx), localPath) {
+		revLabel := strings.TrimPrefix(readSecListsRev(localPath), "git:")
+		revLabel = strings.TrimPrefix(revLabel, "etag:")
+		progress.ItemOK(fmt.Sprintf("SecLists (%s — up-to-date)", shortRev(revLabel)))
+		return 0, 1, 0
 	}
 
 	tracker := startSectionTracker(ctx, 1)
@@ -81,7 +89,7 @@ func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) 
 	}
 
 	// Remove any broken/partial local copy up front to reclaim disk space before downloading.
-	// When force-updating an intact local copy, keep it until the new staging dir is verified.
+	// When updating an intact local copy, keep it until the new staging dir is verified.
 	if !hasCompleteSecLists(localPath) {
 		_ = os.RemoveAll(localPath)
 	}
@@ -116,8 +124,14 @@ func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) 
 
 func acquireSecLists(ctx *SetupContext, stageDir string) error {
 	parentCtx := setupCtx(ctx)
-	archiveErr := installSecListsFromArchive(parentCtx, ctx, stageDir)
+	revStamp, archiveErr := installSecListsFromArchive(parentCtx, ctx, stageDir)
 	if archiveErr == nil {
+		if revStamp == "" {
+			if gitSHA := resolveRemoteGitHEAD(parentCtx, secListsRepoURL); gitSHA != "" {
+				revStamp = "git:" + gitSHA
+			}
+		}
+		writeSecListsRev(stageDir, revStamp)
 		return nil
 	}
 	if parentCtx.Err() != nil {
@@ -130,27 +144,87 @@ func acquireSecLists(ctx *SetupContext, stageDir string) error {
 
 	cloneErr := installSecListsGitClone(parentCtx, ctx, stageDir)
 	if cloneErr == nil {
+		if sha := readLocalGitHEAD(stageDir); sha != "" {
+			writeSecListsRev(stageDir, "git:"+sha)
+		}
 		return nil
 	}
 	return fmt.Errorf("archive failed (%w); git clone fallback failed (%v)", archiveErr, cloneErr)
 }
 
-func installSecListsFromArchive(parentCtx context.Context, ctx *SetupContext, stageDir string) error {
+func isSecListsUpToDate(ctx context.Context, localPath string) bool {
+	if !hasCompleteSecLists(localPath) {
+		return false
+	}
+	localRev := readSecListsRev(localPath)
+	if localRev == "" {
+		return false
+	}
+	if expectedSHA, ok := strings.CutPrefix(localRev, "git:"); ok && expectedSHA != "" {
+		return resolveRemoteGitHEAD(ctx, secListsRepoURL) == expectedSHA
+	}
+	if expectedTag, ok := strings.CutPrefix(localRev, "etag:"); ok && expectedTag != "" {
+		return fetchFirstArchiveETag(ctx) == expectedTag
+	}
+	return false
+}
+
+func fetchFirstArchiveETag(ctx context.Context) string {
+	if len(secListsArchiveURLs) == 0 {
+		return ""
+	}
+	headCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, secListsArchiveURLs[0], nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := setupHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return ""
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		return etag
+	}
+	return strings.TrimSpace(resp.Header.Get("Last-Modified"))
+}
+
+func readSecListsRev(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, secListsRevFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func writeSecListsRev(dir, rev string) {
+	rev = strings.TrimSpace(rev)
+	if rev == "" {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, secListsRevFile), []byte(rev+"\n"), 0644)
+}
+
+func installSecListsFromArchive(parentCtx context.Context, ctx *SetupContext, stageDir string) (string, error) {
 	var lastErr error
 	for _, archiveURL := range secListsArchiveURLs {
 		for attempt := 1; attempt <= secListsArchiveRetries; attempt++ {
 			if err := parentCtx.Err(); err != nil {
-				return err
+				return "", err
 			}
 			_ = os.RemoveAll(stageDir)
 			if err := os.MkdirAll(stageDir, 0755); err != nil {
-				return err
+				return "", err
 			}
 
-			err := downloadAndExtractSecListsArchive(parentCtx, archiveURL, stageDir)
+			revStamp, err := downloadAndExtractSecListsArchive(parentCtx, archiveURL, stageDir)
 			logSetupEvent(ctx, "seclists (archive)", "URL: "+archiveURL, err)
 			if err == nil {
-				return nil
+				return revStamp, nil
 			}
 			lastErr = err
 			_ = os.RemoveAll(stageDir)
@@ -159,44 +233,51 @@ func installSecListsFromArchive(parentCtx context.Context, ctx *SetupContext, st
 				break
 			}
 			if attempt < secListsArchiveRetries && !sleepWithContext(parentCtx, secListsRetryDelay) {
-				return parentCtx.Err()
+				return "", parentCtx.Err()
 			}
 		}
 	}
 	if lastErr == nil {
-		return fmt.Errorf("no SecLists archive URLs configured")
+		return "", fmt.Errorf("no SecLists archive URLs configured")
 	}
-	return lastErr
+	return "", lastErr
 }
 
-func downloadAndExtractSecListsArchive(parentCtx context.Context, archiveURL, destDir string) error {
+func downloadAndExtractSecListsArchive(parentCtx context.Context, archiveURL, destDir string) (string, error) {
 	resp, err := setupHTTPGetWithIdleTimeout(parentCtx, secListsTimeout, secListsIdleTimeout, archiveURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("%w: %s", errArchiveNotFound, resp.Status)
+		return "", fmt.Errorf("%w: %s", errArchiveNotFound, resp.Status)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status code: %s", resp.Status)
+		return "", fmt.Errorf("bad status code: %s", resp.Status)
 	}
 
 	gr, err := gzip.NewReader(resp.Body)
 	if err != nil {
-		return fmt.Errorf("gzip reader failed: %w", err)
+		return "", fmt.Errorf("gzip reader failed: %w", err)
 	}
 	defer gr.Close()
 
 	if err := extractTarStripTopDir(parentCtx, gr, destDir); err != nil {
-		return fmt.Errorf("tar extraction failed: %w", err)
+		return "", fmt.Errorf("tar extraction failed: %w", err)
 	}
 
 	if !hasCompleteSecLists(destDir) {
-		return fmt.Errorf("extracted archive missing required SecLists wordlists")
+		return "", fmt.Errorf("extracted archive missing required SecLists wordlists")
 	}
-	return nil
+
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		return "etag:" + etag, nil
+	}
+	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+		return "etag:" + lm, nil
+	}
+	return "", nil
 }
 
 func installSecListsGitClone(parentCtx context.Context, ctx *SetupContext, stageDir string) error {
@@ -244,11 +325,21 @@ func installSecListsGitClone(parentCtx context.Context, ctx *SetupContext, stage
 }
 
 func swapSecListsDir(stageDir, localPath string) error {
-	if err := os.RemoveAll(localPath); err != nil {
-		return fmt.Errorf("failed to remove previous seclists directory: %w", err)
+	backupPath := ""
+	if _, statErr := os.Stat(localPath); statErr == nil {
+		backupPath = fmt.Sprintf("%s.old-%d", localPath, time.Now().UnixNano())
+		if err := os.Rename(localPath, backupPath); err != nil {
+			return fmt.Errorf("failed to stage previous seclists directory: %w", err)
+		}
 	}
 	if err := os.Rename(stageDir, localPath); err != nil {
+		if backupPath != "" {
+			_ = os.Rename(backupPath, localPath)
+		}
 		return fmt.Errorf("failed to finalize seclists directory: %w", err)
+	}
+	if backupPath != "" {
+		_ = os.RemoveAll(backupPath)
 	}
 	return nil
 }

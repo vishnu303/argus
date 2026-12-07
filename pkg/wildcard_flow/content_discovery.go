@@ -122,6 +122,9 @@ func stepURLDiscovery(c *Ctx) flowkit.StepResult {
 
 	waybackCount, _ := utils.CountFileLines(c.F.WaybackOut)
 	gauCount, _ := utils.CountFileLines(c.F.GauOut)
+	if !c.cancelled() {
+		harvestLateSubdomainsFromFiles(c, []string{c.F.WaybackOut, c.F.GauOut}, "archive")
+	}
 	resultMu.Lock()
 	urlOK := waybackOK || gauOK
 	resultMu.Unlock()
@@ -207,23 +210,9 @@ func stepWebCrawling(c *Ctx) flowkit.StepResult {
 		crawlSkipped = true
 	}
 
-	if c.ScanID > 0 {
-		if utils.FileExists(c.F.KatanaOut) {
-			count, _ := ingestScopedURLsFile(c, c.F.KatanaOut, "katana")
-			label := ""
-			if crawlSkipped {
-				label = " (partial)"
-			}
-			logger.Result(count, "URLs crawled by Katana%s", label)
-		}
-		if utils.FileExists(c.F.GospiderOut) {
-			count, _ := ingestScopedURLsFile(c, c.F.GospiderOut, "gospider")
-			label := ""
-			if crawlSkipped {
-				label = " (partial)"
-			}
-			logger.Result(count, "URLs crawled by GoSpider%s", label)
-		}
+	ingestCrawledOutputs(c, crawlSkipped)
+	if !c.cancelled() {
+		harvestLateSubdomainsFromFiles(c, []string{c.F.KatanaOut, c.F.GospiderOut}, "crawler")
 	}
 
 	// Mark step based on outcome: complete if at least one crawler succeeded
@@ -239,6 +228,30 @@ func stepWebCrawling(c *Ctx) flowkit.StepResult {
 		c.markStepFailedSafe("web_crawling", fmt.Errorf("both Katana and GoSpider failed"))
 	}
 	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+func ingestCrawledOutputs(c *Ctx, crawlSkipped bool) {
+	if c == nil || c.ScanID <= 0 {
+		return
+	}
+	label := ""
+	if crawlSkipped {
+		label = " (partial)"
+	}
+	if utils.FileExists(c.F.KatanaOut) {
+		count, _ := ingestScopedURLsFile(c, c.F.KatanaOut, "katana")
+		logger.Result(count, "URLs crawled by Katana%s", label)
+	}
+	katanaJSONL := c.F.KatanaOut + ".jsonl"
+	if utils.FileExists(katanaJSONL) {
+		if epCount, _ := ingest.ParseKatanaJSONLFile(c.ScanID, katanaJSONL); epCount > 0 {
+			logger.Info("Extracted %d form/XHR endpoints from Katana JSONL", epCount)
+		}
+	}
+	if utils.FileExists(c.F.GospiderOut) {
+		count, _ := ingestScopedURLsFile(c, c.F.GospiderOut, "gospider")
+		logger.Result(count, "URLs crawled by GoSpider%s", label)
+	}
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -309,6 +322,7 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 	}
 
 	if utils.FileExists(c.F.X8Out) {
+		runX8BodyDiscoveryPass(c, paramWordlist)
 		count := convertX8ToURLs(c.F.X8Out, c.F.X8URLsOut)
 		var stored int
 		if c.ScanID > 0 {
@@ -321,6 +335,21 @@ func stepParamDiscovery(c *Ctx) flowkit.StepResult {
 		logger.Result(count, "hidden parameters discovered%s", label)
 		if stored > 0 {
 			logger.Info("Stored x8 param counts for %d URLs%s", stored, label)
+		}
+	} else {
+		runX8BodyDiscoveryPass(c, paramWordlist)
+		if utils.FileExists(c.F.X8Out) {
+			count := convertX8ToURLs(c.F.X8Out, c.F.X8URLsOut)
+			var stored int
+			if c.ScanID > 0 {
+				stored = storeX8ParamCounts(c.ScanID, c.F.X8Out)
+			}
+			if count > 0 {
+				logger.Result(count, "hidden body parameters discovered")
+			}
+			if stored > 0 {
+				logger.Info("Stored x8 param counts for %d URLs", stored)
+			}
 		}
 	}
 
@@ -357,18 +386,19 @@ func ingestScopedURLsFile(c *Ctx, filePath, source string) (int, error) {
 // paramDiscoveryCap slots, and falls back to the unverified top cap if live
 // probing is unavailable or returns no live URLs.
 func collectLiveX8Targets(c *Ctx) []string {
-	candidates := collectX8TargetsWithLimit(c, paramDiscoveryCap*4)
+	targetCap := x8TargetCap(c)
+	candidates := collectX8TargetsWithLimit(c, targetCap*4)
 	if len(candidates) == 0 || c == nil || c.Tb == nil || c.F.X8PrecheckOut == "" || c.cancelled() {
-		if len(candidates) > paramDiscoveryCap {
-			return candidates[:paramDiscoveryCap]
+		if len(candidates) > targetCap {
+			return candidates[:targetCap]
 		}
 		return candidates
 	}
 
 	precheckIn := c.F.X8Input + ".precheck.tmp"
 	if err := writeX8Input(precheckIn, candidates); err != nil {
-		if len(candidates) > paramDiscoveryCap {
-			return candidates[:paramDiscoveryCap]
+		if len(candidates) > targetCap {
+			return candidates[:targetCap]
 		}
 		return candidates
 	}
@@ -388,7 +418,7 @@ func collectLiveX8Targets(c *Ctx) []string {
 					live = append(live, u)
 				}
 			}
-			live = rankAndCapX8Targets(live, paramDiscoveryCap)
+			live = rankAndCapX8Targets(live, targetCap)
 			if len(live) > 0 {
 				logger.Info("Selected %d confirmed-live endpoints for x8 parameter discovery", len(live))
 				return live
@@ -396,10 +426,20 @@ func collectLiveX8Targets(c *Ctx) []string {
 		}
 	}
 
-	if len(candidates) > paramDiscoveryCap {
-		return candidates[:paramDiscoveryCap]
+	if len(candidates) > targetCap {
+		return candidates[:targetCap]
 	}
 	return candidates
+}
+
+func x8TargetCap(c *Ctx) int {
+	if c != nil && c.Tb != nil {
+		return c.Tb.X8MaxTargets()
+	}
+	if c != nil && c.Cfg != nil && c.Cfg.Tools.X8.MaxTargets > 0 {
+		return c.Cfg.Tools.X8.MaxTargets
+	}
+	return paramDiscoveryCap
 }
 
 // collectX8Targets merges ffuf discoveries and high-signal crawler
@@ -503,8 +543,30 @@ func collectHighSignalEndpoints(c *Ctx, files []string) []string {
 
 	// Interesting API and functional paths
 	keywords := []string{
-		"/api/", "/v1/", "/v2/", "/v3/", "/rest/", "/graphql/", "/json",
-		"/login", "/register", "/auth", "/search", "/query", "/download", "/upload", "/file", "/admin", "/panel", "/debug", "/config",
+		"/api/", "/api", "/v1/", "/v2/", "/v3/", "/v4/", "/rest/", "/graphql", "/json",
+		"/login", "/register", "/auth", "/oauth", "/sso", "/saml", "/token",
+		"/search", "/query", "/download", "/upload", "/file", "/admin", "/panel",
+		"/debug", "/config", "/webhook", "/callback", "/export", "/import",
+		"/report", "/invoice", "/user", "/account", "/profile", "/settings",
+		"/dashboard", "/internal", "/reset", "/forgot", "/verify", "/redirect",
+		"/proxy", "/fetch", "/preview", "/render",
+	}
+
+	// Include Katana form & XHR routes directly when available.
+	if c != nil && c.F.KatanaOut != "" {
+		if katanaJSONL := c.F.KatanaOut + ".jsonl"; utils.FileExists(katanaJSONL) {
+			if items, kErr := ingest.ParseKatanaJSONL(katanaJSONL, c.Domain); kErr == nil {
+				for _, it := range items {
+					if u, pErr := url.Parse(it.Endpoint.URL); pErr == nil && c.urlInScope(u) {
+						dedupKey := u.Scheme + "://" + u.Host + u.Path
+						if !seen[dedupKey] {
+							seen[dedupKey] = true
+							endpoints = append(endpoints, it.Endpoint.URL)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	liveHosts := loadLiveHostSet(c)
@@ -663,6 +725,10 @@ func stepURLConsolidation(c *Ctx) flowkit.StepResult {
 	// This is intentionally after the skip/fallback block so both paths populate the DB.
 	persistLiveURLs(c, urlCheckSkipped, usedFallback)
 
+	// Retain parameterized open-redirect targets discovered pre-redirect so
+	// downstream DAST does not lose redirect inputs after landing-page resolution.
+	collectPreRedirectOpenRedirectCandidates(c)
+
 	// ROI metadata enrichment (capped at per-host 5 and total metadataHostCap=250)
 	enrichROIMetadata(c)
 
@@ -718,6 +784,9 @@ func liveCheckConsolidatedURLs(c *Ctx) (urlCheckSkipped, usedFallback bool) {
 
 // extractLiveURLsFromHttpxJSON streams httpx JSONL records, filters URLs by
 // HTTP(S) scheme and scan scope, and writes deduplicated plain URLs to outPath.
+// Non-404/410 live responses are ordered before parameterized 404s, while plain
+// unparameterized 404/410 ghosts are dropped when live URLs exist so downstream
+// DAST/Dalfox/ROI budgets focus on real application endpoints.
 func extractLiveURLsFromHttpxJSON(c *Ctx, jsonPath, outPath string) (int, error) {
 	inFile, err := os.Open(jsonPath)
 	if err != nil {
@@ -725,7 +794,9 @@ func extractLiveURLsFromHttpxJSON(c *Ctx, jsonPath, outPath string) (int, error)
 	}
 	defer inFile.Close()
 
-	var urls []string
+	var priorityURLs []string
+	var fallback404ParamURLs []string
+	var fallbackPlain404URLs []string
 	seen := make(map[string]bool)
 	scanner := utils.NewLargeScanner(inFile)
 	for scanner.Scan() {
@@ -749,10 +820,24 @@ func extractLiveURLsFromHttpxJSON(c *Ctx, jsonPath, outPath string) (int, error)
 			continue
 		}
 		seen[rawURL] = true
-		urls = append(urls, rawURL)
+		if res.StatusCode == 404 || res.StatusCode == 410 {
+			if parsed.RawQuery != "" {
+				fallback404ParamURLs = append(fallback404ParamURLs, rawURL)
+			} else {
+				fallbackPlain404URLs = append(fallbackPlain404URLs, rawURL)
+			}
+			continue
+		}
+		priorityURLs = append(priorityURLs, rawURL)
 	}
 	if err := scanner.Err(); err != nil {
 		logger.Warning("httpx JSONL scanner error in %s: %v", jsonPath, err)
+	}
+	urls := make([]string, 0, len(priorityURLs)+len(fallback404ParamURLs))
+	urls = append(urls, priorityURLs...)
+	urls = append(urls, fallback404ParamURLs...)
+	if len(urls) == 0 {
+		urls = fallbackPlain404URLs
 	}
 	if err := utils.WriteLines(outPath, urls); err != nil {
 		return 0, err
@@ -819,7 +904,7 @@ func enrichROIMetadata(c *Ctx) {
 	if len(metaTargets) > metadataHostCap {
 		metaTargets = metaTargets[:metadataHostCap]
 	}
-	if count, err := metadata.CollectURLMetadataScoped(c.GoCtx, c.ScanID, metaTargets, c.Proxy, c.hostInScope); err != nil {
+	if count, err := metadata.CollectURLMetadataWithOptions(c.GoCtx, c.ScanID, metaTargets, c.metadataCollectorOptions()); err != nil {
 		logger.Warning("URL metadata enrichment failed: %v", err)
 	} else if count > 0 {
 		logger.Result(count, "ROI candidate URLs enriched with metadata")
@@ -885,7 +970,11 @@ func stepDirFuzzing(c *Ctx) flowkit.StepResult {
 
 	var ffufSkipped bool
 	if err := runWithSkip(c, "ffuf", func(sCtx context.Context) error {
-		return fuzzAllHostsWithFfuf(c, sCtx, liveHosts, &allResults, &resultsMu)
+		if err := fuzzAllHostsWithFfuf(c, sCtx, liveHosts, &allResults, &resultsMu); err != nil {
+			return err
+		}
+		fuzzTopHostsExtensions(c, sCtx, liveHosts, ffufHostConcurrency(c, len(liveHosts)), &allResults, &resultsMu)
+		return nil
 	}); err != nil {
 		if err == ErrToolSkipped {
 			ffufSkipped = true
@@ -946,10 +1035,19 @@ func resolveFfufWordlist(c *Ctx) bool {
 // whichever hosts happen to sit first in the file (port variants of
 // low-signal hosts would otherwise consume cap slots).
 func ffufTargetHosts(c *Ctx) []string {
+	if c == nil {
+		return nil
+	}
 	liveHosts, _ := utils.ReadNonEmptyLines(c.F.HttpxLiveHosts)
 	liveHosts = rankLiveHosts(c.ScanID, liveHosts)
-	if len(liveHosts) > ffufHostCap {
-		liveHosts = liveHosts[:ffufHostCap]
+	capLimit := ffufHostCap
+	if c.Tb != nil {
+		capLimit = c.Tb.FfufMaxHosts()
+	} else if c.Cfg != nil && c.Cfg.Tools.Ffuf.MaxHosts > 0 {
+		capLimit = c.Cfg.Tools.Ffuf.MaxHosts
+	}
+	if capLimit > 0 && len(liveHosts) > capLimit {
+		liveHosts = liveHosts[:capLimit]
 	}
 	if len(liveHosts) == 0 && c.Domain != "" && c.hostInScope(c.Domain) {
 		// Fallback to root domain when it satisfies scope rules.
@@ -1014,8 +1112,9 @@ func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allR
 	workers := ffufHostConcurrency(c, len(liveHosts))
 	effectiveBudget := totalBudget * time.Duration(workers)
 	perHostBudget := effectiveBudget / time.Duration(len(liveHosts))
-	if perHostBudget < 2*time.Minute {
-		perHostBudget = 2 * time.Minute
+	const minFfufHostBudget = 30 * time.Second
+	if perHostBudget < minFfufHostBudget {
+		perHostBudget = minFfufHostBudget
 	}
 	if perHostBudget > totalBudget {
 		perHostBudget = totalBudget
@@ -1033,6 +1132,8 @@ func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allR
 	if workers > 1 {
 		logger.SubStep("Running ffuf across %d hosts (%d concurrent workers)...", len(liveHosts), workers)
 	}
+
+	baseDirsByHost := collectDiscoveredBaseDirs(c)
 
 	jobs := make(chan string, len(liveHosts))
 	for _, host := range liveHosts {
@@ -1052,6 +1153,7 @@ func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allR
 				hostCtx, hostCancel := context.WithTimeout(stepCtx, perHostBudget)
 				maxRate := ffufRateForHost(c, host, workers)
 				fuzzSingleHost(c, hostCtx, host, maxRate, allResults, resultsMu)
+				fuzzHostBaseDirs(c, hostCtx, host, baseDirsByHost[strings.ToLower(hostFromRawURL(host))], maxRate, allResults, resultsMu)
 				hostCancel()
 			}
 		}()
@@ -1060,25 +1162,29 @@ func fuzzAllHostsWithFfuf(c *Ctx, sCtx context.Context, liveHosts []string, allR
 	return stepCtx.Err()
 }
 
-// fuzzSingleHost fuzzes one host and appends decoded ffuf results.
+// fuzzSingleHost fuzzes one host root (/FUZZ) and retains partial JSON hits even on error/timeout.
 func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, maxRate int, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
+	fuzzURLWithFfuf(c, stepCtx, buildFfufRootURL(host), nil, maxRate, allResults, resultsMu)
+}
+
+func buildFfufRootURL(host string) string {
 	target := strings.TrimSpace(host)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		target = "https://" + target
 	}
-	targetURL := target
 	if parsed, err := url.Parse(target); err == nil && parsed.Scheme != "" && parsed.Host != "" {
-		// Strip redirect paths, queries, and fragments so /FUZZ probes the host root cleanly.
-		targetURL = parsed.Scheme + "://" + parsed.Host + "/FUZZ"
-	} else {
-		if !strings.HasSuffix(targetURL, "/") {
-			targetURL += "/"
-		}
-		targetURL += "FUZZ"
+		return parsed.Scheme + "://" + parsed.Host + "/FUZZ"
 	}
+	if !strings.HasSuffix(target, "/") {
+		target += "/"
+	}
+	return target + "FUZZ"
+}
 
-	// Unique per-host temp file: os.CreateTemp guarantees no collision
-	// with stale files from aborted runs.
+func fuzzURLWithFfuf(c *Ctx, stepCtx context.Context, targetURL string, extensions []string, maxRate int, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
+	if stepCtx.Err() != nil {
+		return
+	}
 	tmpFfuf, tmpErr := os.CreateTemp(filepath.Dir(c.F.FfufOut), "ffuf_tmp_*.json")
 	if tmpErr != nil {
 		logger.Warning("ffuf: cannot create temp output file: %v", tmpErr)
@@ -1086,16 +1192,34 @@ func fuzzSingleHost(c *Ctx, stepCtx context.Context, host string, maxRate int, a
 	}
 	tmpFfufOut := tmpFfuf.Name()
 	tmpFfuf.Close() // ffuf manages the file itself
+	defer os.Remove(tmpFfufOut)
 
-	logger.FileDebug("ffuf input: target=%s wordlist=%s rate=%d out=%s", targetURL, c.WordlistPath, maxRate, tmpFfufOut)
-	if err := c.Tb.RunFfufWithFUZZRate(stepCtx, targetURL, c.WordlistPath, tmpFfufOut, maxRate); err == nil && utils.FileExists(tmpFfufOut) {
+	maxTimeSec := 0
+	if dl, ok := stepCtx.Deadline(); ok {
+		if rem := int(time.Until(dl).Seconds()) - 2; rem > 5 {
+			maxTimeSec = rem
+		}
+	}
+
+	logger.FileDebug("ffuf input: target=%s wordlist=%s rate=%d maxtime=%ds exts=%v out=%s",
+		targetURL, c.WordlistPath, maxRate, maxTimeSec, extensions, tmpFfufOut)
+
+	var err error
+	if len(extensions) > 0 || maxTimeSec > 0 {
+		err = c.Tb.RunFfufJob(stepCtx, targetURL, c.WordlistPath, extensions, tmpFfufOut, maxRate, maxTimeSec)
+	} else {
+		err = c.Tb.RunFfufWithFUZZRate(stepCtx, targetURL, c.WordlistPath, tmpFfufOut, maxRate)
+	}
+
+	// Preserve any flushed partial results even when ffuf exits non-zero or times out.
+	if utils.FileExists(tmpFfufOut) {
 		appendFfufResults(tmpFfufOut, allResults, resultsMu)
-	} else if err != nil && stepCtx.Err() == nil {
+	}
+	if err != nil && stepCtx.Err() == nil {
 		logger.Warning("ffuf failed on host %s: %v", targetURL, err)
 	} else if err != nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
 		logger.FileDebug("ffuf per-host budget exhausted on %s", targetURL)
 	}
-	os.Remove(tmpFfufOut)
 }
 
 // appendFfufResults decodes ffuf's JSON output and appends the hits.
@@ -1163,32 +1287,56 @@ func extractPrimaryURL(raw string) string {
 	return fields[0]
 }
 
+var jsStopwordTokens = map[string]bool{
+	"jquery": true, "bootstrap": true, "react": true, "react-dom": true,
+	"vue": true, "angular": true, "moment": true, "lodash": true,
+	"underscore": true, "chart": true, "chartjs": true, "d3": true,
+	"analytics": true, "gtm": true, "google-analytics": true, "ads": true,
+	"tracking": true, "fontawesome": true, "recaptcha": true,
+	"polyfill": true, "vendor": true, "swagger-ui": true, "node_modules": true,
+}
+
 // isUsefulJSURL checks if a URL is a JavaScript file and filters out common
-// third-party libraries to maximize the value of the JS download limit.
+// third-party library bundles on path-segment/filename boundaries so first-party
+// names like "revenue.js" or "cloud3.js" are never falsely dropped.
 func isUsefulJSURL(raw string) bool {
 	if !isJavaScriptURL(raw) {
 		return false
 	}
 
-	lower := strings.ToLower(raw)
-
-	stopwords := []string{
-		"jquery", "bootstrap", "react", "react-dom", "vue", "angular",
-		"moment", "lodash", "underscore", "chart", "d3", "analytics",
-		"gtm.js", "google-analytics", "ads.js", "tracking", "fontawesome",
-		"recaptcha", "polyfill", "vendor.js", "node_modules", "swagger-ui",
+	uStr := extractPrimaryURL(raw)
+	if idx := strings.IndexAny(uStr, "?#"); idx >= 0 {
+		uStr = uStr[:idx]
+	}
+	lower := strings.ToLower(uStr)
+	if strings.Contains(lower, "/node_modules/") {
+		return false
+	}
+	if parsed, err := url.Parse(lower); err == nil {
+		lower = parsed.Path
 	}
 
-	for _, stopword := range stopwords {
-		if strings.Contains(lower, stopword) {
+	base := filepath.Base(lower)
+	for _, ext := range []string{".js.map", ".mjs", ".cjs", ".js"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+	for _, seg := range strings.Split(lower, "/") {
+		if jsStopwordTokens[seg] {
+			return false
+		}
+	}
+	for _, tok := range strings.FieldsFunc(base, func(r rune) bool {
+		return r == '.' || r == '-' || r == '_'
+	}) {
+		if jsStopwordTokens[tok] {
 			return false
 		}
 	}
 	return true
 }
 
-// isJavaScriptURL returns true when the URL path ends in .js, ignoring query
-// strings and fragments.
+// isJavaScriptURL returns true when the URL path ends in .js, .mjs, .cjs, or .js.map,
+// ignoring query strings and fragments.
 func isJavaScriptURL(raw string) bool {
 	raw = extractPrimaryURL(raw)
 	if raw == "" {
@@ -1197,7 +1345,11 @@ func isJavaScriptURL(raw string) bool {
 	if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
 		raw = raw[:idx]
 	}
-	return strings.HasSuffix(strings.ToLower(raw), ".js")
+	lower := strings.ToLower(raw)
+	return strings.HasSuffix(lower, ".js") ||
+		strings.HasSuffix(lower, ".mjs") ||
+		strings.HasSuffix(lower, ".cjs") ||
+		strings.HasSuffix(lower, ".js.map")
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1401,4 +1553,346 @@ func storeX8ParamCounts(scanID int64, x8JSON string) int {
 		}
 	}
 	return stored
+}
+
+func harvestLateSubdomainsFromFiles(c *Ctx, files []string, source string) {
+	if c == nil || c.Domain == "" || c.cancelled() {
+		return
+	}
+	seen := make(map[string]bool)
+	var discovered []string
+	for _, fPath := range files {
+		if !utils.FileExists(fPath) {
+			continue
+		}
+		f, err := os.Open(fPath)
+		if err != nil {
+			continue
+		}
+		sc := utils.NewLargeScanner(f)
+		for sc.Scan() {
+			raw := extractPrimaryURL(sc.Text())
+			if raw == "" {
+				continue
+			}
+			if parsed, pErr := url.Parse(raw); pErr == nil && parsed.Hostname() != "" {
+				h := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+				if h != "" && !seen[h] && utils.ValidateDomain(h) == nil && c.hostInScope(h) {
+					seen[h] = true
+					discovered = append(discovered, h)
+				}
+			}
+		}
+		_ = f.Close()
+	}
+	newSubs := filterNewConsolidatedSubs(c, discovered)
+	if len(newSubs) == 0 {
+		return
+	}
+	logger.Result(len(newSubs), "new in-scope subdomains harvested from %s URLs", source)
+	if c.ScanID > 0 {
+		_ = database.AddSubdomains(c.ScanID, newSubs, source)
+	}
+	if c.Tb == nil {
+		appendLinesToFile(c.F.ConsolidatedSubs, newSubs)
+		syncDBSubdomainsToConsolidated(c)
+		return
+	}
+	tmpPrefix := c.F.ConsolidatedSubs + "." + source
+	inPath := tmpPrefix + ".subs.tmp"
+	outPath := tmpPrefix + ".httpx.tmp"
+	livePath := tmpPrefix + ".live.tmp"
+	defer removeFileIfExists(inPath)
+	defer removeFileIfExists(outPath)
+	defer removeFileIfExists(livePath)
+	reprobeSubdomainsWithHttpx(c, newSubs, inPath, outPath, livePath, source)
+	syncDBSubdomainsToConsolidated(c)
+}
+
+func collectDiscoveredBaseDirs(c *Ctx) map[string][]string {
+	result := make(map[string][]string)
+	if c == nil {
+		return result
+	}
+	dirCap := 3
+	if c.Tb != nil {
+		dirCap = c.Tb.FfufBaseDirCap()
+	} else if c.Cfg != nil && c.Cfg.Tools.Ffuf.BaseDirCap > 0 {
+		dirCap = c.Cfg.Tools.Ffuf.BaseDirCap
+	}
+	if dirCap <= 0 {
+		return result
+	}
+	seenPerHost := make(map[string]map[string]bool)
+	sources := []string{c.F.KatanaOut, c.F.GospiderOut, c.F.WaybackOut, c.F.GauOut}
+	for _, src := range sources {
+		scanFileForBaseDirs(c, src, dirCap, seenPerHost, result)
+	}
+	return result
+}
+
+func scanFileForBaseDirs(c *Ctx, src string, dirCap int, seenPerHost map[string]map[string]bool, result map[string][]string) {
+	if !utils.FileExists(src) {
+		return
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	staticExts := getStaticExtensions()
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		raw := extractPrimaryURL(sc.Text())
+		if raw == "" {
+			continue
+		}
+		parsed, pErr := url.Parse(raw)
+		if pErr != nil || parsed.Hostname() == "" || !c.urlInScope(parsed) {
+			continue
+		}
+		hostLower := strings.ToLower(parsed.Hostname())
+		if len(result[hostLower]) >= dirCap {
+			continue
+		}
+		segs := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+		if len(segs) < 1 || segs[0] == "" {
+			continue
+		}
+		if idx := strings.LastIndex(segs[0], "."); idx >= 0 && staticExts[strings.ToLower(segs[0][idx:])] {
+			continue
+		}
+		dirPath := "/" + segs[0] + "/FUZZ"
+		if seenPerHost[hostLower] == nil {
+			seenPerHost[hostLower] = make(map[string]bool)
+		}
+		if !seenPerHost[hostLower][dirPath] {
+			seenPerHost[hostLower][dirPath] = true
+			result[hostLower] = append(result[hostLower], dirPath)
+		}
+	}
+}
+
+func fuzzHostBaseDirs(c *Ctx, stepCtx context.Context, host string, dirSuffixes []string, maxRate int, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
+	if len(dirSuffixes) == 0 || stepCtx.Err() != nil {
+		return
+	}
+	root := strings.TrimSuffix(buildFfufRootURL(host), "/FUZZ")
+	for _, suffix := range dirSuffixes {
+		if stepCtx.Err() != nil {
+			return
+		}
+		fuzzURLWithFfuf(c, stepCtx, root+suffix, nil, maxRate, allResults, resultsMu)
+	}
+}
+
+func fuzzTopHostsExtensions(c *Ctx, sCtx context.Context, liveHosts []string, workers int, allResults *[]localFfufResult, resultsMu *sync.Mutex) {
+	if c == nil || c.Tb == nil || len(liveHosts) == 0 || sCtx.Err() != nil {
+		return
+	}
+	exts := c.Tb.FfufExtensions()
+	if len(exts) == 0 {
+		return
+	}
+	topN := min(15, len(liveHosts))
+	extCtx, cancel := context.WithTimeout(sCtx, 15*time.Minute)
+	defer cancel()
+	perHost := 90 * time.Second
+	logger.SubStep("Running targeted extension fuzzing (%s) across top %d hosts...", strings.Join(exts, ","), topN)
+	for _, host := range liveHosts[:topN] {
+		if extCtx.Err() != nil {
+			return
+		}
+		hCtx, hCancel := context.WithTimeout(extCtx, perHost)
+		maxRate := ffufRateForHost(c, host, max(1, workers))
+		fuzzURLWithFfuf(c, hCtx, buildFfufRootURL(host), exts, maxRate, allResults, resultsMu)
+		hCancel()
+	}
+}
+
+func runX8BodyDiscoveryPass(c *Ctx, paramWordlist string) {
+	if c == nil || c.Tb == nil || !c.Tb.X8BodyDiscoveryEnabled() || c.cancelled() {
+		return
+	}
+	targets := collectX8BodyTargets(c, 30)
+	if len(targets) == 0 {
+		return
+	}
+	bodyIn := c.F.X8Input + ".body.tmp"
+	bodyOut := c.F.X8Out + ".body.tmp"
+	if err := writeX8Input(bodyIn, targets); err != nil {
+		return
+	}
+	defer removeFileIfExists(bodyIn)
+	defer removeFileIfExists(bodyOut)
+	writeEmptyFile(bodyOut)
+
+	logger.SubStep("Running x8 POST body parameter discovery on %d form/API endpoints...", len(targets))
+	_ = runWithSkip(c, "x8 (POST body)", func(sCtx context.Context) error {
+		return c.Tb.RunX8BodyWithWordlist(sCtx, bodyIn, bodyOut, paramWordlist, "urlencode")
+	})
+	if !utils.FileExists(bodyOut) {
+		return
+	}
+	mergeX8JSONFiles(c.F.X8Out, bodyOut)
+}
+
+func collectX8BodyTargets(c *Ctx, limit int) []string {
+	if c == nil || limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addTarget := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] || len(out) >= limit {
+			return
+		}
+		if parsed, err := url.Parse(u); err == nil && c.urlInScope(parsed) {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	appendKatanaBodyTargets(c, addTarget)
+	if len(out) < limit {
+		appendX8HeuristicBodyTargets(c, addTarget)
+	}
+	return out
+}
+
+func appendKatanaBodyTargets(c *Ctx, addTarget func(string)) {
+	katanaJSONL := c.F.KatanaOut + ".jsonl"
+	if !utils.FileExists(katanaJSONL) {
+		return
+	}
+	items, err := ingest.ParseKatanaJSONL(katanaJSONL, c.Domain)
+	if err != nil {
+		return
+	}
+	for _, it := range items {
+		if it.HasBody || strings.EqualFold(it.Endpoint.Source, "katana-form") {
+			addTarget(it.Endpoint.URL)
+		}
+	}
+}
+
+func appendX8HeuristicBodyTargets(c *Ctx, addTarget func(string)) {
+	if !utils.FileExists(c.F.X8Input) {
+		return
+	}
+	lines, err := utils.ReadNonEmptyLines(c.F.X8Input)
+	if err != nil {
+		return
+	}
+	for _, l := range lines {
+		if isLikelyBodyURL(l) {
+			addTarget(l)
+		}
+	}
+}
+
+func isLikelyBodyURL(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, marker := range []string{"/api", "login", "auth", "graphql", "submit", "create", "update"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeX8JSONFiles(primaryPath, bodyPath string) {
+	bodyData, err := os.ReadFile(bodyPath)
+	if err != nil || len(bodyData) == 0 {
+		return
+	}
+	bodyResults := parseX8Results(bodyData)
+	if len(bodyResults) == 0 {
+		return
+	}
+	var combined []x8Result
+	if primaryData, pErr := os.ReadFile(primaryPath); pErr == nil && len(primaryData) > 0 {
+		combined = append(combined, parseX8Results(primaryData)...)
+	}
+	combined = dedupeX8Results(append(combined, bodyResults...))
+	if encoded, mErr := json.Marshal(combined); mErr == nil {
+		_ = os.WriteFile(primaryPath, encoded, 0644)
+	}
+}
+
+var redirectParamNames = map[string]bool{
+	"next": true, "url": true, "redirect": true, "redirect_uri": true,
+	"redirect_url": true, "return": true, "return_to": true, "returnto": true,
+	"dest": true, "destination": true, "continue": true, "target": true,
+	"out": true, "view": true, "callback": true, "goto": true, "to": true,
+	"forward": true, "r": true, "u": true,
+}
+
+func collectPreRedirectOpenRedirectCandidates(c *Ctx) {
+	if c == nil || c.F.OpenRedirectCandidates == "" {
+		return
+	}
+	seen := make(map[string]bool)
+	var cands []string
+	checkURL := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			return
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.RawQuery == "" || !c.urlInScope(parsed) {
+			return
+		}
+		for k := range parsed.Query() {
+			if redirectParamNames[strings.ToLower(strings.TrimSpace(k))] {
+				seen[raw] = true
+				cands = append(cands, raw)
+				return
+			}
+		}
+	}
+
+	scanRawURLsForRedirects(c.F.AllURLsRaw, checkURL)
+	scanHttpxChainsForRedirects(c.F.AllURLsLiveJSON, checkURL)
+	if len(cands) > 0 {
+		writeStringLinesFile(c.F.OpenRedirectCandidates, cands)
+	}
+}
+
+func scanRawURLsForRedirects(path string, checkURL func(string)) {
+	if !utils.FileExists(path) {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		checkURL(extractPrimaryURL(sc.Text()))
+	}
+}
+
+func scanHttpxChainsForRedirects(path string, checkURL func(string)) {
+	if !utils.FileExists(path) {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		var res ingest.HttpxResult
+		if json.Unmarshal(sc.Bytes(), &res) != nil {
+			continue
+		}
+		checkURL(res.Input)
+		for _, ch := range res.Chain {
+			checkURL(ch.RequestURL)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package wildcard_flow_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,6 +181,46 @@ func TestMapFileLinesLowercaseDedupe(t *testing.T) {
 	for _, line := range lines {
 		if line != strings.ToLower(line) {
 			t.Errorf("expected lowercased line, got %q", line)
+		}
+	}
+}
+
+func TestCollectLiveHostTargetsFromHttpx_OriginsAndRedirectInputs(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	if err := os.MkdirAll(filepath.Dir(files.HttpxOut), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeJSONL(t, files.HttpxOut, []string{
+		`{"input":"sso.example.com","url":"https://login.example.com/auth/login?next=/home"}`,
+		`{"input":"api.example.com","url":"https://api.example.com/v1"}`,
+	})
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		F:         files,
+	}
+
+	count := wildcard_flow.CollectLiveHostTargetsFromHttpx(c, files.HttpxOut, files.HttpxLiveHosts)
+	if count != 3 {
+		t.Fatalf("expected 3 targets (redirected input sso + login + api), got %d", count)
+	}
+
+	liveTargets := readLines(t, files.HttpxLiveHosts)
+	if !slices.Contains(liveTargets, "https://sso.example.com") {
+		t.Errorf("expected redirecting input host https://sso.example.com in HttpxLiveHosts, got %v", liveTargets)
+	}
+
+	origins := readLines(t, files.HttpxLiveOrigins)
+	for _, o := range origins {
+		if strings.Contains(o, "/auth") || strings.Contains(o, "/v1") || strings.Contains(o, "?") {
+			t.Errorf("expected clean origin without path/query in HttpxLiveOrigins, got %q", o)
+		}
+	}
+	for _, want := range []string{"https://login.example.com", "https://sso.example.com", "https://api.example.com"} {
+		if !slices.Contains(origins, want) {
+			t.Errorf("missing expected clean origin %q in %v", want, origins)
 		}
 	}
 }

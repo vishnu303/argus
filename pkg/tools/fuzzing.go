@@ -53,16 +53,28 @@ func (t *ToolBox) RunFfufWithFUZZ(ctx context.Context, baseURL string, wordlist 
 // optional per-host rate ceiling (requests/sec) used by concurrent workers
 // and WAF-protected target throttling.
 func (t *ToolBox) RunFfufWithFUZZRate(ctx context.Context, baseURL string, wordlist string, outputFile string, maxRate int) error {
+	return t.RunFfufJob(ctx, baseURL, wordlist, nil, outputFile, maxRate, 0)
+}
+
+// RunFfufJob runs ffuf with optional extensions (-e) and graceful maxtime flush (-maxtime).
+func (t *ToolBox) RunFfufJob(ctx context.Context, baseURL string, wordlist string, extensions []string, outputFile string, maxRate int, maxTimeSec int) error {
 	if wordlist == "" {
 		return fmt.Errorf("ffuf requires a wordlist path")
 	}
 	// Ensure FUZZ is in URL
 	url := baseURL
 	if !strings.Contains(url, "FUZZ") {
-		url = baseURL + "/FUZZ"
+		url = strings.TrimRight(baseURL, "/") + "/FUZZ"
 	}
 	args := t.buildFfufArgsWithRate(url, wordlist, outputFile, maxRate)
-	_, err := t.Runner.Run(ctx, ToolFfuf, args)
+	if len(extensions) > 0 {
+		args = append(args, "-e", strings.Join(extensions, ","))
+	}
+	if maxTimeSec > 0 {
+		args = append(args, "-maxtime", strconv.Itoa(maxTimeSec))
+	}
+	// NoRetry: retries re-run the entire wordlist and overwrite partial -o JSON on error.
+	_, err := t.Runner.Run(ctx, ToolFfuf, args, runner.WithNoRetry())
 	return err
 }
 
@@ -72,7 +84,28 @@ func (t *ToolBox) RunFfufWithFUZZRate(ctx context.Context, baseURL string, wordl
 
 // RunX8WithWordlist discovers hidden HTTP parameters using x8 and the given wordlist.
 func (t *ToolBox) RunX8WithWordlist(ctx context.Context, inputFile string, outputFile string, wordlist string) error {
-	args := []string{"-u", inputFile, "-o", outputFile, "-O", "json"}
+	return t.runX8Mode(ctx, inputFile, outputFile, wordlist, "GET", "")
+}
+
+// RunX8BodyWithWordlist probes hidden POST body parameters (urlencoded or json) using x8.
+func (t *ToolBox) RunX8BodyWithWordlist(ctx context.Context, inputFile string, outputFile string, wordlist string, dataType string) error {
+	if dataType == "" {
+		dataType = "json"
+	}
+	return t.runX8Mode(ctx, inputFile, outputFile, wordlist, "POST", dataType)
+}
+
+func (t *ToolBox) runX8Mode(ctx context.Context, inputFile, outputFile, wordlist, method, dataType string) error {
+	args := []string{"-u", inputFile, "-o", outputFile, "-O", "json", "-L", "--mimic-browser", "--one-worker-per-host"}
+	if method != "" && !strings.EqualFold(method, "GET") {
+		args = append(args, "-X", method)
+	}
+	if dataType != "" {
+		args = append(args, "-t", dataType)
+		if dataType == "json" {
+			args = append(args, "-b", "{%s}")
+		}
+	}
 	if wordlist != "" {
 		if _, err := os.Stat(wordlist); err == nil {
 			args = append(args, "-w", wordlist)

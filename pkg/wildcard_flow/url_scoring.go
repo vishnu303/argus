@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/vishnu303/argus/pkg/database"
 	"github.com/vishnu303/argus/utils"
 )
 
@@ -222,6 +223,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 	// filter is disabled — the negation below reads: "if NOT skipping
 	// third-party → don't filter".
 	filterJunk := shouldFilterJunkDomains(c)
+	boostFn := buildDBURLBoostFn(c)
 
 	scanner := utils.NewLargeScanner(file)
 
@@ -236,7 +238,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 			if scopedURLCandidate(c, line, filterJunk) == "" {
 				continue
 			}
-			trackBoundedScopedURL(&pq, pathIndex, line, maxURLs)
+			trackBoundedScopedURL(&pq, pathIndex, line, maxURLs, boostFn)
 		}
 
 		if pq.Len() == 0 {
@@ -255,7 +257,7 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 		if scopedURLCandidate(c, line, filterJunk) == "" {
 			continue
 		}
-		trackUnboundedScopedURL(bestPerPath, line)
+		trackUnboundedScopedURL(bestPerPath, line, boostFn)
 	}
 
 	if len(bestPerPath) == 0 {
@@ -267,6 +269,58 @@ func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
 		results = append(results, item)
 	}
 	return writeScopedURLResults(outputFile, results)
+}
+
+func buildDBURLBoostFn(c *Ctx) func(string) int {
+	if c == nil || c.ScanID <= 0 {
+		return nil
+	}
+	hostBoost := make(map[string]int)
+	if metas, err := database.GetHostMetadata(c.ScanID); err == nil {
+		for _, m := range metas {
+			b := 0
+			if m.HasJSSecrets {
+				b += 10
+			}
+			if m.LoginSurface {
+				b += 5
+			}
+			if m.HasDangerousMethods {
+				b += 5
+			}
+			if b > 0 {
+				hostBoost[strings.ToLower(m.Host)] = b
+			}
+		}
+	}
+	urlBoost := make(map[string]int)
+	if urlMetas, err := database.GetURLMetadata(c.ScanID); err == nil {
+		for _, um := range urlMetas {
+			b := 0
+			if um.FormCount > 0 {
+				b += 6
+			}
+			if um.HasFileUpload {
+				b += 8
+			}
+			if um.ParamCount > 0 {
+				b += min(10, um.ParamCount*2)
+			}
+			if b > 0 {
+				urlBoost[strings.ToLower(um.URL)] = b
+			}
+		}
+	}
+	if len(hostBoost) == 0 && len(urlBoost) == 0 {
+		return nil
+	}
+	return func(raw string) int {
+		b := urlBoost[strings.ToLower(raw)]
+		if h := hostFromRawURL(raw); h != "" {
+			b += hostBoost[h]
+		}
+		return b
+	}
 }
 
 // shouldFilterJunkDomains reports whether 3rd-party junk domains should be
@@ -311,12 +365,37 @@ func scopedURLCandidate(c *Ctx, line string, filterJunk bool) string {
 	return host
 }
 
+// urlSignatureKey returns scheme+host+path PLUS sorted lowercase query parameter
+// names so distinct parameter sets on the same path (/search?q=1 vs /search?redirect=...)
+// stay distinct while differing values (?id=1 vs ?id=2) collapse together.
+func urlSignatureKey(rawURL string) string {
+	parsed, err := neturl.Parse(rawURL)
+	if err != nil || (parsed.Scheme == "" && parsed.Host == "") {
+		return rawURL
+	}
+	base := strings.ToLower(parsed.Scheme+"://"+parsed.Host) + parsed.Path
+	q := parsed.Query()
+	if len(q) == 0 {
+		return base
+	}
+	names := make([]string, 0, len(q))
+	for k := range q {
+		names = append(names, strings.ToLower(k))
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	return base + "?" + strings.Join(names, "&")
+}
+
 // trackBoundedScopedURL maintains a size-capped min-heap of the best URL per
-// path key.
-func trackBoundedScopedURL(pq *urlHeap, pathIndex map[string]*urlItem, line string, maxURLs int) {
+// path+parameter signature.
+func trackBoundedScopedURL(pq *urlHeap, pathIndex map[string]*urlItem, line string, maxURLs int, boostFn func(string) int) {
 	// Score this URL for ROI ordering
 	score := urlROIScore(line)
-	pk := pathKey(line)
+	if boostFn != nil {
+		score += boostFn(line)
+	}
+	pk := urlSignatureKey(line)
 
 	if existing, exists := pathIndex[pk]; exists {
 		if score > existing.score {
@@ -341,10 +420,13 @@ func trackBoundedScopedURL(pq *urlHeap, pathIndex map[string]*urlItem, line stri
 	}
 }
 
-// trackUnboundedScopedURL keeps the highest-scoring raw URL per path key.
-func trackUnboundedScopedURL(bestPerPath map[string]*urlItem, line string) {
+// trackUnboundedScopedURL keeps the highest-scoring raw URL per signature key.
+func trackUnboundedScopedURL(bestPerPath map[string]*urlItem, line string, boostFn func(string) int) {
 	score := urlROIScore(line)
-	pk := pathKey(line)
+	if boostFn != nil {
+		score += boostFn(line)
+	}
+	pk := urlSignatureKey(line)
 
 	if existing, ok := bestPerPath[pk]; ok {
 		if score > existing.score {
@@ -407,12 +489,16 @@ func urlROIScore(rawURL string) int {
 		}
 	}
 
-	// Interesting parameter names (+3 each). Presence matters even with an
-	// empty value (?debug=), so check Has instead of a non-empty value.
+	// Interesting parameter names (+3 each). Match case-insensitively because
+	// ASP.NET/Java endpoints frequently use CamelCase query params (?RedirectURL=).
 	if parsed != nil {
 		query := parsed.Query()
+		lowerKeys := make(map[string]bool, len(query))
+		for k := range query {
+			lowerKeys[strings.ToLower(k)] = true
+		}
 		for _, key := range getInterestingParameters() {
-			if query.Has(key) {
+			if lowerKeys[strings.ToLower(key)] {
 				score += 3
 			}
 		}

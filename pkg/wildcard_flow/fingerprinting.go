@@ -41,6 +41,11 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 	// when present, only probing any live hosts missing from HttpxOut.
 	if utils.FileExists(c.F.HttpxLiveHosts) {
 		runTechFingerprinting(c)
+		if c.ScanID > 0 && utils.FileExists(c.F.HttpxTechOut) {
+			if _, err := ingest.ParseHttpxOutput(c.ScanID, c.F.HttpxTechOut); err != nil {
+				logger.FileDebug("stepFingerprinting: ParseHttpxOutput failed: %v", err)
+			}
+		}
 	} else {
 		logger.ToolSkip("HTTPX Tech Detection", "no live hosts")
 	}

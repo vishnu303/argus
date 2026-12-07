@@ -116,12 +116,9 @@ const defaultRetryDelay = 3 * time.Second
 
 // ── Shared retry logic ──────────────────────────────────────────────────────
 
-// runOnceFunc executes a single attempt and returns (stdout, error).
-type runOnceFunc func(ctx context.Context) (string, error)
-
 // retryRun executes fn up to maxRetries+1 times, with delay between attempts.
 // It respects context cancellation and logs retries via logger.Warning.
-func retryRun(ctx context.Context, command string, maxRetries int, retryDelay time.Duration, fn runOnceFunc) (string, error) {
+func retryRun(ctx context.Context, command string, maxRetries int, retryDelay time.Duration, fn func(context.Context, int) (string, error)) (string, error) {
 	maxAttempts := maxRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -130,7 +127,7 @@ func retryRun(ctx context.Context, command string, maxRetries int, retryDelay ti
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		output, err := fn(ctx)
+		output, err := fn(ctx, attempt)
 		if err == nil {
 			return output, nil
 		}
@@ -189,9 +186,84 @@ func executeWithRetry(ctx context.Context, command string, maxRetries int, retry
 		actualMaxRetries = 0
 	}
 
-	return retryRun(runCtx, command, actualMaxRetries, retryDelay, func(rCtx context.Context) (string, error) {
+	return retryRun(runCtx, command, actualMaxRetries, retryDelay, func(rCtx context.Context, attempt int) (string, error) {
+		// On retries of a streaming tool (WithStdoutFilterFile), write to a sibling temp
+		// file and merge unique lines afterward so a failed retry cannot truncate valid
+		// lines streamed during an earlier attempt.
+		if attempt > 1 && options.StdoutFilterPath != "" {
+			tempPath := fmt.Sprintf("%s.retry.%d.tmp", options.StdoutFilterPath, attempt)
+			attemptOpts := *options
+			attemptOpts.StdoutFilterPath = tempPath
+			out, err := runOnceFn(rCtx, &attemptOpts)
+			reconcileRetryFilteredFile(options.StdoutFilterPath, tempPath)
+			return out, err
+		}
 		return runOnceFn(rCtx, options)
 	})
+}
+
+func reconcileRetryFilteredFile(primaryPath, retryPath string) {
+	defer func() { _ = os.Remove(retryPath) }()
+
+	retryInfo, err := os.Stat(retryPath)
+	if err != nil || retryInfo.Size() == 0 {
+		return
+	}
+
+	primaryInfo, err := os.Stat(primaryPath)
+	if err != nil || primaryInfo.Size() == 0 {
+		_ = os.Rename(retryPath, primaryPath)
+		return
+	}
+
+	seen := make(map[string]struct{})
+	var merged []string
+	appendUnique := func(path string) error {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return openErr
+		}
+		defer f.Close()
+
+		reader := bufio.NewReaderSize(f, 64*1024)
+		for {
+			lineBytes, readErr := readBoundedLine(reader)
+			if len(lineBytes) > 0 {
+				line := strings.TrimSpace(string(lineBytes))
+				if line != "" {
+					if _, exists := seen[line]; !exists {
+						seen[line] = struct{}{}
+						merged = append(merged, line)
+					}
+				}
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				return readErr
+			}
+		}
+		return nil
+	}
+
+	if err := appendUnique(primaryPath); err != nil {
+		return
+	}
+	if err := appendUnique(retryPath); err != nil {
+		return
+	}
+
+	outFile, err := os.Create(primaryPath)
+	if err != nil {
+		return
+	}
+	w := bufio.NewWriterSize(outFile, 32*1024)
+	for _, line := range merged {
+		_, _ = w.WriteString(line + "\n")
+	}
+	_ = w.Flush()
+	_ = outFile.Close()
 }
 
 // ── NativeRunner ────────────────────────────────────────────────────────────

@@ -152,7 +152,7 @@ func stepActiveEnum(c *Ctx) flowkit.StepResult {
 
 	var amassSkipped bool
 	if err := runWithSkip(c, "amass", func(sCtx context.Context) error {
-		return c.Tb.RunAmass(sCtx, c.Domain, c.F.AmassOut)
+		return c.Tb.RunAmassWithResolvers(sCtx, c.Domain, c.ResolversPath, c.F.AmassOut)
 	}); err != nil {
 		if err == ErrToolSkipped {
 			amassSkipped = true
@@ -246,18 +246,32 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 
 	writeEmptyFile(c.F.UncoverOut)
 	writeEmptyFile(c.F.UncoverHostsOut)
+	writeEmptyFile(c.F.UncoverURLsOut)
 	logger.ToolStart("Uncover")
 
 	var uncoverSkipped bool
-	if err := runWithSkip(c, "uncover", func(sCtx context.Context) error {
+	uncoverErr := runWithSkip(c, "uncover", func(sCtx context.Context) error {
 		return c.Tb.RunUncover(sCtx, c.Domain, c.F.UncoverOut)
-	}); err != nil {
-		if err == ErrToolSkipped {
+	})
+	if uncoverErr != nil {
+		if uncoverErr == ErrToolSkipped {
 			uncoverSkipped = true
 		} else {
-			c.markStepFailedSafe("search_engine_recon", err)
-			logger.ToolFail("Uncover", err.Error())
+			c.markStepFailedSafe("search_engine_recon", uncoverErr)
+			logger.ToolFail("Uncover", uncoverErr.Error())
 		}
+	} else if !c.cancelled() && c.Domain != "" {
+		// Also query TLS certificate subjects (`ssl:"domain"`) to surface IPs/hosts
+		// covered by target certs that passive hostname queries miss.
+		sslOut := c.F.UncoverOut + ".ssl.tmp"
+		_ = runWithSkip(c, "uncover (ssl certs)", func(sCtx context.Context) error {
+			return c.Tb.RunUncoverQuery(sCtx, fmt.Sprintf(`ssl:"%s"`, c.Domain), sslOut)
+		})
+		if utils.FileExists(sslOut) {
+			_ = utils.MergeAndDeduplicate([]string{c.F.UncoverOut, sslOut}, c.F.UncoverOut)
+			_ = utils.FilterFileLines(c.F.UncoverOut, func(l string) bool { return l != "" })
+		}
+		removeFileIfExists(sslOut)
 	}
 
 	if c.ScanID > 0 {
@@ -275,10 +289,11 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 		logger.Result(subs, "hosts via search engine dorking (%d open ports discovered)%s", ports, label)
 	}
 
-	// Extract hostnames into a plain-text file so DNS consolidation can merge them
+	// Extract hostnames and explicit URLs so DNS consolidation & URL consolidation can merge them.
 	if n := extractUncoverHosts(c.F.UncoverOut, c.F.UncoverHostsOut, c.Domain, c); n > 0 {
 		logger.ToolDone("Uncover")
 	}
+	extractUncoverURLs(c.F.UncoverOut, c.F.UncoverURLsOut, c.Domain, c)
 
 	c.markStepCompleteIfNoFailure("search_engine_recon")
 	return flowkit.StepResult{Cancelled: c.cancelled()}

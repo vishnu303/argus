@@ -18,6 +18,28 @@ var InstallSecListsSection = installSecListsSection
 var HasCompleteSecLists = hasCompleteSecLists
 var ExtractTarStripTopDir = extractTarStripTopDir
 var SetupHTTPGetWithIdleTimeout = setupHTTPGetWithIdleTimeout
+var InstallPythonToolsSection = installPythonToolsSection
+var PipInstallArgs = pipInstallArgs
+var InstallX8Section = installX8Section
+var NormalizeSemverCore = normalizeSemverCore
+var InstallMassDNSSection = installMassDNSSection
+var ReadLocalGitHEAD = readLocalGitHEAD
+var AtomicCopyExecutable = atomicCopyExecutable
+var WarnShadowedBinaries = warnShadowedBinaries
+var FetchLatestGoModuleVersions = fetchLatestGoModuleVersions
+var SecListsRevFileName = secListsRevFile
+
+// SetX8URLsForTest overrides GitHub release endpoints for x8 tests and returns a restore callback.
+func SetX8URLsForTest(apiURL, releaseBaseURL string) func() {
+	origAPI := x8LatestAPIURL
+	origBase := x8ReleaseBaseURL
+	x8LatestAPIURL = apiURL
+	x8ReleaseBaseURL = releaseBaseURL
+	return func() {
+		x8LatestAPIURL = origAPI
+		x8ReleaseBaseURL = origBase
+	}
+}
 
 // SetSecListsConfigForTest overrides SecLists download URLs, retry timings, and repo URL
 // for deterministic testing and returns a restore function.

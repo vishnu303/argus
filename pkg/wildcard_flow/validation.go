@@ -19,6 +19,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -79,6 +80,7 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 		}
 		return c.hostInScope(line)
 	})
+	seedApexDomainInConsolidated(c)
 
 	subCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
 	logger.Result(subCount, "unique subdomains consolidated")
@@ -132,6 +134,10 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 
 	if utils.FileExists(c.F.DnsxOut) {
 		c.purgeExcludedDNSxIPs()
+		processDnsxPostDiscovery(c)
+		if !c.cancelled() {
+			runDNSPermutations(c)
+		}
 		uniqueHosts, _ := utils.CountUniqueDNSxHosts(c.F.DnsxOut)
 		resolvedCount, _ := utils.CountFileLines(c.F.DnsxOut)
 		label := ""
@@ -164,46 +170,17 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	if c.DNSWordlistPath == "" {
-		if autoWl := config.ResolveSecListFile("Discovery/DNS/subdomains-top1million-5000.txt"); autoWl != "" {
-			c.DNSWordlistPath = autoWl
-			logger.Info("Auto-detected SecLists DNS wordlist for ShuffleDNS: %s", autoWl)
-		} else {
-			logger.Skip("Skipping DNS Brute-Force (no wordlist — run 'argus setup')")
-			logger.Info("Use --dns-wordlist or run 'argus setup' to install SecLists")
-			logger.FileDebug("shuffledns skipped: no --dns-wordlist provided and SecLists not found on device")
-			c.markStepCompleteIfNoFailure("dns_bruteforce")
-			return flowkit.StepResult{Cancelled: c.cancelled()}
-		}
+	if !validateDNSBruteforceInputs(c) {
+		c.markStepCompleteIfNoFailure("dns_bruteforce")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
 	writeEmptyFile(c.F.ShufflednsOut)
-
-	// Validate DNS wordlist exists (may be a default config path like seclists)
-	if !utils.FileExists(c.DNSWordlistPath) {
-		logger.Warning("DNS wordlist not found: %s", c.DNSWordlistPath)
-		logger.Info("Install seclists (apt install seclists / pacman -S seclists) or provide a valid --dns-wordlist path")
-		logger.FileDebug("shuffledns skipped: wordlist does not exist at %s", c.DNSWordlistPath)
-		c.markStepCompleteIfNoFailure("dns_bruteforce")
-		return flowkit.StepResult{Cancelled: c.cancelled()}
-	}
-
-	if c.ResolversPath != "" && !utils.FileExists(c.ResolversPath) {
-		// Resolvers file was explicitly provided but doesn't exist
-		logger.Warning("Resolvers file not found: %s", c.ResolversPath)
-		logger.Info("Provide a valid --resolvers file path")
-		logger.FileDebug("shuffledns skipped: resolvers file does not exist at %s", c.ResolversPath)
-		c.markStepCompleteIfNoFailure("dns_bruteforce")
-		return flowkit.StepResult{Cancelled: c.cancelled()}
-	}
-
 	logger.ToolStart("ShuffleDNS")
 	logger.FileDebug("shuffledns input: domain=%s wordlist=%s resolvers=%s out=%s",
 		c.Domain, c.DNSWordlistPath, c.ResolversPath, c.F.ShufflednsOut)
 
 	var shufflednsSkipped bool
-	var beforeMerge int
-	var newCount int
 	err := runWithSkip(c, "shuffledns", func(sCtx context.Context) error {
 		return c.Tb.RunShuffleDNS(sCtx, c.Domain, c.DNSWordlistPath, c.ResolversPath, c.F.ShufflednsOut)
 	})
@@ -216,35 +193,13 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 		}
 	}
 
+	if (err == nil || shufflednsSkipped) && !c.cancelled() {
+		runSubzoneBruteforce(c)
+	}
+
+	newCount := 0
 	if (err == nil || shufflednsSkipped) && utils.FileExists(c.F.ShufflednsOut) {
-		// Scope-filter the raw brute-force output (complete or partial on skip)
-		// before merge AND before DB ingest.
-		c.filterSubsToScope(c.F.ShufflednsOut)
-		beforeMerge, _ = utils.CountFileLines(c.F.ConsolidatedSubs)
-		// Merge brute-forced subs back into the consolidated list
-		if err := utils.MergeAndDeduplicate(
-			[]string{c.F.ConsolidatedSubs, c.F.ShufflednsOut},
-			c.F.ConsolidatedSubs,
-		); err != nil {
-			logger.Warning("Failed to merge brute-force results: %v", err)
-		}
-		// Filter out invalid domains and ensure they pass active scope rules
-		_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
-			line = strings.ToLower(strings.TrimSpace(line))
-			if utils.ValidateDomain(line) != nil {
-				return false
-			}
-			return c.hostInScope(line)
-		})
-		c.filterSubsToScope(c.F.ConsolidatedSubs)
-		afterMerge, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
-		newCount = afterMerge - beforeMerge
-		if newCount < 0 {
-			newCount = 0
-		}
-		if afterMerge > 0 {
-			logger.FileDebug("consolidated subs after shuffledns merge: %d", afterMerge)
-		}
+		newCount = mergeBruteforcedIntoConsolidated(c)
 	}
 
 	if c.ScanID > 0 && utils.FileExists(c.F.ShufflednsOut) {
@@ -259,6 +214,58 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 
 	c.markStepCompleteIfNoFailure("dns_bruteforce")
 	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+func validateDNSBruteforceInputs(c *Ctx) bool {
+	if c.DNSWordlistPath == "" {
+		if autoWl := config.ResolveSecListFile("Discovery/DNS/subdomains-top1million-5000.txt"); autoWl != "" {
+			c.DNSWordlistPath = autoWl
+			logger.Info("Auto-detected SecLists DNS wordlist for ShuffleDNS: %s", autoWl)
+		} else {
+			logger.Skip("Skipping DNS Brute-Force (no wordlist — run 'argus setup')")
+			logger.Info("Use --dns-wordlist or run 'argus setup' to install SecLists")
+			logger.FileDebug("shuffledns skipped: no --dns-wordlist provided and SecLists not found on device")
+			return false
+		}
+	}
+	if !utils.FileExists(c.DNSWordlistPath) {
+		logger.Warning("DNS wordlist not found: %s", c.DNSWordlistPath)
+		logger.Info("Install seclists (apt install seclists / pacman -S seclists) or provide a valid --dns-wordlist path")
+		logger.FileDebug("shuffledns skipped: wordlist does not exist at %s", c.DNSWordlistPath)
+		return false
+	}
+	if c.ResolversPath != "" && !utils.FileExists(c.ResolversPath) {
+		logger.Warning("Resolvers file not found: %s", c.ResolversPath)
+		logger.Info("Provide a valid --resolvers file path")
+		logger.FileDebug("shuffledns skipped: resolvers file does not exist at %s", c.ResolversPath)
+		return false
+	}
+	return true
+}
+
+func mergeBruteforcedIntoConsolidated(c *Ctx) int {
+	c.filterSubsToScope(c.F.ShufflednsOut)
+	beforeMerge, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
+	if err := utils.MergeAndDeduplicate(
+		[]string{c.F.ConsolidatedSubs, c.F.ShufflednsOut},
+		c.F.ConsolidatedSubs,
+	); err != nil {
+		logger.Warning("Failed to merge brute-force results: %v", err)
+	}
+	_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
+		line = strings.ToLower(strings.TrimSpace(line))
+		return utils.ValidateDomain(line) == nil && c.hostInScope(line)
+	})
+	c.filterSubsToScope(c.F.ConsolidatedSubs)
+	afterMerge, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
+	newCount := max(0, afterMerge-beforeMerge)
+	if afterMerge > 0 {
+		logger.FileDebug("consolidated subs after shuffledns merge: %d", afterMerge)
+	}
+	if !c.cancelled() {
+		resolveBruteforcedSubdomains(c)
+	}
+	return newCount
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -299,6 +306,7 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	if utils.FileExists(c.F.HttpxOut) {
 		collectLiveHostTargetsFromHttpx(c, c.F.HttpxOut, c.F.HttpxLiveHosts)
 		c.refreshPassiveWAFMap()
+		harvestHttpxFQDNsAndHeaders(c)
 	}
 
 	if c.ScanID > 0 && utils.FileExists(c.F.HttpxOut) {
@@ -357,13 +365,14 @@ func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 // subdomains discovered via certificate SANs.
 func runTLSAnalysisTool(c *Ctx) {
 	writeEmptyFile(c.F.TlsxOut)
+	tlsxTarget := prepareTlsxInput(c)
 	logger.ToolStart("tlsx")
-	inputCount, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
-	logger.FileDebug("tlsx input: %s (%d hosts) out=%s", c.F.ConsolidatedSubs, inputCount, c.F.TlsxOut)
+	inputCount, _ := utils.CountFileLines(tlsxTarget)
+	logger.FileDebug("tlsx input: %s (%d hosts) out=%s", tlsxTarget, inputCount, c.F.TlsxOut)
 
 	var tlsxSkipped bool
 	if err := runWithSkip(c, "tlsx", func(sCtx context.Context) error {
-		return c.Tb.RunTlsx(sCtx, c.F.ConsolidatedSubs, c.F.TlsxOut)
+		return c.Tb.RunTlsx(sCtx, tlsxTarget, c.F.TlsxOut)
 	}); err != nil {
 		if err == ErrToolSkipped {
 			tlsxSkipped = true
@@ -397,7 +406,7 @@ func runTLSAnalysisTool(c *Ctx) {
 	syncDBSubdomainsToConsolidated(c)
 }
 
-// extractNewTlsxSANs reads tlsx output and returns unique, in-scope SANs that
+// extractNewTlsxSANs reads tlsx output and returns unique, in-scope SANs (and Subject CNs) that
 // are not already part of ConsolidatedSubs.
 func extractNewTlsxSANs(c *Ctx) []string {
 	// 1. Read existing ConsolidatedSubs
@@ -413,25 +422,29 @@ func extractNewTlsxSANs(c *Ctx) []string {
 		fExisting.Close()
 	}
 
-	// 2. Read tlsx output and find unique new SANs
+	// 2. Read tlsx output and find unique new SANs / Subject CNs
 	var newSANs []string
 	if f, err := os.Open(c.F.TlsxOut); err == nil {
 		defer f.Close()
 		type tlsxJSON struct {
 			SANs      []string `json:"san"`
 			SubjectAN []string `json:"subject_an"`
+			SubjectCN string   `json:"subject_cn"`
 		}
 		scanner := utils.NewLargeScanner(f)
 		seen := make(map[string]bool)
 		for scanner.Scan() {
 			var res tlsxJSON
 			if err := json.Unmarshal(scanner.Bytes(), &res); err == nil {
-				sans := res.SANs
-				if len(sans) == 0 {
-					sans = res.SubjectAN
+				sans := make([]string, 0, len(res.SANs)+len(res.SubjectAN)+1)
+				sans = append(sans, res.SANs...)
+				sans = append(sans, res.SubjectAN...)
+				if res.SubjectCN != "" {
+					sans = append(sans, res.SubjectCN)
 				}
 				for _, san := range sans {
 					san = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(san, "*.")))
+					san = strings.TrimSuffix(san, ".")
 					if san == "" || seen[san] {
 						continue
 					}
@@ -469,6 +482,9 @@ func reprobeSubdomainsWithHttpx(c *Ctx, newSubs []string, inputPath, httpxOutPat
 	if err := utils.WriteLines(inputPath, newSubs); err != nil {
 		return
 	}
+
+	// Resolve new SAN/JS/header subdomains with dnsx first so Step 17/Step 8/DB get IPs & CNAMEs.
+	resolveSubdomainsSubsetToDnsx(c, inputPath, label)
 
 	reprobeSkipped := false
 	if err := runWithSkip(c, "httpx ("+label+" re-probe)", func(sCtx context.Context) error {
@@ -544,7 +560,7 @@ func enrichHostMetadata(c *Ctx) {
 	if len(hostTargets) > metadataHostCap {
 		hostTargets = hostTargets[:metadataHostCap]
 	}
-	if count, err := metadata.CollectHostMetadataScoped(c.GoCtx, c.ScanID, hostTargets, c.Proxy, c.hostInScope); err != nil {
+	if count, err := metadata.CollectHostMetadataWithOptions(c.GoCtx, c.ScanID, hostTargets, c.metadataCollectorOptions()); err != nil {
 		logger.Warning("Host metadata enrichment failed: %v", err)
 	} else if count > 0 {
 		logger.Result(count, "live hosts enriched with metadata")
@@ -624,6 +640,12 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 
 	if c.SkipNaabu {
 		logger.Skip("Skipping Naabu (--skip-naabu)")
+		mergeUncoverPortsIntoNaabu(c)
+		if c.ScanID > 0 && utils.FileExists(c.F.NaabuOut) {
+			if count, _ := ingest.ParseNaabuOutput(c.ScanID, c.F.NaabuOut); count > 0 {
+				logger.Result(count, "open ports from search-engine discoveries")
+			}
+		}
 		c.markStepCompleteIfNoFailure("port_scanning")
 	} else {
 		logger.ToolStart("Naabu")
@@ -643,6 +665,9 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 		}
 		if utils.FileExists(c.F.NaabuOut) {
 			expandNaabuIPsToHosts(c.F.NaabuOut, ipToHosts)
+		}
+		mergeUncoverPortsIntoNaabu(c)
+		if utils.FileExists(c.F.NaabuOut) {
 			c.filterNaabuFileInPlace(c.F.NaabuOut)
 		}
 		// Parse and log results regardless of skip/success — partial output may exist
@@ -753,21 +778,33 @@ func collectResolvedSubdomains(c *Ctx) ([]string, map[string][]string) {
 // to ConsolidatedSubs if DNS resolution yielded nothing.
 func prepareNaabuInput(c *Ctx) (string, map[string][]string, int) {
 	resolvedHosts, ipToHosts := collectResolvedSubdomains(c)
-	if len(resolvedHosts) == 0 || c.F.NaabuInput == "" {
+	uncoverIPs, _ := extractUncoverNaabuTargets(c.F.UncoverOut, c)
+	if (len(resolvedHosts) == 0 && len(uncoverIPs) == 0) || c.F.NaabuInput == "" {
 		cnt, _ := utils.CountFileLines(c.F.ConsolidatedSubs)
 		return c.F.ConsolidatedSubs, nil, cnt
 	}
 
 	mappedHosts := make(map[string]bool)
-	targets := make([]string, 0, len(ipToHosts)+len(resolvedHosts))
+	seenTarget := make(map[string]bool)
+	targets := make([]string, 0, len(ipToHosts)+len(resolvedHosts)+len(uncoverIPs))
 	for ip, hosts := range ipToHosts {
-		targets = append(targets, ip)
+		if !seenTarget[ip] {
+			seenTarget[ip] = true
+			targets = append(targets, ip)
+		}
 		for _, h := range hosts {
 			mappedHosts[h] = true
 		}
 	}
+	for _, ip := range uncoverIPs {
+		if !seenTarget[ip] {
+			seenTarget[ip] = true
+			targets = append(targets, ip)
+		}
+	}
 	for _, h := range resolvedHosts {
-		if !mappedHosts[h] {
+		if !mappedHosts[h] && !seenTarget[h] {
+			seenTarget[h] = true
 			targets = append(targets, h)
 		}
 	}
@@ -1014,4 +1051,611 @@ func (c *Ctx) purgeExcludedDNSxIPs() {
 		})
 		syncDBSubdomainsToConsolidated(c)
 	}
+}
+
+var dnsDomainTokenRegex = regexp.MustCompile(`(?i)\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\b`)
+
+func seedApexDomainInConsolidated(c *Ctx) {
+	if c == nil || c.Domain == "" || c.F.ConsolidatedSubs == "" {
+		return
+	}
+	apex := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
+	if utils.ValidateDomain(apex) != nil || !c.hostInScope(apex) {
+		return
+	}
+	lines, _ := utils.ReadNonEmptyLines(c.F.ConsolidatedSubs)
+	for _, l := range lines {
+		if strings.EqualFold(strings.TrimSpace(l), apex) {
+			return
+		}
+	}
+	appendLinesToFile(c.F.ConsolidatedSubs, []string{apex})
+}
+
+func processDnsxPostDiscovery(c *Ctx) {
+	if c == nil || !utils.FileExists(c.F.DnsxOut) {
+		return
+	}
+	domainIPs, discoveredSubs := extractDnsxIPsAndEmbeddedSubs(c, c.F.DnsxOut)
+	if c.ScanID > 0 && len(domainIPs) > 0 {
+		if err := database.UpdateSubdomainsIPBulk(c.ScanID, domainIPs); err != nil {
+			logger.FileDebug("UpdateSubdomainsIPBulk failed: %v", err)
+		}
+	}
+	if len(discoveredSubs) == 0 {
+		return
+	}
+	newSubs := filterNewConsolidatedSubs(c, discoveredSubs)
+	if len(newSubs) == 0 {
+		return
+	}
+	logger.Result(len(newSubs), "new subdomains extracted from DNS TXT/MX/NS/CNAME records")
+	appendLinesToFile(c.F.ConsolidatedSubs, newSubs)
+	if c.ScanID > 0 {
+		_ = database.AddSubdomains(c.ScanID, newSubs, "dns-records")
+	}
+	syncDBSubdomainsToConsolidated(c)
+}
+
+func extractDnsxIPsAndEmbeddedSubs(c *Ctx, dnsxPath string) (map[string]string, []string) {
+	domainIPs := make(map[string]string)
+	var extra []string
+	seenExtra := make(map[string]bool)
+
+	f, err := os.Open(dnsxPath)
+	if err != nil {
+		return domainIPs, nil
+	}
+	defer f.Close()
+
+	type dnsxFull struct {
+		Host  string   `json:"host"`
+		A     []string `json:"a"`
+		AAAA  []string `json:"aaaa"`
+		CNAME []string `json:"cname"`
+		MX    []string `json:"mx"`
+		NS    []string `json:"ns"`
+		TXT   []string `json:"txt"`
+	}
+	addCandidate := func(raw string) {
+		cand := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if cand == "" || seenExtra[cand] || utils.ValidateDomain(cand) != nil || !c.hostInScope(cand) {
+			return
+		}
+		seenExtra[cand] = true
+		extra = append(extra, cand)
+	}
+
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		var rec dnsxFull
+		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
+		if h != "" && c.hostInScope(h) {
+			if len(rec.A) > 0 && c.ipAllowed(rec.A[0]) {
+				domainIPs[h] = strings.TrimSpace(rec.A[0])
+			} else if len(rec.AAAA) > 0 && c.ipAllowed(rec.AAAA[0]) {
+				domainIPs[h] = strings.TrimSpace(rec.AAAA[0])
+			}
+		}
+		for _, v := range append(append(append([]string(nil), rec.CNAME...), rec.MX...), rec.NS...) {
+			addCandidate(v)
+		}
+		for _, txt := range rec.TXT {
+			for _, m := range dnsDomainTokenRegex.FindAllString(txt, -1) {
+				addCandidate(m)
+			}
+		}
+	}
+	return domainIPs, extra
+}
+
+var dnsPermModifiers = []string{
+	"dev", "stg", "staging", "stage", "qa", "test", "uat", "prod",
+	"internal", "admin", "api", "beta", "v1", "v2", "app", "portal",
+}
+
+func buildDNSPermutations(existing []string, domain string, limit int) []string {
+	if len(existing) == 0 || domain == "" || limit <= 0 {
+		return nil
+	}
+	known := make(map[string]bool, len(existing))
+	var seedHosts []string
+	for _, h := range existing {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		known[h] = true
+		if h != domain {
+			seedHosts = append(seedHosts, h)
+		}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	emit := func(cand string) bool {
+		if len(out) >= limit {
+			return false
+		}
+		if known[cand] || seen[cand] || utils.ValidateDomain(cand) != nil {
+			return true
+		}
+		seen[cand] = true
+		out = append(out, cand)
+		return true
+	}
+
+	for _, h := range seedHosts {
+		if !appendSubdomainPermutations(h, domain, emit) {
+			return out
+		}
+	}
+	return out
+}
+
+func appendSubdomainPermutations(h, domain string, emit func(string) bool) bool {
+	suffix := "." + domain
+	if !strings.HasSuffix(h, suffix) {
+		return true
+	}
+	sub := strings.TrimSuffix(h, suffix)
+	firstLabel, rest, hasDot := strings.Cut(sub, ".")
+	tail := domain
+	if hasDot {
+		tail = rest + "." + domain
+	}
+	for _, mod := range dnsPermModifiers {
+		if !emit(mod+"-"+firstLabel+"."+tail) || !emit(firstLabel+"-"+mod+"."+tail) || !emit(mod+"."+h) {
+			return false
+		}
+	}
+	// Numeric neighbor variations (e.g. app1 -> app2, app01 -> app02).
+	if idx := strings.IndexAny(firstLabel, "0123456789"); idx > 0 {
+		prefix := firstLabel[:idx]
+		for _, n := range []string{"0", "1", "2", "3", "01", "02"} {
+			if !emit(prefix + n + "." + tail) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func runDNSPermutations(c *Ctx) {
+	if c == nil || c.Tb == nil || c.Domain == "" || c.cancelled() {
+		return
+	}
+	resolved, _ := collectResolvedDNSxRecords(c)
+	if len(resolved) == 0 {
+		return
+	}
+	existing, _ := utils.ReadNonEmptyLines(c.F.ConsolidatedSubs)
+	const maxPermCandidates = 8000
+	cands := buildDNSPermutations(resolved, c.Domain, maxPermCandidates)
+	if len(cands) == 0 {
+		_ = existing
+		return
+	}
+	// Filter out already known consolidated entries too.
+	knownSet := make(map[string]bool, len(existing))
+	for _, e := range existing {
+		knownSet[strings.ToLower(strings.TrimSpace(e))] = true
+	}
+	var filtered []string
+	for _, cand := range cands {
+		if !knownSet[cand] && c.hostInScope(cand) {
+			filtered = append(filtered, cand)
+		}
+	}
+	if len(filtered) == 0 {
+		return
+	}
+
+	permIn := c.F.DnsxPermOut + ".in"
+	if err := utils.WriteLines(permIn, filtered); err != nil {
+		return
+	}
+	defer removeFileIfExists(permIn)
+	writeEmptyFile(c.F.DnsxPermOut)
+
+	logger.SubStep("Resolving %d targeted DNS permutations...", len(filtered))
+	_ = runWithSkip(c, "dnsx (permutations)", func(sCtx context.Context) error {
+		return c.Tb.RunDnsx(sCtx, permIn, c.F.DnsxPermOut, c.ResolversPath)
+	})
+	if utils.FileExists(c.F.DnsxPermOut) {
+		appendDnsxSubsetAndSync(c, c.F.DnsxPermOut, "dns-permutation")
+	}
+}
+
+func appendDnsxSubsetAndSync(c *Ctx, subsetDnsxPath, source string) {
+	if !utils.FileExists(subsetDnsxPath) {
+		return
+	}
+	// Filter IP exclusions cleanly against subset file before merging into DnsxOut.
+	origDnsx := c.F.DnsxOut
+	c.F.DnsxOut = subsetDnsxPath
+	c.purgeExcludedDNSxIPs()
+	c.F.DnsxOut = origDnsx
+
+	domainIPs, _ := extractDnsxIPsAndEmbeddedSubs(c, subsetDnsxPath)
+	if len(domainIPs) == 0 {
+		return
+	}
+	resolvedHosts := make([]string, 0, len(domainIPs))
+	for h := range domainIPs {
+		resolvedHosts = append(resolvedHosts, h)
+	}
+	newSubs := filterNewConsolidatedSubs(c, resolvedHosts)
+	if len(newSubs) > 0 {
+		logger.Result(len(newSubs), "new subdomains discovered via %s", source)
+		appendLinesToFile(c.F.ConsolidatedSubs, newSubs)
+		if c.ScanID > 0 {
+			_ = database.AddSubdomains(c.ScanID, newSubs, source)
+		}
+	}
+	if c.ScanID > 0 {
+		_ = database.UpdateSubdomainsIPBulk(c.ScanID, domainIPs)
+	}
+	appendFileLines(subsetDnsxPath, c.F.DnsxOut)
+	syncDBSubdomainsToConsolidated(c)
+}
+
+func runSubzoneBruteforce(c *Ctx) {
+	if c == nil || c.Tb == nil || c.DNSWordlistPath == "" || c.cancelled() {
+		return
+	}
+	lines, err := utils.ReadNonEmptyLines(c.F.ConsolidatedSubs)
+	if err != nil || len(lines) == 0 {
+		return
+	}
+	subzones := pickActiveSubzones(lines, c.Domain, 5)
+	if len(subzones) == 0 {
+		return
+	}
+	shortlist := createTopWordlistSlice(c.DNSWordlistPath, 1000)
+	if shortlist == "" {
+		return
+	}
+	defer removeFileIfExists(shortlist)
+
+	logger.SubStep("Running targeted multi-level brute-force across %d subzones...", len(subzones))
+	for _, sz := range subzones {
+		if c.cancelled() {
+			break
+		}
+		tmpOut := c.F.ShufflednsOut + "." + sz + ".tmp"
+		err := runWithSkip(c, "shuffledns ("+sz+")", func(sCtx context.Context) error {
+			return c.Tb.RunShuffleDNS(sCtx, sz, shortlist, c.ResolversPath, tmpOut)
+		})
+		if utils.FileExists(tmpOut) {
+			c.filterSubsToScope(tmpOut)
+			appendFileLines(tmpOut, c.F.ShufflednsOut)
+			removeFileIfExists(tmpOut)
+		}
+		if err == ErrToolSkipped {
+			break
+		}
+	}
+}
+
+func pickActiveSubzones(hosts []string, domain string, maxZones int) []string {
+	counts := make(map[string]int)
+	suffix := "." + strings.ToLower(strings.TrimSpace(domain))
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if !strings.HasSuffix(h, suffix) || h == domain || strings.HasPrefix(h, "www.") {
+			continue
+		}
+		rel := strings.TrimSuffix(h, suffix)
+		parts := strings.Split(rel, ".")
+		zone := ""
+		if len(parts) >= 2 {
+			zone = parts[len(parts)-1] + suffix
+		} else {
+			zone = h
+		}
+		counts[zone]++
+	}
+	type zc struct {
+		zone  string
+		count int
+	}
+	var ranked []zc
+	for z, cnt := range counts {
+		if cnt >= 2 {
+			ranked = append(ranked, zc{zone: z, count: cnt})
+		}
+	}
+	slices.SortFunc(ranked, func(a, b zc) int {
+		if a.count != b.count {
+			return cmp.Compare(b.count, a.count)
+		}
+		return cmp.Compare(a.zone, b.zone)
+	})
+	if len(ranked) > maxZones {
+		ranked = ranked[:maxZones]
+	}
+	out := make([]string, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.zone
+	}
+	return out
+}
+
+func createTopWordlistSlice(src string, maxWords int) string {
+	f, err := os.Open(src)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	tmp, err := os.CreateTemp("", "argus-subzone-wl-*.txt")
+	if err != nil {
+		return ""
+	}
+	name := tmp.Name()
+	sc := utils.NewLargeScanner(f)
+	count := 0
+	for sc.Scan() && count < maxWords {
+		line := strings.TrimSpace(sc.Text())
+		if line != "" && !strings.HasPrefix(line, "#") {
+			_, _ = tmp.WriteString(line + "\n")
+			count++
+		}
+	}
+	_ = tmp.Close()
+	if count == 0 {
+		_ = os.Remove(name)
+		return ""
+	}
+	return name
+}
+
+func resolveBruteforcedSubdomains(c *Ctx) {
+	if c == nil || c.Tb == nil || !utils.FileExists(c.F.ShufflednsOut) {
+		return
+	}
+	resolved, _ := collectResolvedDNSxRecords(c)
+	seen := make(map[string]bool, len(resolved))
+	for _, r := range resolved {
+		seen[r] = true
+	}
+	bruteLines, _ := utils.ReadNonEmptyLines(c.F.ShufflednsOut)
+	var needDnsx []string
+	for _, line := range bruteLines {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(line), "."))
+		if h != "" && !seen[h] && c.hostInScope(h) {
+			seen[h] = true
+			needDnsx = append(needDnsx, h)
+		}
+	}
+	if len(needDnsx) == 0 {
+		return
+	}
+	inPath := c.F.ShufflednsDnsxOut + ".in"
+	if err := utils.WriteLines(inPath, needDnsx); err != nil {
+		return
+	}
+	defer removeFileIfExists(inPath)
+	writeEmptyFile(c.F.ShufflednsDnsxOut)
+	logger.SubStep("Resolving %d newly brute-forced subdomains with dnsx (IPs/CNAMEs)...", len(needDnsx))
+	_ = runWithSkip(c, "dnsx (bruteforce)", func(sCtx context.Context) error {
+		return c.Tb.RunDnsx(sCtx, inPath, c.F.ShufflednsDnsxOut, c.ResolversPath)
+	})
+	if utils.FileExists(c.F.ShufflednsDnsxOut) {
+		appendDnsxSubsetAndSync(c, c.F.ShufflednsDnsxOut, "shuffledns")
+	}
+}
+
+func resolveSubdomainsSubsetToDnsx(c *Ctx, inputPath, label string) {
+	if c == nil || c.Tb == nil || !utils.FileExists(inputPath) {
+		return
+	}
+	tmpOut := inputPath + ".dnsx.json"
+	writeEmptyFile(tmpOut)
+	defer removeFileIfExists(tmpOut)
+	_ = runWithSkip(c, "dnsx ("+label+")", func(sCtx context.Context) error {
+		return c.Tb.RunDnsx(sCtx, inputPath, tmpOut, c.ResolversPath)
+	})
+	if utils.FileExists(tmpOut) {
+		appendDnsxSubsetAndSync(c, tmpOut, label)
+	}
+}
+
+func mergeUncoverPortsIntoNaabu(c *Ctx) {
+	if c == nil || !utils.FileExists(c.F.UncoverOut) {
+		return
+	}
+	_, hostPorts := extractUncoverNaabuTargets(c.F.UncoverOut, c)
+	if len(hostPorts) == 0 {
+		return
+	}
+	tmp := c.F.NaabuOut + ".uncover.tmp"
+	if err := utils.WriteLines(tmp, hostPorts); err != nil {
+		return
+	}
+	defer removeFileIfExists(tmp)
+	_ = utils.MergeAndDeduplicate([]string{c.F.NaabuOut, tmp}, c.F.NaabuOut)
+}
+
+func harvestHttpxFQDNsAndHeaders(c *Ctx) {
+	if c == nil || !utils.FileExists(c.F.HttpxOut) {
+		return
+	}
+	f, err := os.Open(c.F.HttpxOut)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	seen := make(map[string]bool)
+	var discovered, extraURLs []string
+	addHost := func(h string) {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(h, "*.")), "."))
+		if h != "" && !seen[h] && utils.ValidateDomain(h) == nil && c.hostInScope(h) {
+			seen[h] = true
+			discovered = append(discovered, h)
+		}
+	}
+	addURLStr := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if !utils.IsValidHTTPURL(raw) {
+			return
+		}
+		if parsed, err := neturl.Parse(raw); err == nil && parsed.Hostname() != "" && c.urlInScope(parsed) {
+			addHost(parsed.Hostname())
+			extraURLs = append(extraURLs, raw)
+		}
+	}
+
+	sc := utils.NewLargeScanner(f)
+	for sc.Scan() {
+		processHttpxHarvestLine(sc.Bytes(), addHost, addURLStr)
+	}
+
+	if len(extraURLs) > 0 && c.F.UncoverURLsOut != "" {
+		tmp := c.F.HttpxOut + ".urls.tmp"
+		if utils.WriteLines(tmp, extraURLs) == nil {
+			appendFileLines(tmp, c.F.UncoverURLsOut)
+			removeFileIfExists(tmp)
+		}
+	}
+
+	reprobeHarvestedHeaderSubs(c, discovered)
+}
+
+func processHttpxHarvestLine(line []byte, addHost, addURLStr func(string)) {
+	var rec struct {
+		EFQDN    []string                `json:"efqdn"`
+		Location string                  `json:"location"`
+		Header   map[string]any          `json:"header"`
+		Chain    []ingest.HttpxChainItem `json:"chain"`
+	}
+	if json.Unmarshal(line, &rec) != nil {
+		return
+	}
+	for _, fq := range rec.EFQDN {
+		addHost(fq)
+	}
+	addURLStr(rec.Location)
+	for _, ch := range rec.Chain {
+		addURLStr(ch.RequestURL)
+		addURLStr(ch.Location)
+	}
+	for k, val := range rec.Header {
+		switch strings.ToLower(k) {
+		case "location", "content-security-policy", "link", "access-control-allow-origin":
+			if s, ok := val.(string); ok {
+				for _, m := range dnsDomainTokenRegex.FindAllString(s, -1) {
+					addHost(m)
+				}
+			}
+		}
+	}
+}
+
+func reprobeHarvestedHeaderSubs(c *Ctx, discovered []string) {
+	newSubs := filterNewConsolidatedSubs(c, discovered)
+	if len(newSubs) == 0 {
+		return
+	}
+	logger.Result(len(newSubs), "new subdomains extracted from HTTP headers/FQDN links")
+	if c.ScanID > 0 {
+		_ = database.AddSubdomains(c.ScanID, newSubs, "httpx-header")
+	}
+	inPath := c.F.HttpxOut + ".efqdn.subs"
+	outPath := c.F.HttpxOut + ".efqdn.json"
+	livePath := c.F.HttpxOut + ".efqdn.live"
+	defer removeFileIfExists(inPath)
+	defer removeFileIfExists(outPath)
+	defer removeFileIfExists(livePath)
+	reprobeSubdomainsWithHttpx(c, newSubs, inPath, outPath, livePath, "HTTP-Header/FQDN")
+}
+
+func prepareTlsxInput(c *Ctx) string {
+	if c == nil || c.F.TlsxInput == "" {
+		if c != nil {
+			return c.F.ConsolidatedSubs
+		}
+		return ""
+	}
+	var sources []string
+	if utils.FileExists(c.F.ConsolidatedSubs) {
+		sources = append(sources, c.F.ConsolidatedSubs)
+	}
+	if tmpLive := writeTempTlsxLiveNames(c); tmpLive != "" {
+		defer removeFileIfExists(tmpLive)
+		sources = append(sources, tmpLive)
+	}
+	if tmpPorts := writeTempTlsxNaabuPorts(c); tmpPorts != "" {
+		defer removeFileIfExists(tmpPorts)
+		sources = append(sources, tmpPorts)
+	}
+	if len(sources) == 0 {
+		return c.F.ConsolidatedSubs
+	}
+	if utils.MergeAndDeduplicate(sources, c.F.TlsxInput) != nil {
+		return c.F.ConsolidatedSubs
+	}
+	return c.F.TlsxInput
+}
+
+func writeTempTlsxLiveNames(c *Ctx) string {
+	if !utils.FileExists(c.F.HttpxLiveHosts) {
+		return ""
+	}
+	hosts, err := utils.ReadNonEmptyLines(c.F.HttpxLiveHosts)
+	if err != nil {
+		return ""
+	}
+	var liveNames []string
+	for _, uStr := range hosts {
+		parsed, pErr := neturl.Parse(uStr)
+		if pErr != nil || parsed.Hostname() == "" {
+			continue
+		}
+		if port := parsed.Port(); port != "" {
+			liveNames = append(liveNames, net.JoinHostPort(parsed.Hostname(), port))
+		} else {
+			liveNames = append(liveNames, parsed.Hostname())
+		}
+	}
+	if len(liveNames) == 0 {
+		return ""
+	}
+	tmpLive := c.F.TlsxInput + ".live.tmp"
+	if utils.WriteLines(tmpLive, liveNames) != nil {
+		return ""
+	}
+	return tmpLive
+}
+
+var commonTLSPorts = map[string]bool{
+	"443": true, "8443": true, "4443": true, "9443": true,
+	"10443": true, "465": true, "993": true, "995": true, "636": true, "990": true,
+}
+
+func writeTempTlsxNaabuPorts(c *Ctx) string {
+	if !utils.FileExists(c.F.NaabuOut) {
+		return ""
+	}
+	lines, err := utils.ReadNonEmptyLines(c.F.NaabuOut)
+	if err != nil {
+		return ""
+	}
+	var portTargets []string
+	for _, l := range lines {
+		if _, port, sErr := net.SplitHostPort(l); sErr == nil && commonTLSPorts[port] {
+			portTargets = append(portTargets, l)
+		}
+	}
+	if len(portTargets) == 0 {
+		return ""
+	}
+	tmpPorts := c.F.TlsxInput + ".ports.tmp"
+	if utils.WriteLines(tmpPorts, portTargets) != nil {
+		return ""
+	}
+	return tmpPorts
 }

@@ -136,3 +136,58 @@ func TestRunCommandWithTimeout_KillsProcessGroup(t *testing.T) {
 		t.Errorf("RunCommandWithTimeout waited too long for child process group: %v", elapsed)
 	}
 }
+
+func TestValidateToolFilter_AndWantsAny(t *testing.T) {
+	if err := setup.ValidateToolFilter([]string{"nuclei,subfinder", "seclists", "templates"}); err != nil {
+		t.Fatalf("expected valid filter list, got error: %v", err)
+	}
+	if err := setup.ValidateToolFilter([]string{"nuclei", "definitely-unknown-tool"}); err == nil {
+		t.Fatal("expected ValidateToolFilter to reject unknown tool filter")
+	}
+
+	ctx := &setup.SetupContext{
+		Config: setup.RunConfig{
+			ForceUpdate: true,
+			Tools:       []string{"nuclei,seclists"},
+		},
+	}
+	if !ctx.WantsAny("nuclei", "go") {
+		t.Error("expected WantsAny to match nuclei")
+	}
+	if ctx.WantsAny("amass", "go") {
+		t.Error("did not expect WantsAny to match amass when filtered to nuclei,seclists")
+	}
+	if !ctx.IsForceUpdate() {
+		t.Error("expected IsForceUpdate to be true")
+	}
+}
+
+func TestFetchLatestGoModuleVersions_ParsesPartialErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stub requires POSIX sh")
+	}
+	binDir := t.TempDir()
+	fakeGo := filepath.Join(binDir, "go")
+	script := `#!/bin/sh
+cat << 'EOF'
+{"Path":"github.com/projectdiscovery/nuclei/v3","Version":"v3.11.1","Query":"latest"}
+{"Path":"github.com/nonexistent/mod","Version":"latest","Error":{"Err":"not found"}}
+EOF
+`
+	if err := os.WriteFile(fakeGo, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx := &setup.SetupContext{Context: context.Background()}
+	versions := setup.FetchLatestGoModuleVersions(ctx, []string{
+		"github.com/projectdiscovery/nuclei/v3@latest",
+		"github.com/nonexistent/mod@latest",
+	})
+	if versions["github.com/projectdiscovery/nuclei/v3"] != "v3.11.1" {
+		t.Errorf("expected nuclei version v3.11.1, got %v", versions)
+	}
+	if _, exists := versions["github.com/nonexistent/mod"]; exists {
+		t.Errorf("expected errored module omitted from versions map, got %v", versions)
+	}
+}

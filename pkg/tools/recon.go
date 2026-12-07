@@ -63,6 +63,7 @@ func (t *ToolBox) collectSubfinderAdditions() map[string]string {
 		{"securitytrails", t.APIKeys.SecurityTrails},
 		{"shodan", t.APIKeys.Shodan},
 		{"github", t.APIKeys.GitHub},
+		{"quake", t.APIKeys.Quake},
 	} {
 		if v := strings.TrimSpace(entry.val); v != "" {
 			additions[entry.key] = v
@@ -70,6 +71,11 @@ func (t *ToolBox) collectSubfinderAdditions() map[string]string {
 	}
 	if id, sec, ok := t.censysCredentials(); ok {
 		additions["censys"] = id + ":" + sec
+	}
+	if k := strings.TrimSpace(t.APIKeys.Fofa); k != "" {
+		if em := strings.TrimSpace(t.APIKeys.FofaEmail); em != "" {
+			additions["fofa"] = em + ":" + k
+		}
 	}
 	return additions
 }
@@ -158,7 +164,15 @@ func (t *ToolBox) RunSublist3r(ctx context.Context, domain string, outputFile st
 // --- Active Enumeration ---
 
 func (t *ToolBox) RunAmass(ctx context.Context, domain string, outputFile string) error {
+	return t.RunAmassWithResolvers(ctx, domain, "", outputFile)
+}
+
+// RunAmassWithResolvers runs amass enum, optionally feeding a validated DNS resolvers file.
+func (t *ToolBox) RunAmassWithResolvers(ctx context.Context, domain, resolversPath, outputFile string) error {
 	args := []string{"enum", "-active", "-alts", "-d", domain, "-o", outputFile}
+	if resolversPath != "" && utils.FileExists(resolversPath) {
+		args = append(args, "-rf", resolversPath)
+	}
 	if t.Config != nil && t.Config.Amass.Timeout > 0 {
 		args = append(args, "-timeout", strconv.Itoa(t.Config.Amass.Timeout))
 	}
@@ -190,7 +204,7 @@ func (t *ToolBox) RunAmassIntel(ctx context.Context, org string, outputFile stri
 func (t *ToolBox) RunDnsx(ctx context.Context, inputFile string, outputFile string, resolversPath string) error {
 	args := []string{
 		"-l", inputFile,
-		"-a", "-aaaa", "-cname", "-mx", "-txt", "-resp", "-json",
+		"-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-json",
 		"-timeout", "3", // seconds per DNS query
 		"-retry", "2", // retry failed queries twice before giving up
 		"-wt", "5", // wildcard detection threshold
@@ -229,7 +243,11 @@ func (t *ToolBox) RunNaabuList(ctx context.Context, inputFile string, outputFile
 	} else {
 		args = append(args, "-top-ports", strconv.Itoa(t.naabuTopPorts()))
 	}
-	args = t.appendProxy(args, "-proxy")
+	// naabu only supports socks5 proxies; passing an HTTP proxy (like mubeng's
+	// HTTP listener) causes naabu to fail or drop scans.
+	if p := t.proxy(); p != "" && strings.HasPrefix(strings.ToLower(p), "socks5") {
+		args = append(args, "-proxy", p)
+	}
 	_, err := t.Runner.Run(ctx, ToolNaabu, args, runner.WithTimeout(t.naabuMaxTimeout()))
 	return err
 }
@@ -316,20 +334,24 @@ func (t *ToolBox) RunTlsx(ctx context.Context, inputFile string, outputFile stri
 
 // RunUncover queries search engines (Shodan, Censys, Fofa, etc.) for exposed assets.
 // 100% passive — no packets sent to the target.
-// Returns ErrNoAPIKeys if no API keys are configured for any engine.
 func (t *ToolBox) RunUncover(ctx context.Context, domain string, outputFile string) error {
+	return t.RunUncoverQuery(ctx, domain, outputFile)
+}
+
+// RunUncoverQuery runs uncover with an arbitrary search expression (e.g., domain or ssl:"domain").
+func (t *ToolBox) RunUncoverQuery(ctx context.Context, query string, outputFile string) error {
 	engines := t.uncoverEngines()
 	if len(engines) == 0 {
 		return fmt.Errorf("no uncover API keys configured — set shodan/censys/fofa/quake/zoomeye keys in config.yaml")
 	}
 
 	args := []string{
-		"-q", domain,
+		"-q", query,
 		"-o", outputFile,
 		"-json",
 		"-silent",
 		"-e", strings.Join(engines, ","),
-		"-limit", "200",
+		"-limit", strconv.Itoa(t.uncoverLimit()),
 	}
 
 	var opts []runner.Option

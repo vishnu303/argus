@@ -208,17 +208,21 @@ type NucleiConfig struct {
 	ExcludeTags    []string `yaml:"exclude_tags"`     // template tags to exclude (default: [dos, fuzz])
 	Severity       []string `yaml:"severity"`         // severities to scan (default: [low, medium, high, critical])
 	DisableOOB     *bool    `yaml:"disable_oob"`      // disable Interactsh OOB checks — prevents hangs (default: true)
+	MaxHostError   int      `yaml:"max_host_error"`   // max errors per host before Nuclei skips it (default: 10)
 	MaxTimeout     int      `yaml:"max_timeout_min"`  // hard process timeout per Nuclei run in minutes (default: 180)
 	DASTMaxTimeout int      `yaml:"dast_timeout_min"` // DAST scan timeout in minutes (default: 240)
+	DASTMaxURLs    int      `yaml:"dast_max_urls"`    // cap parameterized/form URLs passed to DAST (default: 5000)
+	PathScanLimit  int      `yaml:"path_scan_limit"`  // cap discovered high-signal paths scanned for exposures/configs (default: 200)
 	WAFMaxTimeout  int      `yaml:"waf_timeout_min"`  // WAF detection timeout in minutes (default: 10)
 	DASTAggression string   `yaml:"dast_aggression"`  // DAST fuzzing payload count: low/medium/high (default: high)
 }
 
 type DalfoxConfig struct {
-	Concurrency    int   `yaml:"concurrency"`      // concurrent worker threads for XSS fuzzing (default: 20)
-	MaxURLs        int   `yaml:"max_urls"`         // cap parameterized URLs (default: 500)
-	SkipThirdParty *bool `yaml:"skip_third_party"` // filter non-target domains (default: true)
-	MaxTimeout     int   `yaml:"max_timeout_min"`  // hard process timeout per run in minutes (default: 120)
+	Concurrency    int    `yaml:"concurrency"`      // concurrent worker threads for XSS fuzzing (default: 20)
+	MaxURLs        int    `yaml:"max_urls"`         // cap parameterized URLs (default: 500)
+	SkipThirdParty *bool  `yaml:"skip_third_party"` // filter non-target domains (default: true)
+	BlindXSSURL    string `yaml:"blind_xss_url"`    // optional blind XSS callback URL (-b)
+	MaxTimeout     int    `yaml:"max_timeout_min"`  // hard process timeout per run in minutes (default: 120)
 }
 
 type HttpxConfig struct {
@@ -239,11 +243,14 @@ type NaabuConfig struct {
 }
 
 type FfufConfig struct {
-	Threads         int   `yaml:"threads"`          // concurrent fuzzing threads per host (default: 50)
-	HostConcurrency int   `yaml:"host_concurrency"` // concurrent hosts to fuzz in parallel (default: 4)
-	Timeout         int   `yaml:"timeout"`          // per-request timeout in seconds (default: 10)
-	MatchCodes      []int `yaml:"match_codes"`      // HTTP status codes to report as findings (default: 200,201,204,301,...)
-	MaxTimeout      int   `yaml:"max_timeout_min"`  // hard process timeout per ffuf run in minutes (default: 180)
+	Threads         int      `yaml:"threads"`          // concurrent fuzzing threads per host (default: 50)
+	HostConcurrency int      `yaml:"host_concurrency"` // concurrent hosts to fuzz in parallel (default: 4)
+	Timeout         int      `yaml:"timeout"`          // per-request timeout in seconds (default: 10)
+	MatchCodes      []int    `yaml:"match_codes"`      // HTTP status codes to report as findings (default: 200,201,204,301,...)
+	MaxHosts        int      `yaml:"max_hosts"`        // cap live hosts to fuzz per scan (default: 1000)
+	BaseDirCap      int      `yaml:"base_dir_cap"`     // max discovered parent directories per host to fuzz beyond root (default: 3)
+	Extensions      []string `yaml:"extensions"`       // optional high-signal extensions to append on top hosts (default: [.bak,.old,.json,.sql,.env])
+	MaxTimeout      int      `yaml:"max_timeout_min"`  // hard process timeout per ffuf run in minutes (default: 180)
 }
 
 type KatanaConfig struct {
@@ -260,6 +267,7 @@ type GoSpiderConfig struct {
 
 type UncoverConfig struct {
 	Timeout int `yaml:"timeout"` // max runtime in seconds (default: 120)
+	Limit   int `yaml:"limit"`   // max results per query (default: 1000)
 }
 
 type TlsxConfig struct {
@@ -275,7 +283,9 @@ type DNSxConfig struct {
 }
 
 type X8Config struct {
-	MaxTimeout int `yaml:"max_timeout_min"` // hard process timeout in minutes (default: 120)
+	MaxTimeout    int   `yaml:"max_timeout_min"` // hard process timeout in minutes (default: 120)
+	MaxTargets    int   `yaml:"max_targets"`     // max live target URLs for parameter discovery (default: 150)
+	BodyDiscovery *bool `yaml:"body_discovery"`  // also probe top endpoints with POST body parameters (default: true)
 }
 
 type Sublist3rConfig struct {
@@ -576,8 +586,11 @@ func DefaultConfig() *Config {
 				Severity:       []string{"low", "medium", "high", "critical"},
 				ExcludeTags:    []string{"dos", "fuzz"},
 				DisableOOB:     newBool(true),
+				MaxHostError:   10,
 				MaxTimeout:     180,
 				DASTMaxTimeout: 240, // 4 hours
+				DASTMaxURLs:    5000,
+				PathScanLimit:  200,
 				WAFMaxTimeout:  10,
 				DASTAggression: "high",
 			},
@@ -598,6 +611,9 @@ func DefaultConfig() *Config {
 				HostConcurrency: 4,
 				Timeout:         10,
 				MatchCodes:      []int{200, 201, 204, 301, 302, 307, 401, 403, 405, 500},
+				MaxHosts:        1000,
+				BaseDirCap:      3,
+				Extensions:      []string{".bak", ".old", ".json", ".sql", ".env"},
 				MaxTimeout:      180,
 			},
 			Dalfox: DalfoxConfig{
@@ -614,6 +630,7 @@ func DefaultConfig() *Config {
 			},
 			Uncover: UncoverConfig{
 				Timeout: DefaultHTTPTimeout,
+				Limit:   1000,
 			},
 			Tlsx: TlsxConfig{
 				MaxTimeout: 30,
@@ -625,7 +642,9 @@ func DefaultConfig() *Config {
 				MaxTimeout: 60,
 			},
 			X8: X8Config{
-				MaxTimeout: DefaultHTTPTimeout,
+				MaxTimeout:    DefaultHTTPTimeout,
+				MaxTargets:    150,
+				BodyDiscovery: newBool(true),
 			},
 			Sublist3r: Sublist3rConfig{
 				MaxTimeout: 15,

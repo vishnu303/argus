@@ -18,13 +18,14 @@ func (t *ToolBox) RunNucleiSmartCVE(ctx context.Context, targetsFile string, out
 		return err
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
-		Mode:        "smart-cve",
-		Severity:    t.nucleiSeverity(),
-		ExcludeTags: t.nucleiExcludeTags(),
-		Concurrency: t.nucleiConcurrency(),
-		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
-		DisableOOB:  t.nucleiDisableOOB(),
-		MaxTimeout:  t.nucleiMaxTimeout(),
+		Mode:         "smart-cve",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
 	})
 }
 
@@ -37,13 +38,69 @@ func (t *ToolBox) RunNucleiMisconfig(ctx context.Context, targetsFile string, ou
 		return err
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
-		Mode:        "misconfig",
-		Severity:    t.nucleiSeverity(),
-		ExcludeTags: t.nucleiExcludeTags(),
-		Concurrency: t.nucleiConcurrency(),
-		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
-		DisableOOB:  t.nucleiDisableOOB(),
-		MaxTimeout:  t.nucleiMaxTimeout(),
+		Mode:         "misconfig",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
+	})
+}
+
+// RunNucleiExposure scans live hosts for exposed panels, backups, configs, and leaked tokens.
+func (t *ToolBox) RunNucleiExposure(ctx context.Context, targetsFile string, outputFile string) error {
+	s, err := t.GetScanner("nuclei")
+	if err != nil {
+		return err
+	}
+	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
+		Mode:         "exposure",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
+	})
+}
+
+// RunNucleiPaths scans discovered high-signal full URLs/directories (e.g., /api, /admin)
+// rather than only root origins.
+func (t *ToolBox) RunNucleiPaths(ctx context.Context, urlsFile string, outputFile string) error {
+	s, err := t.GetScanner("nuclei")
+	if err != nil {
+		return err
+	}
+	return s.Scan(ctx, urlsFile, outputFile, ScanOptions{
+		Mode:         "paths",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
+	})
+}
+
+// RunNucleiNetwork scans non-HTTP open ports/hosts with network, SSL, and DNS templates.
+func (t *ToolBox) RunNucleiNetwork(ctx context.Context, targetsFile string, outputFile string) error {
+	s, err := t.GetScanner("nuclei")
+	if err != nil {
+		return err
+	}
+	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
+		Mode:         "network",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
 	})
 }
 
@@ -52,8 +109,11 @@ func (t *ToolBox) RunNucleiMisconfig(ctx context.Context, targetsFile string, ou
 // XSS vectors, SSRF callbacks) and validates exploitation evidence.
 func (t *ToolBox) RunNucleiDAST(ctx context.Context, urlsFile string, outputFile string) error {
 	rateLimit := t.effectiveRate(t.nucleiRateLimit() / 2)
-	if rateLimit < 25 {
+	if rateLimit < 25 && t.globalRPS() == 0 {
 		rateLimit = 25
+	}
+	if rateLimit < 1 {
+		rateLimit = 1
 	}
 	concurrency := t.nucleiConcurrency() / 2
 	if concurrency < 5 {
@@ -69,6 +129,8 @@ func (t *ToolBox) RunNucleiDAST(ctx context.Context, urlsFile string, outputFile
 		ExcludeTags:    filterExcludeTagsForDAST(t.nucleiExcludeTags()),
 		Concurrency:    concurrency,
 		RateLimit:      rateLimit,
+		MaxHostError:   t.nucleiMaxHostError(),
+		DisableOOB:     t.nucleiDisableOOB(),
 		DASTAggression: t.dastAggression(),
 		MaxTimeout:     t.nucleiDASTMaxTimeout(),
 	})
@@ -96,13 +158,14 @@ func (t *ToolBox) RunNucleiTakeovers(ctx context.Context, targetsFile string, ou
 		return err
 	}
 	return s.Scan(ctx, targetsFile, outputFile, ScanOptions{
-		Mode:        "takeover",
-		Severity:    t.nucleiSeverity(),
-		ExcludeTags: t.nucleiExcludeTags(),
-		Concurrency: t.nucleiConcurrency(),
-		RateLimit:   t.effectiveRate(t.nucleiRateLimit()),
-		DisableOOB:  t.nucleiDisableOOB(),
-		MaxTimeout:  t.nucleiMaxTimeout(),
+		Mode:         "takeover",
+		Severity:     t.nucleiSeverity(),
+		ExcludeTags:  t.nucleiExcludeTags(),
+		Concurrency:  t.nucleiConcurrency(),
+		RateLimit:    t.effectiveRate(t.nucleiRateLimit()),
+		MaxHostError: t.nucleiMaxHostError(),
+		DisableOOB:   t.nucleiDisableOOB(),
+		MaxTimeout:   t.nucleiMaxTimeout(),
 	})
 }
 
@@ -124,6 +187,7 @@ func (t *ToolBox) RunDalfox(ctx context.Context, inputFile string, outputFile st
 	}
 	return s.Scan(ctx, inputFile, outputFile, ScanOptions{
 		Concurrency: concurrency,
+		BlindXSSURL: t.config().Dalfox.BlindXSSURL,
 		MaxTimeout:  maxTimeout,
 	})
 }

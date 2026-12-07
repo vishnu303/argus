@@ -108,20 +108,29 @@ func ParseHttpxURLCheckOutput(scanID int64, filePath string) (int, error) {
 }
 
 func persistHttpxFile(scanID int64, filePath, source string) (int, error) {
-	urlRecords, liveSubs, err := parseHttpxFileWithSource(filePath, getTargetDomain(scanID), source)
+	parsed, err := parseHttpxDetailed(filePath, getTargetDomain(scanID), source)
 	if err != nil {
 		return 0, err
 	}
 
-	count, err := database.AddURLsBatch(scanID, urlRecords)
+	count, err := database.AddURLsBatch(scanID, parsed.URLs)
 	if err != nil {
 		logger.FileDebug("parser: AddURLsBatch failed for %s: %v", source, err)
 		return 0, err
 	}
 
-	// Mark subdomains as live in bulk
-	if len(liveSubs) > 0 {
-		if err := database.UpdateSubdomainsLiveBulk(scanID, liveSubs); err != nil {
+	// Mark subdomains live and store resolved IP addresses when available.
+	if len(parsed.LiveSubIPs) > 0 {
+		for _, sub := range parsed.LiveSubs {
+			if _, exists := parsed.LiveSubIPs[sub]; !exists {
+				parsed.LiveSubIPs[sub] = ""
+			}
+		}
+		if err := database.UpdateSubdomainsLiveWithIPsBulk(scanID, parsed.LiveSubIPs); err != nil {
+			logger.FileDebug("parser: UpdateSubdomainsLiveWithIPsBulk failed: %v", err)
+		}
+	} else if len(parsed.LiveSubs) > 0 {
+		if err := database.UpdateSubdomainsLiveBulk(scanID, parsed.LiveSubs); err != nil {
 			logger.FileDebug("parser: UpdateSubdomainsLiveBulk failed: %v", err)
 		}
 	}
@@ -313,9 +322,41 @@ func ParseUncoverOutput(scanID int64, filePath string, targetDomain string) (sub
 				}
 			}
 		}
+
+		// Persist any in-scope URLs directly surfaced by search engines.
+		if len(res.URLs) > 0 {
+			if _, dbErr := database.AddURLsBatch(scanID, res.URLs); dbErr != nil {
+				logger.FileDebug("parser: AddURLsBatch failed for uncover (%d urls): %v", len(res.URLs), dbErr)
+				if firstErr == nil {
+					firstErr = dbErr
+				}
+			}
+		}
 	}
 
 	return subs, ports, firstErr
+}
+
+// ParseKatanaJSONLFile parses Katana JSONL output (forms/XHR/crawled requests)
+// and stores discovered endpoints into the endpoints table.
+func ParseKatanaJSONLFile(scanID int64, filePath string) (int, error) {
+	items, err := ParseKatanaJSONL(filePath, getTargetDomain(scanID))
+	if err != nil {
+		return 0, err
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	endpoints := make([]database.Endpoint, 0, len(items))
+	for _, it := range items {
+		endpoints = append(endpoints, it.Endpoint)
+	}
+	if scanID > 0 {
+		if err := database.AddEndpoints(scanID, endpoints); err != nil {
+			return 0, err
+		}
+	}
+	return len(endpoints), nil
 }
 
 // ParseDalfoxOutput parses dalfox output for XSS findings.

@@ -153,6 +153,79 @@ func runJsluiceOnContent(c *Ctx, fetchCtx context.Context, body []byte, sourceUR
 	return parseJsluiceOutput(tmpOut, sourceURL, c)
 }
 
+// runJsluiceSecretsOnContent runs jsluice secrets on JS body and converts valid matches into secretFindings.
+func runJsluiceSecretsOnContent(c *Ctx, fetchCtx context.Context, body []byte, sourceURL string) []secretFinding {
+	if c == nil || c.Tb == nil || c.Tb.Runner == nil || len(body) == 0 {
+		return nil
+	}
+	f, err := os.CreateTemp("", "jsluice_sec_*.js")
+	if err != nil {
+		return nil
+	}
+	tmpFile := f.Name()
+	if _, wErr := f.Write(body); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpFile)
+		return nil
+	}
+	_ = f.Close()
+	defer os.Remove(tmpFile)
+
+	tmpOut := tmpFile + ".secrets.json"
+	defer os.Remove(tmpOut)
+
+	if err := c.Tb.RunJsluiceSecrets(fetchCtx, tmpFile, tmpOut); err != nil || !utils.FileExists(tmpOut) {
+		return nil
+	}
+	data, rErr := os.Open(tmpOut)
+	if rErr != nil {
+		return nil
+	}
+	defer data.Close()
+
+	var findings []secretFinding
+	sc := utils.NewLargeScanner(data)
+	for sc.Scan() {
+		var entry struct {
+			Kind     string         `json:"kind"`
+			Data     map[string]any `json:"data"`
+			Severity string         `json:"severity"`
+			Context  map[string]any `json:"context"`
+		}
+		if json.Unmarshal(sc.Bytes(), &entry) != nil || entry.Kind == "" {
+			continue
+		}
+		var val string
+		for _, rawVal := range entry.Data {
+			if s, ok := rawVal.(string); ok && s != "" {
+				val = s
+				break
+			}
+		}
+		if val == "" {
+			continue
+		}
+		if !isLikelySecret("generic-secret", val) {
+			continue
+		}
+		ctxSnippet := "[jsluice] " + val
+		if idx := strings.Index(string(body), val); idx >= 0 {
+			ctxSnippet = "[jsluice] " + extractSecretContextAt(string(body), idx, idx+len(val))
+		}
+		if isFalsePositiveContext(ctxSnippet) {
+			continue
+		}
+		findings = append(findings, secretFinding{
+			URL:          sourceURL,
+			Pattern:      "jsluice-" + strings.ToLower(strings.TrimSpace(entry.Kind)),
+			Status:       "unverified",
+			Context:      ctxSnippet,
+			MatchedValue: val,
+		})
+	}
+	return findings
+}
+
 // jsluiceURLEntry represents one line of jsluice urls JSON output.
 type jsluiceURLEntry struct {
 	URL        string `json:"url"`
@@ -248,19 +321,27 @@ func regexExtractEndpoints(content, sourceURL string, c *Ctx) []string {
 // Secret scanning
 // ─────────────────────────────────────────────────────────────
 
-// extractEndpointsFromSourceMap pulls URL-like paths from source map sources array.
+// extractEndpointsFromSourceMap pulls API paths from source map sources array
+// and embedded sourcesContent original source files.
 func extractEndpointsFromSourceMap(mapBody []byte) []string {
 	var sm struct {
-		Sources []string `json:"sources"`
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
 	}
 	if err := json.Unmarshal(mapBody, &sm); err != nil {
 		return nil
 	}
 
+	seen := make(map[string]bool)
 	var endpoints []string
+	addEp := func(ep string) {
+		ep = strings.TrimSpace(ep)
+		if ep != "" && !seen[ep] {
+			seen[ep] = true
+			endpoints = append(endpoints, ep)
+		}
+	}
 	for _, s := range sm.Sources {
-		// Bundler pseudo-schemes and relative source-tree paths are build module
-		// identifiers, not HTTP endpoints.
 		if strings.HasPrefix(s, "webpack://") || strings.HasPrefix(s, "ng://") ||
 			strings.HasPrefix(s, "vite://") || strings.HasPrefix(s, "file://") ||
 			strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
@@ -270,10 +351,44 @@ func extractEndpointsFromSourceMap(mapBody []byte) []string {
 		if strings.Contains(lower, "/api/") || strings.Contains(lower, "/v1/") ||
 			strings.Contains(lower, "/v2/") || strings.Contains(lower, "endpoint") ||
 			strings.Contains(lower, "route") || strings.Contains(lower, "handler") {
-			endpoints = append(endpoints, s)
+			addEp(s)
+		}
+	}
+	for _, srcContent := range sm.SourcesContent {
+		if srcContent == "" {
+			continue
+		}
+		for _, ep := range regexExtractEndpoints(srcContent, "", nil) {
+			addEp(ep)
 		}
 	}
 	return endpoints
+}
+
+func extractSubdomainsFromSourceMap(mapBody []byte, domain string) []string {
+	if domain == "" {
+		return nil
+	}
+	var sm struct {
+		SourcesContent []string `json:"sourcesContent"`
+	}
+	if err := json.Unmarshal(mapBody, &sm); err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var subs []string
+	for _, content := range sm.SourcesContent {
+		if content == "" {
+			continue
+		}
+		for _, s := range extractSubdomainsFromJS(content, domain) {
+			if !seen[s] {
+				seen[s] = true
+				subs = append(subs, s)
+			}
+		}
+	}
+	return subs
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -314,9 +429,10 @@ func extractSubdomainsFromJS(content, domain string) []string {
 		if m == domain || seen[m] {
 			continue
 		}
-		// Filter matches that are really static filenames (any known
-		// static extension, not just .js/.css/.png).
-		if idx := strings.LastIndex(m, "."); idx >= 0 && staticExts[m[idx:]] {
+		// Filter matches whose prefix before the domain looks like a static asset filename
+		// (e.g. logo.png.example.com) without penalizing domains on newer TLDs like .zip or .mov.
+		prefix := strings.TrimSuffix(m, "."+domain)
+		if idx := strings.LastIndex(prefix, "."); idx >= 0 && staticExts[prefix[idx:]] {
 			continue
 		}
 		seen[m] = true

@@ -21,6 +21,7 @@ import (
 	"github.com/vishnu303/argus/pkg/flowkit"
 	"github.com/vishnu303/argus/pkg/ingest"
 	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/metadata"
 	"github.com/vishnu303/argus/pkg/notify"
 	"github.com/vishnu303/argus/pkg/orchestrate"
 	"github.com/vishnu303/argus/pkg/paths"
@@ -96,61 +97,67 @@ type RunConfig struct {
 
 // Files holds every output file path used across the workflow.
 type Files struct {
-	SubfinderOut          string
-	AssetfinderOut        string
-	Sublist3rOut          string
-	AmassOut              string
-	GithubSubsOut         string
-	WaybackOut            string
-	GauOut                string
-	UncoverOut            string
-	UncoverHostsOut       string
-	ConsolidatedSubs      string
-	HttpxInput            string
-	DnsxOut               string
-	ShufflednsOut         string
-	HttpxOut              string
-	HttpxLiveHosts        string
-	TlsxOut               string
-	NaabuOut              string
-	KatanaOut             string
-	GospiderOut           string
-	GoLinkFinderOut       string // deprecated: kept for resume compat
-	JSEndpointsOut        string
-	JSSecretsOut          string
-	JSSubdomainsOut       string
-	JSMetadataOut         string
-	HakrawlerOut          string // deprecated: kept for resume compat
-	X8Out                 string
-	X8URLsOut             string
-	AllURLsRaw            string
-	AllURLsLive           string
-	AllURLsLiveJSON       string
-	JSURLsFile            string
-	ROIMetadataTargets    string
-	FfufOut               string
-	FfufDiscoveredURLs    string
-	NucleiOut             string
-	NucleiURLTargets      string
-	SubjackOut            string
-	ParamURLsFile         string
-	DalfoxOut             string
-	HttpxTechOut          string
-	NucleiWafOut          string
-	NucleiMisconfigOut    string
-	NucleiDASTOut         string
-	TakeoverCandidates    string
-	CnameRefreshOut       string // dedicated dnsx CNAME refresh (never clobbers DnsxOut)
-	ProxyScrapingConfig   string // intermediate_files/proxy_scraping_config.toml
-	ProxyPool             string // intermediate_files/proxy_pool.txt
-	TlsSanNewSubs         string
-	TlsSanHttpxOut        string
-	TlsSanHttpxLive       string
-	JSSubdomainsHttpxOut  string
-	JSSubdomainsHttpxLive string
-	NaabuInput            string
-	X8Input               string
-	X8PrecheckOut         string
+	SubfinderOut           string
+	AssetfinderOut         string
+	Sublist3rOut           string
+	AmassOut               string
+	GithubSubsOut          string
+	WaybackOut             string
+	GauOut                 string
+	UncoverOut             string
+	UncoverHostsOut        string
+	UncoverURLsOut         string
+	ConsolidatedSubs       string
+	HttpxInput             string
+	DnsxOut                string
+	DnsxPermOut            string
+	ShufflednsOut          string
+	ShufflednsDnsxOut      string
+	HttpxOut               string
+	HttpxLiveHosts         string
+	HttpxLiveOrigins       string
+	TlsxInput              string
+	TlsxOut                string
+	NaabuOut               string
+	KatanaOut              string
+	GospiderOut            string
+	GoLinkFinderOut        string // deprecated: kept for resume compat
+	JSEndpointsOut         string
+	JSSecretsOut           string
+	JSSubdomainsOut        string
+	JSMetadataOut          string
+	HakrawlerOut           string // deprecated: kept for resume compat
+	X8Out                  string
+	X8URLsOut              string
+	AllURLsRaw             string
+	AllURLsLive            string
+	AllURLsLiveJSON        string
+	JSURLsFile             string
+	ROIMetadataTargets     string
+	FfufOut                string
+	FfufDiscoveredURLs     string
+	NucleiOut              string
+	NucleiURLTargets       string
+	SubjackOut             string
+	ParamURLsFile          string
+	DalfoxOut              string
+	HttpxTechOut           string
+	NucleiWafOut           string
+	NucleiMisconfigOut     string
+	NucleiDASTOut          string
+	TakeoverCandidates     string
+	CnameRefreshOut        string // dedicated dnsx CNAME refresh (never clobbers DnsxOut)
+	ProxyScrapingConfig    string // intermediate_files/proxy_scraping_config.toml
+	ProxyPool              string // intermediate_files/proxy_pool.txt
+	TlsSanNewSubs          string
+	TlsSanHttpxOut         string
+	TlsSanHttpxLive        string
+	JSSubdomainsHttpxOut   string
+	JSSubdomainsHttpxLive  string
+	NaabuInput             string
+	X8Input                string
+	X8PrecheckOut          string
+	OpenRedirectCandidates string
 }
 
 // newFiles builds all output paths from the result directory.
@@ -173,12 +180,17 @@ func newFiles(dir string) Files {
 		GauOut:             j("gau.txt"),
 		UncoverOut:         j("uncover.json"),
 		UncoverHostsOut:    j("uncover_hosts.txt"),
+		UncoverURLsOut:     j("uncover_urls.txt"),
 		ConsolidatedSubs:   j("all_subdomains.txt"),
 		HttpxInput:         j("httpx_input.txt"),
 		DnsxOut:            j("dnsx_resolved.json"),
+		DnsxPermOut:        j("dnsx_permuted.json"),
 		ShufflednsOut:      j("shuffledns_bruteforce.txt"),
+		ShufflednsDnsxOut:  j("shuffledns_dnsx.json"),
 		HttpxOut:           j("httpx_live.json"),
 		HttpxLiveHosts:     j("httpx_live_hosts.txt"),
+		HttpxLiveOrigins:   j("httpx_live_origins.txt"),
+		TlsxInput:          j("tlsx_input.txt"),
 		TlsxOut:            j("tlsx_certs.json"),
 		NaabuOut:           j("naabu_ports.txt"),
 		KatanaOut:          j("katana_urls.txt"),
@@ -202,25 +214,26 @@ func newFiles(dir string) Files {
 		NucleiOut: jf(utils.FileNucleiVulns),
 		DalfoxOut: jf(utils.FileDalfoxXSS),
 		// Nuclei working files (URL target lists) stay in intermediate_files/
-		NucleiURLTargets:      j("nuclei_url_targets.txt"),
-		SubjackOut:            j("subjack_takeovers.txt"),
-		ParamURLsFile:         j("param_urls_live.txt"),
-		HttpxTechOut:          jf("httpx_tech.json"),
-		NucleiWafOut:          jf("nuclei_waf.json"),
-		NucleiMisconfigOut:    jf("nuclei_misconfig.json"),
-		NucleiDASTOut:         jf(utils.FileNucleiURLVulns),
-		TakeoverCandidates:    j("takeover_candidates.txt"),
-		CnameRefreshOut:       j("dnsx_cname_refresh.json"),
-		ProxyScrapingConfig:   j("proxy_scraping_config.toml"),
-		ProxyPool:             j("proxy_pool.txt"),
-		TlsSanNewSubs:         j("tls_san_new_subs.txt"),
-		TlsSanHttpxOut:        j("tls_san_httpx_out.json"),
-		TlsSanHttpxLive:       j("tls_san_httpx_live.txt"),
-		JSSubdomainsHttpxOut:  j("js_subdomains_httpx_out.json"),
-		JSSubdomainsHttpxLive: j("js_subdomains_httpx_live.txt"),
-		NaabuInput:            j("naabu_input.txt"),
-		X8Input:               j("x8_input.txt"),
-		X8PrecheckOut:         j("x8_live_check.txt"),
+		NucleiURLTargets:       j("nuclei_url_targets.txt"),
+		SubjackOut:             j("subjack_takeovers.txt"),
+		ParamURLsFile:          j("param_urls_live.txt"),
+		HttpxTechOut:           jf("httpx_tech.json"),
+		NucleiWafOut:           jf("nuclei_waf.json"),
+		NucleiMisconfigOut:     jf("nuclei_misconfig.json"),
+		NucleiDASTOut:          jf(utils.FileNucleiURLVulns),
+		TakeoverCandidates:     j("takeover_candidates.txt"),
+		CnameRefreshOut:        j("dnsx_cname_refresh.json"),
+		ProxyScrapingConfig:    j("proxy_scraping_config.toml"),
+		ProxyPool:              j("proxy_pool.txt"),
+		TlsSanNewSubs:          j("tls_san_new_subs.txt"),
+		TlsSanHttpxOut:         j("tls_san_httpx_out.json"),
+		TlsSanHttpxLive:        j("tls_san_httpx_live.txt"),
+		JSSubdomainsHttpxOut:   j("js_subdomains_httpx_out.json"),
+		JSSubdomainsHttpxLive:  j("js_subdomains_httpx_live.txt"),
+		NaabuInput:             j("naabu_input.txt"),
+		X8Input:                j("x8_input.txt"),
+		X8PrecheckOut:          j("x8_live_check.txt"),
+		OpenRedirectCandidates: j("open_redirect_candidates.txt"),
 	}
 }
 
@@ -295,7 +308,26 @@ func (c *Ctx) urlSources() []string {
 		c.F.JSEndpointsOut,
 		c.F.X8URLsOut,
 		c.F.FfufDiscoveredURLs,
+		c.F.UncoverURLsOut,
 	}
+}
+
+func (c *Ctx) metadataCollectorOptions() metadata.CollectorOptions {
+	opts := metadata.CollectorOptions{
+		Proxy:     c.Proxy,
+		AllowHost: c.hostInScope,
+		Cookie:    c.CustomCookie,
+	}
+	if c.CustomToken != "" {
+		opts.Headers = append(opts.Headers, "Authorization: Bearer "+c.CustomToken)
+	}
+	opts.Headers = append(opts.Headers, c.CustomHeaders...)
+	if c.Tb != nil && c.Tb.RateLimits != nil && c.Tb.RateLimits.GlobalRPS > 0 {
+		opts.GlobalRPS = c.Tb.RateLimits.GlobalRPS
+	} else if c.Cfg != nil && c.Cfg.RateLimits.GlobalRPS > 0 {
+		opts.GlobalRPS = c.Cfg.RateLimits.GlobalRPS
+	}
+	return opts
 }
 
 // ─────────────────────────────────────────────────────────────

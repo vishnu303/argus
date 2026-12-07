@@ -382,3 +382,19 @@ func TestCLIScansDeletePurgeAndConfigValidation(t *testing.T) {
 		t.Errorf("expected scan #%d state file removed after delete old", scan2.ID)
 	}
 }
+
+func TestCLISetupFlags(t *testing.T) {
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	os.Args = []string{"argus", "setup", "--update", "--tool", "definitely-unknown-tool", "--skip-seclists"}
+	err := cli.Execute()
+	if err == nil || !strings.Contains(err.Error(), "unknown tool/section filter") {
+		t.Fatalf("expected unknown tool/section filter error, got %v", err)
+	}
+
+	os.Args = []string{"argus", "setup", "--help"}
+	if err := cli.Execute(); err != nil {
+		t.Fatalf("setup --help failed: %v", err)
+	}
+}

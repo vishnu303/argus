@@ -2,10 +2,12 @@ package wildcard_flow_test
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishnu303/argus/pkg/database"
 	"github.com/vishnu303/argus/pkg/paths"
@@ -115,5 +117,71 @@ func TestStepTakeover_FailedValidationPersistsNothing(t *testing.T) {
 
 	if state.IsStepCompleted("takeover_detection") {
 		t.Error("expected takeover_detection NOT to be marked complete after failed validation")
+	}
+}
+
+func TestValidateTakeoverCandidate_NXDOMAINWithClaimableCNAME(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+
+	encodeDNSName := func(name string) []byte {
+		var b []byte
+		for _, part := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+			if part == "" {
+				continue
+			}
+			b = append(b, byte(len(part)))
+			b = append(b, part...)
+		}
+		return append(b, 0)
+	}
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rErr := pc.ReadFrom(buf)
+			if rErr != nil || n < 12 {
+				return
+			}
+			qEnd := 12
+			for qEnd < n && buf[qEnd] != 0 {
+				qEnd += int(buf[qEnd]) + 1
+			}
+			qEnd += 5
+			if qEnd > n {
+				continue
+			}
+
+			resp := make([]byte, 0, 128)
+			qType := uint16(buf[qEnd-4])<<8 | uint16(buf[qEnd-3])
+			if qType == 5 { // TypeCNAME exists in zone (NOERROR) pointing to claimable SaaS target
+				cnameWire := encodeDNSName("deadapp.azurewebsites.net")
+				resp = append(resp, buf[0], buf[1], 0x81, 0x80)
+				resp = append(resp, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c)
+				resp = append(resp, byte(len(cnameWire)>>8), byte(len(cnameWire)))
+				resp = append(resp, cnameWire...)
+			} else { // A/AAAA lookup for deadapp.azurewebsites.net returns NXDOMAIN
+				resp = append(resp, buf[0], buf[1], 0x81, 0x83)
+				resp = append(resp, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "udp", pc.LocalAddr().String())
+		},
+	}
+
+	if !wildcard_flow.ValidateTakeoverCandidate(context.Background(), resolver, "dangling.example.com", "") {
+		t.Error("expected dangling NXDOMAIN + claimable CNAME (.azurewebsites.net) to validate as takeover")
 	}
 }

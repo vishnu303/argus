@@ -7,22 +7,30 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/vishnu303/argus/pkg/progress"
+	"github.com/vishnu303/argus/pkg/tools"
 )
 
 // RunConfig holds the configuration options passed from the CLI layer.
 type RunConfig struct {
-	Verbose     bool
-	ForceUpdate bool // reinstall all tools even if already present
+	Verbose        bool
+	ForceUpdate    bool     // update outdated tools, templates, and wordlists
+	ForceReinstall bool     // unconditionally rebuild/reinstall even if up to date
+	Tools          []string // optional filter of tool or section names (empty = all)
+	SkipSecLists   bool     // skip SecLists wordlist install/update
 }
 
 // SetupContext holds the configurations and resources for the current setup execution.
 type SetupContext struct {
-	Context context.Context
-	Config  RunConfig
-	Logger  *SetupLogger
+	Context      context.Context
+	Config       RunConfig
+	Logger       *SetupLogger
+	InitialPATH  string // host PATH before setup prepends ~/.local/bin and ~/go/bin
+	wantedFilter map[string]bool
 }
 
 // setupCtx returns c.Context if available, falling back to context.Background().
@@ -50,9 +58,122 @@ func (c *SetupContext) IsVerbose() bool {
 	return c != nil && c.Config.Verbose
 }
 
-// IsForceUpdate returns true when tools should be reinstalled even if present.
+// IsForceUpdate returns true when outdated tools should be updated (or force-reinstalled).
 func (c *SetupContext) IsForceUpdate() bool {
-	return c != nil && c.Config.ForceUpdate
+	return c != nil && (c.Config.ForceUpdate || c.Config.ForceReinstall)
+}
+
+// IsForceReinstall returns true when tools should be rebuilt even if versions match upstream.
+func (c *SetupContext) IsForceReinstall() bool {
+	return c != nil && c.Config.ForceReinstall
+}
+
+var sectionAliases = map[string]bool{
+	"go":               true,
+	"go_tools":         true,
+	"python":           true,
+	"python_tools":     true,
+	"rust":             true,
+	"x8":               true,
+	"dns":              true,
+	"massdns":          true,
+	"seclists":         true,
+	"wordlists":        true,
+	"templates":        true,
+	"nuclei-templates": true,
+}
+
+// ValidateToolFilter checks that every requested tool or section name is known.
+func ValidateToolFilter(requested []string) error {
+	if len(requested) == 0 {
+		return nil
+	}
+	known := make(map[string]bool, len(sectionAliases)+32)
+	for k := range sectionAliases {
+		known[k] = true
+	}
+	for _, t := range tools.GetAllTools() {
+		known[strings.ToLower(t.Name)] = true
+	}
+	var unknown []string
+	for _, raw := range requested {
+		for _, tok := range strings.Split(raw, ",") {
+			name := strings.ToLower(strings.TrimSpace(tok))
+			if name == "" {
+				continue
+			}
+			if !known[name] {
+				unknown = append(unknown, name)
+			}
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("unknown tool/section filter(s): %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func (c *SetupContext) ensureFilterMap() map[string]bool {
+	if c == nil || len(c.Config.Tools) == 0 {
+		return nil
+	}
+	if c.wantedFilter != nil {
+		return c.wantedFilter
+	}
+	m := make(map[string]bool)
+	for _, raw := range c.Config.Tools {
+		for _, tok := range strings.Split(raw, ",") {
+			if name := strings.ToLower(strings.TrimSpace(tok)); name != "" {
+				m[name] = true
+			}
+		}
+	}
+	c.wantedFilter = m
+	return m
+}
+
+func (c *SetupContext) hasToolFilter() bool {
+	return len(c.ensureFilterMap()) > 0
+}
+
+// WantsAny returns true when no tool filter is active or any alias matches the active filter.
+func (c *SetupContext) WantsAny(aliases ...string) bool {
+	filter := c.ensureFilterMap()
+	if len(filter) == 0 {
+		return true
+	}
+	for _, a := range aliases {
+		if filter[strings.ToLower(strings.TrimSpace(a))] {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *SetupContext) needsGoRuntime() bool {
+	if !c.hasToolFilter() {
+		return true
+	}
+	if c.WantsAny("go", "go_tools", "massdns", "dns") {
+		return true
+	}
+	for _, t := range tools.GoInstallableTools() {
+		if c.WantsAny(t.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *SetupContext) needsPrerequisites() bool {
+	if !c.hasToolFilter() {
+		return true
+	}
+	if c.needsGoRuntime() {
+		return true
+	}
+	return c.WantsAny("python", "python_tools", "cloud_enum", "sublist3r", "rust", "x8")
 }
 
 // RunCommand executes a command with the default timeout, streaming/logging via SetupLogger.
@@ -116,11 +237,20 @@ func logSetupEvent(c *SetupContext, name, detail string, err error) {
 
 // Run executes the complete argus setup workflow. Returns an error if any installer fails.
 func Run(ctx context.Context, cfg RunConfig) error {
+	if err := ValidateToolFilter(cfg.Tools); err != nil {
+		return err
+	}
+	if cfg.ForceReinstall {
+		cfg.ForceUpdate = true
+	}
+
 	start := time.Now()
 
 	title := "Argus Setup"
-	if cfg.ForceUpdate {
-		title = "Argus Setup (update mode — reinstalling all tools)"
+	if cfg.ForceReinstall {
+		title = "Argus Setup (force reinstall — rebuilding tools)"
+	} else if cfg.ForceUpdate {
+		title = "Argus Setup (update mode — updating outdated tools)"
 	}
 	progress.Header(title)
 
@@ -131,49 +261,50 @@ func Run(ctx context.Context, cfg RunConfig) error {
 	}
 
 	setupCtx := &SetupContext{
-		Context: ctx,
-		Config:  cfg,
-		Logger:  logger,
+		Context:     ctx,
+		Config:      cfg,
+		Logger:      logger,
+		InitialPATH: os.Getenv("PATH"),
 	}
 
-	installPrerequisites(ctx, setupCtx)
+	if setupCtx.needsPrerequisites() {
+		installPrerequisites(ctx, setupCtx)
+	}
 
 	ensureSystemGoOnPath()
-	if ok, _ := checkGoVersion(); !ok {
-		progress.ItemFail("Go runtime validation failed", "Please install Go 1.26+ manually")
-		return fmt.Errorf("Go runtime validation failed: Go version >= 1.26 is required")
+	if setupCtx.needsGoRuntime() {
+		if ok, _ := checkGoVersion(); !ok {
+			progress.ItemFail("Go runtime validation failed", "Please install Go 1.26+ manually")
+			return fmt.Errorf("Go runtime validation failed: Go version >= 1.26 is required")
+		}
 	}
 
 	var totalInstalled, totalSkipped, totalFailed int32
-
-	sections := []struct {
-		name string
-		fn   func(*SetupContext) (int, int, int)
-	}{
-		{"go_tools", installGoToolsSection},
-		{"python_tools", installPythonToolsSection},
-		{"x8", installX8Section},
-		{"massdns", installMassDNSSection},
-		{"seclists", installSecListsSection},
-	}
-
-	for _, section := range sections {
+	for _, sec := range setupCtx.enabledSections() {
 		if setupCtx.Context != nil && setupCtx.Context.Err() != nil {
 			break
 		}
-		i, s, f := section.fn(setupCtx)
+		i, s, f := sec(setupCtx)
 		totalInstalled += int32(i)
 		totalSkipped += int32(s)
 		totalFailed += int32(f)
 	}
 
+	if setupCtx.IsForceUpdate() {
+		warnShadowedBinaries(setupCtx)
+	}
+
 	if setupCtx.Logger != nil {
 		setupCtx.Logger.Write("=== Setup Complete ===")
 		setupCtx.Logger.Write("Duration: %s", time.Since(start).Round(time.Second))
-		setupCtx.Logger.Write("Installed: %d, Skipped: %d, Failed: %d", totalInstalled, totalSkipped, totalFailed)
+		setupCtx.Logger.Write("Installed/Updated: %d, Up-to-date/Skipped: %d, Failed: %d", totalInstalled, totalSkipped, totalFailed)
 	}
 
-	progress.Summary(totalInstalled, totalSkipped, totalFailed, time.Since(start))
+	if setupCtx.IsForceUpdate() {
+		progress.UpdateSummary(totalInstalled, totalSkipped, totalFailed, time.Since(start))
+	} else {
+		progress.Summary(totalInstalled, totalSkipped, totalFailed, time.Since(start))
+	}
 	progress.Tip("Ensure $GOPATH/bin is in your $PATH")
 
 	if totalFailed > 0 && logger != nil {
@@ -184,6 +315,30 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		return fmt.Errorf("setup completed with %d failures", totalFailed)
 	}
 	return nil
+}
+
+func (c *SetupContext) enabledSections() []func(*SetupContext) (int, int, int) {
+	var sections []func(*SetupContext) (int, int, int)
+	goAliases := []string{"go", "go_tools", "templates", "nuclei-templates"}
+	for _, t := range tools.GoInstallableTools() {
+		goAliases = append(goAliases, t.Name)
+	}
+	if c.WantsAny(goAliases...) {
+		sections = append(sections, installGoToolsSection)
+	}
+	if c.WantsAny("python", "python_tools", "cloud_enum", "sublist3r") {
+		sections = append(sections, installPythonToolsSection)
+	}
+	if c.WantsAny("rust", "x8") {
+		sections = append(sections, installX8Section)
+	}
+	if c.WantsAny("dns", "massdns") {
+		sections = append(sections, installMassDNSSection)
+	}
+	if !c.Config.SkipSecLists && c.WantsAny("seclists", "wordlists") {
+		sections = append(sections, installSecListsSection)
+	}
+	return sections
 }
 
 // resolveGOPATH returns the resolved GOPATH directory path, or an error if the user home directory cannot be found.

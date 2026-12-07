@@ -185,22 +185,41 @@ func parseConsolidatedSubdomains(filePath string) ([]string, error) {
 	return domains, err
 }
 
-// HttpxResult represents a line from httpx JSON output
-type HttpxResult struct {
-	URL          string   `json:"url"`
-	StatusCode   int      `json:"status_code"`
-	Title        string   `json:"title"`
-	ContentType  string   `json:"content_type"`
-	Technologies []string `json:"tech"`
-	Host         string   `json:"host"`
-	Input        string   `json:"input"`
-	ResponseTime string   `json:"response_time"`
+// HttpxChainItem captures an individual redirect hop returned by httpx -include-chain.
+type HttpxChainItem struct {
+	RequestURL string `json:"request-url"`
+	StatusCode int    `json:"status-code"`
+	Location   string `json:"location"`
 }
 
-// parseHttpxFileWithSource parses httpx JSONL output with a caller-supplied source label.
-func parseHttpxFileWithSource(filePath, targetDomain, source string) ([]database.URLRecord, []string, error) {
-	var urlRecords []database.URLRecord
-	var liveSubs []string
+// HttpxResult represents a line from httpx JSON output
+type HttpxResult struct {
+	URL          string           `json:"url"`
+	StatusCode   int              `json:"status_code"`
+	Title        string           `json:"title"`
+	ContentType  string           `json:"content_type"`
+	Technologies []string         `json:"tech"`
+	Host         string           `json:"host"`
+	Input        string           `json:"input"`
+	ResponseTime string           `json:"response_time"`
+	A            []string         `json:"a"`
+	Location     string           `json:"location"`
+	FinalURL     string           `json:"final_url"`
+	EFQDN        []string         `json:"efqdn"`
+	Chain        []HttpxChainItem `json:"chain"`
+	Header       map[string]any   `json:"header"`
+}
+
+// httpxParseResult captures URL records, live subdomains, and resolved IPs from httpx JSONL.
+type httpxParseResult struct {
+	URLs       []database.URLRecord
+	LiveSubs   []string
+	LiveSubIPs map[string]string
+}
+
+func parseHttpxDetailed(filePath, targetDomain, source string) (*httpxParseResult, error) {
+	res := &httpxParseResult{LiveSubIPs: make(map[string]string)}
+	seenSub := make(map[string]bool)
 
 	err := scanJSONLines(filePath, func(line string) {
 		var result HttpxResult
@@ -222,7 +241,7 @@ func parseHttpxFileWithSource(filePath, targetDomain, source string) ([]database
 			tech = string(techJSON)
 		}
 
-		urlRecords = append(urlRecords, database.URLRecord{
+		res.URLs = append(res.URLs, database.URLRecord{
 			RawURL:      result.URL,
 			StatusCode:  result.StatusCode,
 			ContentType: result.ContentType,
@@ -231,18 +250,36 @@ func parseHttpxFileWithSource(filePath, targetDomain, source string) ([]database
 			Source:      source,
 		})
 
-		// Collect subdomain for live marking
-		subdomain := ""
-		if parsed, err := neturl.Parse(result.URL); err == nil && parsed.Hostname() != "" {
-			subdomain = strings.ToLower(parsed.Hostname())
-		} else {
-			subdomain = utils.NormalizeHostValue(result.Input)
+		firstIP := ""
+		if len(result.A) > 0 {
+			firstIP = strings.TrimSpace(result.A[0])
 		}
-		if subdomain != "" {
-			liveSubs = append(liveSubs, subdomain)
+
+		addLiveHost := func(h string) {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h == "" {
+				return
+			}
+			if targetDomain != "" && !isDomainInScope(h, targetDomain) {
+				return
+			}
+			if !seenSub[h] {
+				seenSub[h] = true
+				res.LiveSubs = append(res.LiveSubs, h)
+			}
+			if firstIP != "" && res.LiveSubIPs[h] == "" {
+				res.LiveSubIPs[h] = firstIP
+			}
+		}
+
+		if parsed, err := neturl.Parse(result.URL); err == nil && parsed.Hostname() != "" {
+			addLiveHost(parsed.Hostname())
+		}
+		if inHost := utils.NormalizeHostValue(result.Input); inHost != "" {
+			addLiveHost(inHost)
 		}
 	})
-	return urlRecords, liveSubs, err
+	return res, err
 }
 
 // NucleiResult represents a line from nuclei JSON output.
@@ -609,10 +646,12 @@ func parseTlsxFile(filePath, targetDomain string) (*tlsxParseResult, error) {
 			return
 		}
 
-		// Extract SANs as new subdomains.
-		sans := result.SANs
-		if len(sans) == 0 {
-			sans = result.SubjectAN
+		// Extract SANs and Subject CN as new subdomains.
+		sans := make([]string, 0, len(result.SANs)+len(result.SubjectAN)+1)
+		sans = append(sans, result.SANs...)
+		sans = append(sans, result.SubjectAN...)
+		if result.SubjectCN != "" {
+			sans = append(sans, result.SubjectCN)
 		}
 		for _, san := range sans {
 			san = strings.ToLower(strings.TrimSpace(san))
@@ -659,19 +698,21 @@ type UncoverResult struct {
 }
 
 // uncoverParseResult carries the parsed output of an uncover JSONL file:
-// subdomains batched by source label, port records, and their counts.
+// subdomains batched by source label, port records, URL records, and their counts.
 type uncoverParseResult struct {
 	SubsBySource map[string][]string
 	Ports        []database.Port
+	URLs         []database.URLRecord
 	SubCount     int
 	PortCount    int
 }
 
 // parseUncoverFile parses uncover JSON output into subdomains (batched by
-// source) and port records.
+// source), port records, and in-scope URL records.
 func parseUncoverFile(filePath, targetDomain string) (*uncoverParseResult, error) {
 	res := &uncoverParseResult{SubsBySource: make(map[string][]string)}
 	seenHosts := make(map[string]bool)
+	seenURLs := make(map[string]bool)
 
 	err := scanJSONLines(filePath, func(line string) {
 		var result UncoverResult
@@ -697,6 +738,17 @@ func parseUncoverFile(filePath, targetDomain string) (*uncoverParseResult, error
 			}
 		}
 
+		// Collect explicit URL if provided and in scope
+		if rawURL := strings.TrimSpace(result.URL); rawURL != "" && utils.IsValidHTTPURL(rawURL) && !seenURLs[rawURL] {
+			if targetDomain == "" || isURLInScope(rawURL, targetDomain) {
+				seenURLs[rawURL] = true
+				res.URLs = append(res.URLs, database.URLRecord{
+					RawURL: rawURL,
+					Source: "uncover",
+				})
+			}
+		}
+
 		// Collect port for batch insert
 		if result.Port >= 1 && result.Port <= 65535 && validNaabuHost(host) && isTargetHostInScope(host, targetDomain) {
 			proto := strings.TrimSpace(result.Protocol)
@@ -708,6 +760,115 @@ func parseUncoverFile(filePath, targetDomain string) (*uncoverParseResult, error
 		}
 	})
 	return res, err
+}
+
+// KatanaFormEndpoint represents an endpoint extracted from Katana JSONL (-fx/-xhr).
+type KatanaFormEndpoint struct {
+	Endpoint database.Endpoint
+	DataType string // urlencode | json
+	HasBody  bool
+}
+
+type katanaRawRecord struct {
+	URL     string `json:"url"`
+	Request struct {
+		Method   string `json:"method"`
+		Endpoint string `json:"endpoint"`
+		URL      string `json:"url"`
+		Body     string `json:"body"`
+		Source   string `json:"source"`
+	} `json:"request"`
+	Response struct {
+		Forms []struct {
+			Action string `json:"action"`
+			Method string `json:"method"`
+		} `json:"forms"`
+	} `json:"response"`
+}
+
+// ParseKatanaJSONL extracts HTTP endpoints (including non-GET forms & XHR) from Katana JSONL output.
+func ParseKatanaJSONL(filePath, targetDomain string) ([]KatanaFormEndpoint, error) {
+	seen := make(map[string]struct{})
+	var out []KatanaFormEndpoint
+
+	err := scanJSONLines(filePath, func(line string) {
+		var rec katanaRawRecord
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			return
+		}
+		extractKatanaRecordEndpoints(&rec, targetDomain, seen, &out)
+	})
+	return out, err
+}
+
+func extractKatanaRecordEndpoints(rec *katanaRawRecord, targetDomain string, seen map[string]struct{}, out *[]KatanaFormEndpoint) {
+	addEp := func(rawURL, method, src string, hasBody bool) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" || !utils.IsValidHTTPURL(rawURL) {
+			return
+		}
+		if targetDomain != "" && !isURLInScope(rawURL, targetDomain) {
+			return
+		}
+		method = normalizeHTTPMethod(method, "GET")
+		key := method + "\x00" + rawURL
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		*out = append(*out, KatanaFormEndpoint{
+			Endpoint: database.Endpoint{URL: rawURL, Method: method, Source: src},
+			HasBody:  hasBody || method == "POST" || method == "PUT" || method == "PATCH",
+		})
+	}
+
+	mainURL := firstNonEmpty(rec.Request.Endpoint, rec.Request.URL, rec.URL)
+	src := "katana"
+	if strings.EqualFold(strings.TrimSpace(rec.Request.Source), "xhr") {
+		src = "katana-xhr"
+	}
+	addEp(mainURL, rec.Request.Method, src, rec.Request.Body != "")
+
+	for _, f := range rec.Response.Forms {
+		action := resolveFormAction(strings.TrimSpace(f.Action), mainURL)
+		m := normalizeHTTPMethod(f.Method, "POST")
+		addEp(action, m, "katana-form", m != "GET")
+	}
+}
+
+func normalizeHTTPMethod(method, fallback string) string {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		return fallback
+	}
+	return m
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func resolveFormAction(action, baseURL string) string {
+	if action == "" {
+		return baseURL
+	}
+	if !strings.HasPrefix(action, "/") || baseURL == "" {
+		return action
+	}
+	base, err := neturl.Parse(baseURL)
+	if err != nil {
+		return action
+	}
+	rel, err := neturl.Parse(action)
+	if err != nil {
+		return action
+	}
+	return base.ResolveReference(rel).String()
 }
 
 // DalfoxResult represents a line from dalfox output

@@ -29,4 +29,24 @@ func (t *ToolBox) RunJsluiceURLs(ctx context.Context, jsFile string, outputFile 
 	return err
 }
 
+// RunJsluiceSecrets extracts secrets and API keys from a local JavaScript file
+// using jsluice's AST-based secrets analyzer. Output is JSON lines written to outputFile.
+func (t *ToolBox) RunJsluiceSecrets(ctx context.Context, jsFile string, outputFile string) error {
+	args := []string{"secrets", jsFile}
+	keepJSON := func(line string) bool {
+		return strings.HasPrefix(strings.TrimSpace(line), "{")
+	}
+	output, err := t.Runner.Run(ctx, ToolJsluice, args,
+		runner.WithNoRetry(),
+		runner.WithStdoutFilterFile(outputFile, keepJSON),
+	)
+	output = utils.FilterOutputLines(output, keepJSON)
+	if output != "" {
+		if writeErr := utils.WriteToFile(outputFile, output); writeErr != nil {
+			return writeErr
+		}
+	}
+	return err
+}
+
 // RunX8WithWordlist discovers hidden HTTP parameters using x8 and the given wordlist.

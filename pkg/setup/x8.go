@@ -2,14 +2,19 @@
 package setup
 
 import (
+	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/vishnu303/argus/pkg/progress"
@@ -20,9 +25,13 @@ const (
 	x8MinBinarySize = 500000 // 500 KB minimum binary size check
 )
 
-// installX8Section checks and installs x8.
-// It first attempts to download the precompiled binary from GitHub Releases.
-// If that fails, it falls back to installing via Cargo.
+var (
+	x8LatestAPIURL   = "https://api.github.com/repos/Sh1Yo/x8/releases/latest"
+	x8ReleaseBaseURL = "https://github.com/Sh1Yo/x8/releases/download"
+	x8SemverRe       = regexp.MustCompile(`v?(\d+\.\d+\.\d+)`)
+)
+
+// installX8Section checks and installs or updates x8 cleanly without overwriting working binaries on failure.
 func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 	progress.Section("[4/6] Rust Tools (x8)", "parameter discovery tool")
 
@@ -30,6 +39,16 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 		if _, err := exec.LookPath("x8"); err == nil {
 			progress.ItemOK("Already installed")
 			return 0, 1, 0
+		}
+	}
+
+	targetTag, online := resolveLatestX8Tag(ctx)
+	if ctx.IsForceUpdate() && !ctx.IsForceReinstall() {
+		if _, err := exec.LookPath("x8"); err == nil && online {
+			if cur := installedX8Version(setupCtx(ctx)); cur != "" && normalizeSemverCore(cur) == normalizeSemverCore(targetTag) {
+				progress.ItemOK(fmt.Sprintf("x8 (%s — up-to-date)", targetTag))
+				return 0, 1, 0
+			}
 		}
 	}
 
@@ -42,52 +61,26 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 	binDir := filepath.Join(localDir, "bin")
 	dst := filepath.Join(binDir, "x8")
 
-	// Ensure bin directory exists
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		progress.ItemFail("x8", "failed to create local bin dir: "+err.Error())
 		return 0, 0, 1
 	}
 
-	// Use single tracker for the entire installation attempt
 	tracker := startSectionTracker(ctx, 1)
 	tracker.Start("installing x8")
 
-	// Try downloading precompiled binary first if on Linux AMD64
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		downloadURL := fmt.Sprintf("https://github.com/Sh1Yo/x8/releases/download/%s/x86_64-linux-x8.gz", x8Version)
-		err := downloadAndDecompressGzip(ctx, downloadURL, dst)
-		if err == nil {
-			// Warn that we did not perform checksum verification but did a size sanity check
-			if ctx.Logger != nil {
-				ctx.Logger.Write("Warning: No checksum verification asset available for x8, performing size sanity check instead")
-			}
-			// Size sanity check
-			if info, statErr := os.Stat(dst); statErr != nil {
-				_ = os.Remove(dst) // clean up partial file
-				tracker.Fail("installing x8", "failed to stat downloaded x8 binary: "+statErr.Error())
-				tracker.StopSpinner()
-				return 0, 0, 1
-			} else if info.Size() < x8MinBinarySize {
-				_ = os.Remove(dst) // clean up partial file
-				tracker.Fail("installing x8", fmt.Sprintf("downloaded x8 binary size is too small: %d bytes", info.Size()))
-				tracker.StopSpinner()
-				return 0, 0, 1
-			}
-
-			tracker.Complete("installing x8")
-			tracker.StopSpinner()
-			logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("URL: %s\nDestination: %s", downloadURL, dst), nil)
-			return 1, 0, 0
-		}
-
-		if ctx.Logger != nil {
-			ctx.Logger.Write("Precompiled x8 download failed: %v; falling back to Cargo build", err)
-		}
+	if tryInstallPrecompiledX8(ctx, binDir, dst, targetTag) {
+		tracker.Complete("installing x8")
+		tracker.StopSpinner()
+		return 1, 0, 0
 	}
 
-	// Fallback to Cargo install
-	err = ctx.RunCommand("x8 (cargo install)", "cargo", "install", "x8", "--root", localDir)
-	if err != nil {
+	// Fallback to Cargo install (--force overwrites existing binary when updating)
+	cargoArgs := []string{"install", "x8", "--root", localDir}
+	if ctx.IsForceUpdate() {
+		cargoArgs = []string{"install", "x8", "--force", "--root", localDir}
+	}
+	if err := ctx.RunCommand("x8 (cargo install)", "cargo", cargoArgs...); err != nil {
 		tracker.Fail("installing x8", err.Error())
 		tracker.StopSpinner()
 		return 0, 0, 1
@@ -96,6 +89,85 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 	tracker.Complete("installing x8")
 	tracker.StopSpinner()
 	return 1, 0, 0
+}
+
+func tryInstallPrecompiledX8(ctx *SetupContext, binDir, dst, tag string) bool {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		return false
+	}
+	downloadURL := fmt.Sprintf("%s/%s/x86_64-linux-x8.gz", strings.TrimRight(x8ReleaseBaseURL, "/"), tag)
+	tmpFile, err := os.CreateTemp(binDir, ".x8.tmp.*")
+	if err != nil {
+		return false
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	if err := downloadAndDecompressGzip(ctx, downloadURL, tmpPath); err != nil {
+		logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("URL: %s; falling back to Cargo", downloadURL), err)
+		return false
+	}
+	if info, statErr := os.Stat(tmpPath); statErr != nil || info.Size() < x8MinBinarySize {
+		logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("staged binary too small or unreadable at %s", tmpPath), statErr)
+		return false
+	}
+	if err := os.Chmod(tmpPath, 0755); err != nil {
+		return false
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("atomic replace failed for %s", dst), err)
+		return false
+	}
+	logSetupEvent(ctx, "x8 (release)", fmt.Sprintf("Tag: %s\nURL: %s\nDestination: %s", tag, downloadURL, dst), nil)
+	return true
+}
+
+func resolveLatestX8Tag(ctx *SetupContext) (string, bool) {
+	reqCtx, cancel := context.WithTimeout(setupCtx(ctx), 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, x8LatestAPIURL, nil)
+	if err != nil {
+		return x8Version, false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := setupHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return x8Version, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return x8Version, false
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload) != nil || strings.TrimSpace(payload.TagName) == "" {
+		return x8Version, false
+	}
+	return strings.TrimSpace(payload.TagName), true
+}
+
+func installedX8Version(ctx context.Context) string {
+	vCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	cmd := exec.CommandContext(vCtx, "x8", "--version")
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return ""
+	}
+	return normalizeSemverCore(out.String())
+}
+
+func normalizeSemverCore(raw string) string {
+	m := x8SemverRe.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
 }
 
 // downloadAndDecompressGzip downloads a gzipped file and extracts it to destination.

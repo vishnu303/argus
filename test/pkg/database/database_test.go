@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/vishnu303/argus/pkg/database"
+	"github.com/vishnu303/argus/pkg/paths"
 )
 
 func TestDatabaseOperations(t *testing.T) {
@@ -548,5 +550,167 @@ func TestStreamVulnerabilities_GroupedOrderAndPurgeOldScansWithIDs(t *testing.T)
 	}
 	if _, err := database.GetScan(sOld.ID); err == nil {
 		t.Errorf("expected scan %d deleted from DB", sOld.ID)
+	}
+}
+
+func initScanTestDB(t *testing.T) int64 {
+	t.Helper()
+	paths.ResetForTest()
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	if err := paths.Init(); err != nil {
+		t.Fatalf("paths.Init: %v", err)
+	}
+	if err := database.Initialize(filepath.Join(tmpDir, "argus.db")); err != nil {
+		t.Fatalf("database.Initialize: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = database.Close()
+	})
+	sc, err := database.CreateScan("example.com", "wildcard", tmpDir, "{}")
+	if err != nil {
+		t.Fatalf("CreateScan: %v", err)
+	}
+	return sc.ID
+}
+
+func TestInsertGFMatches_MergesDistinctEvidence(t *testing.T) {
+	scanID := initScanTestDB(t)
+
+	err := database.InsertGFMatches(scanID, []database.GFMatch{
+		{
+			URL:      "https://app.example.com/app.js",
+			Pattern:  "aws-access-key",
+			Status:   "unverified",
+			Evidence: "AKIA...1111",
+		},
+		{
+			URL:      "https://app.example.com/app.js",
+			Pattern:  "aws-access-key",
+			Status:   "confirmed",
+			Evidence: "AKIA...2222",
+		},
+		{
+			URL:      "https://app.example.com/app.js",
+			Pattern:  "aws-access-key",
+			Status:   "unverified",
+			Evidence: "AKIA...1111",
+		},
+	})
+	if err != nil {
+		t.Fatalf("InsertGFMatches: %v", err)
+	}
+
+	byURL, err := database.GetGFMatchesByScan(scanID)
+	if err != nil {
+		t.Fatalf("GetGFMatchesByScan: %v", err)
+	}
+	matches := byURL["https://app.example.com/app.js"]
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 consolidated gf match row, got %d", len(matches))
+	}
+	if matches[0].Status != "confirmed" {
+		t.Errorf("expected status escalation to confirmed, got %q", matches[0].Status)
+	}
+	if !strings.Contains(matches[0].Evidence, "AKIA...1111") || !strings.Contains(matches[0].Evidence, "AKIA...2222") {
+		t.Errorf("expected both unique evidence snippets preserved, got %q", matches[0].Evidence)
+	}
+	if strings.Count(matches[0].Evidence, "AKIA...1111") != 1 {
+		t.Errorf("expected duplicate evidence snippet to appear once, got %q", matches[0].Evidence)
+	}
+}
+
+func TestUpdateSubdomainsIPBulkAndLiveWithIPs(t *testing.T) {
+	scanID := initScanTestDB(t)
+
+	if err := database.AddSubdomains(scanID, []string{"api.example.com", "cdn.example.com"}, "subfinder"); err != nil {
+		t.Fatalf("AddSubdomains: %v", err)
+	}
+
+	if err := database.UpdateSubdomainsIPBulk(scanID, map[string]string{
+		"api.example.com": "1.2.3.4",
+		"cdn.example.com": "5.6.7.8",
+	}); err != nil {
+		t.Fatalf("UpdateSubdomainsIPBulk: %v", err)
+	}
+
+	subs, err := database.GetSubdomains(scanID)
+	if err != nil {
+		t.Fatalf("GetSubdomains: %v", err)
+	}
+	byDomain := make(map[string]database.Subdomain)
+	for _, s := range subs {
+		byDomain[s.Domain] = s
+	}
+	if byDomain["api.example.com"].IPAddress != "1.2.3.4" || byDomain["api.example.com"].IsLive {
+		t.Errorf("expected non-live subdomain with IP 1.2.3.4, got %+v", byDomain["api.example.com"])
+	}
+
+	if err := database.UpdateSubdomainsLiveWithIPsBulk(scanID, map[string]string{
+		"api.example.com": "9.9.9.9",
+	}); err != nil {
+		t.Fatalf("UpdateSubdomainsLiveWithIPsBulk: %v", err)
+	}
+
+	subs, err = database.GetSubdomains(scanID)
+	if err != nil {
+		t.Fatalf("GetSubdomains after live update: %v", err)
+	}
+	for _, s := range subs {
+		if s.Domain == "api.example.com" {
+			if !s.IsLive || s.IPAddress != "9.9.9.9" {
+				t.Errorf("expected api.example.com live with IP 9.9.9.9, got %+v", s)
+			}
+		}
+		if s.Domain == "cdn.example.com" && s.IsLive {
+			t.Errorf("expected cdn.example.com to remain non-live, got %+v", s)
+		}
+	}
+}
+
+func TestGetRankedURLs_HttpxURLCheckROIBonus(t *testing.T) {
+	scanID := initScanTestDB(t)
+
+	if _, err := database.AddURLsBatch(scanID, []database.URLRecord{
+		{
+			RawURL:     "https://app.example.com/item",
+			StatusCode: 200,
+			Source:     "waybackurls",
+		},
+		{
+			RawURL:     "https://app.example.com/item-live",
+			StatusCode: 200,
+			Source:     "waybackurls,httpx-url-check",
+		},
+	}); err != nil {
+		t.Fatalf("AddURLsBatch: %v", err)
+	}
+
+	ranked, err := database.GetRankedURLs(scanID, 10)
+	if err != nil {
+		t.Fatalf("GetRankedURLs: %v", err)
+	}
+	if len(ranked) != 2 {
+		t.Fatalf("expected 2 ranked URLs, got %d", len(ranked))
+	}
+
+	var waybackScore, liveCheckScore int
+	var liveReasons []string
+	for _, r := range ranked {
+		switch r.URL {
+		case "https://app.example.com/item":
+			waybackScore = r.Score
+		case "https://app.example.com/item-live":
+			liveCheckScore = r.Score
+			liveReasons = r.Reasons
+		}
+	}
+	if liveCheckScore <= waybackScore {
+		t.Errorf("expected waybackurls+httpx-url-check URL score (%d) > waybackurls-only score (%d)", liveCheckScore, waybackScore)
+	}
+	if !slices.ContainsFunc(liveReasons, func(r string) bool {
+		return strings.Contains(r, "historical URL confirmed live by httpx")
+	}) {
+		t.Errorf("expected 'historical URL confirmed live by httpx' in ROI reasons, got %v", liveReasons)
 	}
 }

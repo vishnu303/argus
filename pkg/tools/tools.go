@@ -427,6 +427,21 @@ func (t *ToolBox) uncoverTimeout() time.Duration {
 	return time.Duration(getDefaultToolsConfig().Uncover.Timeout) * time.Second
 }
 
+func (t *ToolBox) uncoverLimit() int {
+	if val := t.config().Uncover.Limit; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Uncover.Limit; def > 0 {
+		return def
+	}
+	return 1000
+}
+
+// UncoverLimit exposes the configured uncover result limit for workflow logging.
+func (t *ToolBox) UncoverLimit() int {
+	return t.uncoverLimit()
+}
+
 func (t *ToolBox) httpxThreads() int {
 	if val := t.config().Httpx.Threads; val > 0 {
 		return val
@@ -519,6 +534,90 @@ func (t *ToolBox) nucleiMaxTimeout() time.Duration {
 		val = getDefaultToolsConfig().Nuclei.MaxTimeout
 	}
 	return time.Duration(val) * time.Minute
+}
+
+func (t *ToolBox) nucleiMaxHostError() int {
+	if val := t.config().Nuclei.MaxHostError; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Nuclei.MaxHostError; def > 0 {
+		return def
+	}
+	return 10
+}
+
+// NucleiDASTMaxURLs returns the configured cap on URLs forwarded to Nuclei DAST.
+func (t *ToolBox) NucleiDASTMaxURLs() int {
+	if val := t.config().Nuclei.DASTMaxURLs; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Nuclei.DASTMaxURLs; def > 0 {
+		return def
+	}
+	return 5000
+}
+
+// NucleiPathScanLimit returns the configured cap on discovered paths for Nuclei exposure/path scanning.
+func (t *ToolBox) NucleiPathScanLimit() int {
+	if val := t.config().Nuclei.PathScanLimit; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Nuclei.PathScanLimit; def > 0 {
+		return def
+	}
+	return 200
+}
+
+// FfufMaxHosts returns the configured cap on live hosts for directory fuzzing.
+func (t *ToolBox) FfufMaxHosts() int {
+	if val := t.config().Ffuf.MaxHosts; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Ffuf.MaxHosts; def > 0 {
+		return def
+	}
+	return 1000
+}
+
+// FfufBaseDirCap returns the max number of discovered parent paths per host to fuzz beyond root.
+func (t *ToolBox) FfufBaseDirCap() int {
+	if val := t.config().Ffuf.BaseDirCap; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().Ffuf.BaseDirCap; def > 0 {
+		return def
+	}
+	return 3
+}
+
+// FfufExtensions returns configured high-value file extensions for targeted fuzzing.
+func (t *ToolBox) FfufExtensions() []string {
+	if exts := t.config().Ffuf.Extensions; len(exts) > 0 {
+		return exts
+	}
+	return getDefaultToolsConfig().Ffuf.Extensions
+}
+
+// X8MaxTargets returns the configured cap on URLs passed to x8 parameter discovery.
+func (t *ToolBox) X8MaxTargets() int {
+	if val := t.config().X8.MaxTargets; val > 0 {
+		return val
+	}
+	if def := getDefaultToolsConfig().X8.MaxTargets; def > 0 {
+		return def
+	}
+	return 150
+}
+
+// X8BodyDiscoveryEnabled returns true when x8 should also test POST body parameters on top routes.
+func (t *ToolBox) X8BodyDiscoveryEnabled() bool {
+	if val := t.config().X8.BodyDiscovery; val != nil {
+		return *val
+	}
+	if def := getDefaultToolsConfig().X8.BodyDiscovery; def != nil {
+		return *def
+	}
+	return true
 }
 
 func (t *ToolBox) dastAggression() string {
