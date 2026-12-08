@@ -280,3 +280,43 @@ func TestNewJSSecretValidationClient_StrictTLSAndProxyRouting(t *testing.T) {
 		t.Errorf("expected explicit proxy %q, got %v", wantProxy, pURL)
 	}
 }
+
+func TestValidateJSSecrets_UnmappedPatternsDoNotStarveValidatable(t *testing.T) {
+	stripeCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stripeCalled = true
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	findings := make([]wildcard_flow.SecretFinding, 0, 21)
+	for i := 0; i < 20; i++ {
+		findings = append(findings, wildcard_flow.SecretFinding{
+			URL:     fmt.Sprintf("https://example.com/app%d.js", i),
+			Pattern: "generic-secret",
+			Status:  "unverified",
+			Context: "secret = 1234567890abcdef1234567890",
+		})
+	}
+	findings = append(findings, wildcard_flow.SecretFinding{
+		URL:     "https://example.com/pay.js",
+		Pattern: "stripe",
+		Status:  "unverified",
+		Context: "key: sk_live_51HexampleSecretToken12345",
+	})
+
+	wildcard_flow.ValidateJSSecretsForTest(&wildcard_flow.Ctx{}, newRewriteClient(srv), false, 3, findings)
+	if !stripeCalled {
+		t.Error("expected stripe finding to rank above unmapped generic-secret findings under ValidateLimit=3")
+	}
+	if findings[0].Pattern != "stripe" {
+		t.Errorf("expected validatable stripe pattern sorted first, got %q", findings[0].Pattern)
+	}
+}
+
+func TestNewJSHTTPClient_NilSafe(t *testing.T) {
+	client := wildcard_flow.NewJSHTTPClientForTest(nil)
+	if client == nil {
+		t.Fatal("expected non-nil HTTP client for nil Ctx")
+	}
+}

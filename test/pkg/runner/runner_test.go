@@ -266,3 +266,56 @@ exit 1
 		t.Errorf("expected attempt 1 line to remain intact after failing retry, got %q", got)
 	}
 }
+
+func TestTranslatePathsForDocker_RelativePathsAndPreserveDomains(t *testing.T) {
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Create relative scan output dir matching target name (`example.com/`) plus relative wordlist/resolver files.
+	if err := os.MkdirAll(filepath.Join("example.com", "intermediate_files"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("example.com", "intermediate_files", "subs.txt"), []byte("a.example.com\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("words.txt", []byte("admin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("extra", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("extra", "resolvers.txt"), []byte("1.1.1.1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{
+		"-d", "example.com",
+		"-o", filepath.Join("example.com", "intermediate_files", "out.txt"),
+		"-w", "./words.txt",
+		"-r", "extra/resolvers.txt",
+	}
+
+	translated, extraMounts := runner.TranslatePathsForDocker(args, "example.com")
+	if translated[1] != "example.com" {
+		t.Errorf("expected bare domain after -d to stay untouched even when ./example.com/ dir exists, got %q", translated[1])
+	}
+	if translated[3] != "/data/intermediate_files/out.txt" {
+		t.Errorf("expected relative output path translated to /data/..., got %q", translated[3])
+	}
+	if !strings.HasPrefix(translated[5], "/ext/") || !strings.HasSuffix(translated[5], "/words.txt") {
+		t.Errorf("expected relative wordlist after -w mounted under /ext, got %q", translated[5])
+	}
+	if !strings.HasPrefix(translated[7], "/ext/") || !strings.HasSuffix(translated[7], "/resolvers.txt") {
+		t.Errorf("expected relative resolver path mounted under /ext, got %q", translated[7])
+	}
+	if len(extraMounts) != 2 {
+		t.Fatalf("expected 2 read-only extra mounts, got %d (%v)", len(extraMounts), extraMounts)
+	}
+}

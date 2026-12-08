@@ -398,3 +398,22 @@ func TestCLISetupFlags(t *testing.T) {
 		t.Fatalf("setup --help failed: %v", err)
 	}
 }
+
+func TestBuildResumeWildcardConfig_RestoresGenerateReport(t *testing.T) {
+	state := &scan.State{Target: "example.com", ResultDir: "/tmp/res"}
+
+	cfgNoReport := cli.BuildResumeWildcardConfigForTest(1, state, []byte(`{"generate_report":false}`))
+	if cfgNoReport.GenerateReport {
+		t.Error("expected GenerateReport=false to be preserved on resume")
+	}
+
+	cfgReportTrue := cli.BuildResumeWildcardConfigForTest(1, state, []byte(`{"generate_report":true}`))
+	if !cfgReportTrue.GenerateReport {
+		t.Error("expected GenerateReport=true when persisted as true")
+	}
+
+	cfgLegacy := cli.BuildResumeWildcardConfigForTest(1, state, []byte(`{"skip_amass":true}`))
+	if !cfgLegacy.GenerateReport {
+		t.Error("expected legacy state omitting generate_report to default to true")
+	}
+}

@@ -87,3 +87,21 @@ func TestHandleSignals_Signal(t *testing.T) {
 		t.Error("timed out waiting for SIGINT/Interrupt to cancel context")
 	}
 }
+
+func TestNewInfra_ResolvesEnvAPIKeys(t *testing.T) {
+	t.Setenv("SHODAN_API_KEY", "shodan_from_env")
+	t.Setenv("FOFA_KEY", "fofa_from_env")
+	t.Setenv("FOFA_EMAIL", "sec@example.com")
+
+	cfg := config.DefaultConfig()
+	infra := orchestrate.NewInfra("native", false, cfg)
+	if !infra.ToolBox.HasUncoverKeys() {
+		t.Fatal("expected ToolBox.HasUncoverKeys() to be true when env vars provide Uncover keys")
+	}
+	if infra.ToolBox.APIKeys == nil || infra.ToolBox.APIKeys.Shodan != "shodan_from_env" {
+		t.Fatalf("expected resolved Shodan key on ToolBox, got %+v", infra.ToolBox.APIKeys)
+	}
+	if cfg.APIKeys.Shodan != "" || cfg.APIKeys.Fofa != "" {
+		t.Errorf("NewInfra must not mutate cfg.APIKeys in place, got %+v", cfg.APIKeys)
+	}
+}

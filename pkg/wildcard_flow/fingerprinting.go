@@ -3,6 +3,7 @@ package wildcard_flow
 import (
 	"context"
 	"encoding/json"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,7 +40,8 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 
 	// 1. HTTPX Tech Detection — reuse Step 9 / reprobe fingerprints in HttpxOut
 	// when present, only probing any live hosts missing from HttpxOut.
-	if utils.FileExists(c.F.HttpxLiveHosts) {
+	liveHostCount, _ := utils.CountFileLines(c.F.HttpxLiveHosts)
+	if liveHostCount > 0 {
 		runTechFingerprinting(c)
 		if c.ScanID > 0 && utils.FileExists(c.F.HttpxTechOut) {
 			if _, err := ingest.ParseHttpxOutput(c.ScanID, c.F.HttpxTechOut); err != nil {
@@ -55,7 +57,7 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 	}
 
 	// 2. Nuclei WAF Detection
-	if utils.FileExists(c.F.HttpxLiveHosts) {
+	if liveHostCount > 0 {
 		logger.ToolStart("Nuclei WAF Detection")
 
 		// Snapshot known vulnerabilities to avoid duplicate notifications on resume
@@ -67,7 +69,7 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 		}); err != nil {
 			if err == ErrToolSkipped {
 				wafSkipped = true
-			} else {
+			} else if !c.cancelled() {
 				c.markStepFailedSafe("tech_waf_fingerprinting", err)
 				logger.ToolFail("Nuclei WAF Detection", err.Error())
 			}
@@ -81,7 +83,7 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 			}
 			logger.Result(count, "WAF/firewall products identified%s", label)
 
-			if count > 0 && c.Notifier != nil {
+			if count > 0 && c.Notifier != nil && !c.cancelled() {
 				sendWafNotifications(c, notify.Finding{
 					Target:    c.Domain,
 					Type:      "waf",
@@ -89,6 +91,8 @@ func stepFingerprinting(c *Ctx) flowkit.StepResult {
 				}, knownVulnIDs)
 			}
 		}
+	} else {
+		logger.ToolSkip("Nuclei WAF Detection", "no live hosts")
 	}
 
 	// 3. Log detailed findings summary
@@ -108,7 +112,7 @@ func runTechFingerprinting(c *Ctx) {
 		return
 	}
 
-	covered, reusedLines := collectExistingHttpxTechLines(c.F.HttpxOut)
+	covered, reusedLines := collectExistingHttpxTechLines(c, c.F.HttpxOut)
 	var missing []string
 	for _, h := range liveHosts {
 		key := strings.ToLower(strings.TrimSpace(h))
@@ -161,7 +165,7 @@ func runTechFingerprinting(c *Ctx) {
 	if err := runWithSkip(c, "httpx-tech", func(sCtx context.Context) error {
 		return c.Tb.RunHttpxFingerprint(sCtx, inputPath, outTarget)
 	}); err != nil {
-		if err != ErrToolSkipped {
+		if err != ErrToolSkipped && !c.cancelled() {
 			c.markStepFailedSafe("tech_waf_fingerprinting", err)
 			logger.ToolFail("HTTPX Tech Detection", err.Error())
 		}
@@ -172,9 +176,9 @@ func runTechFingerprinting(c *Ctx) {
 	}
 }
 
-func collectExistingHttpxTechLines(httpxOutPath string) (map[string]bool, []string) {
+func collectExistingHttpxTechLines(c *Ctx, httpxOutPath string) (map[string]bool, []string) {
 	covered := make(map[string]bool)
-	if !utils.FileExists(httpxOutPath) {
+	if httpxOutPath == "" || !utils.FileExists(httpxOutPath) {
 		return covered, nil
 	}
 	f, err := os.Open(httpxOutPath)
@@ -197,6 +201,9 @@ func collectExistingHttpxTechLines(httpxOutPath string) (map[string]bool, []stri
 		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.URL == "" {
 			continue
 		}
+		if parsed, pErr := neturl.Parse(strings.TrimSpace(rec.URL)); pErr != nil || !c.urlInScope(parsed) {
+			continue
+		}
 		covered[strings.ToLower(strings.TrimSpace(rec.URL))] = true
 		if !seenLine[line] {
 			seenLine[line] = true
@@ -204,28 +211,6 @@ func collectExistingHttpxTechLines(httpxOutPath string) (map[string]bool, []stri
 		}
 	}
 	return covered, lines
-}
-
-func appendFileLines(srcPath, dstPath string) {
-	in, err := os.Open(srcPath)
-	if err != nil {
-		return
-	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dstPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return
-	}
-	defer out.Close()
-
-	scanner := utils.NewLargeScanner(in)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			_, _ = out.WriteString(line + "\n")
-		}
-	}
 }
 
 // sendWafNotifications sends alerts explicitly for WAF findings

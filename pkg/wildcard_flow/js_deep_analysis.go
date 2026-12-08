@@ -122,19 +122,12 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 
 	// On user skip or cancellation, save partial output (validating secrets when non-cancelled) and exit gracefully
 	if userSkipped.Load() {
-		if !c.cancelled() && len(agg.secretFindings) > 0 {
-			secretClient := newJSSecretValidationClient(c)
-			validateJSSecrets(c, secretClient, cfg, agg.secretFindings)
-		}
-		logger.Skip("Skipped JS Deep Analysis — saving %d endpoints, %d secrets collected so far", len(agg.endpoints), len(agg.secretFindings))
-		writeJSPartialOutput(c, agg.endpoints, agg.secretFindings, agg.subdomains, agg.filesFetched, agg.mapsFetched, agg.totalBytes)
-		persistJSPartialFindingsToDB(c, agg.secretFindings)
-		c.markStepCompleteIfNoFailure("js_deep_analysis")
-		return flowkit.StepResult{Cancelled: c.cancelled()}
+		return finalizeJSPartialOnSkip(c, cfg, agg)
 	}
 	if c.cancelled() {
 		writeJSPartialOutput(c, agg.endpoints, agg.secretFindings, agg.subdomains, agg.filesFetched, agg.mapsFetched, agg.totalBytes)
 		persistJSPartialFindingsToDB(c, agg.secretFindings)
+		syncDBSubdomainsToConsolidated(c)
 		return flowkit.StepResult{Cancelled: true}
 	}
 
@@ -176,6 +169,27 @@ func stepJSDeepAnalysis(c *Ctx) flowkit.StepResult {
 
 	logger.Info("Processed %d JS files (%.2f MB) and %d source maps", agg.filesFetched, float64(agg.totalBytes)/(1024*1024), agg.mapsFetched)
 
+	c.markStepCompleteIfNoFailure("js_deep_analysis")
+	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+func finalizeJSPartialOnSkip(c *Ctx, cfg jsAnalysisDefaults, agg *jsAnalysisAgg) flowkit.StepResult {
+	freshJSSubs := filterNewConsolidatedSubs(c, agg.subdomains)
+	if !c.cancelled() && len(agg.secretFindings) > 0 {
+		secretClient := newJSSecretValidationClient(c)
+		validateJSSecrets(c, secretClient, cfg, agg.secretFindings)
+	}
+	logger.Skip("Skipped JS Deep Analysis — saving %d endpoints, %d secrets collected so far", len(agg.endpoints), len(agg.secretFindings))
+	writeJSPartialOutput(c, agg.endpoints, agg.secretFindings, agg.subdomains, agg.filesFetched, agg.mapsFetched, agg.totalBytes)
+	persistJSPartialFindingsToDB(c, agg.secretFindings)
+	if !c.cancelled() {
+		if len(freshJSSubs) > 0 {
+			reprobeJSSubdomains(c, freshJSSubs)
+		}
+		syncDBSubdomainsToConsolidated(c)
+		confirmedCount := logJSSecretSummary(agg.secretFindings)
+		notifyConfirmedJSSecrets(c, agg.secretFindings, confirmedCount)
+	}
 	c.markStepCompleteIfNoFailure("js_deep_analysis")
 	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
@@ -352,7 +366,7 @@ func newJSHTTPClient(c *Ctx) *http.Client {
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 10,
 	}
-	if c.Proxy != "" {
+	if c != nil && c.Proxy != "" {
 		if proxyURL, err := url.Parse(c.Proxy); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
@@ -367,7 +381,7 @@ func newJSHTTPClient(c *Ctx) *http.Client {
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
 			}
-			if !c.hostInScope(req.URL.Hostname()) {
+			if c != nil && !c.hostInScope(req.URL.Hostname()) {
 				return http.ErrUseLastResponse
 			}
 			return nil
@@ -385,7 +399,7 @@ func newJSSecretValidationClient(c *Ctx) *http.Client {
 		MaxIdleConns:        20,
 		MaxIdleConnsPerHost: 5,
 	}
-	if !c.AutoProxy && c.Proxy != "" {
+	if c != nil && !c.AutoProxy && c.Proxy != "" {
 		if proxyURL, err := url.Parse(c.Proxy); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
@@ -478,7 +492,7 @@ func (agg *jsAnalysisAgg) analyzeJSFile(c *Ctx, fetchCtx context.Context, client
 		agg.mapsFetched++
 		agg.mu.Unlock()
 		mapSecrets = scanSourceMapContent(mapBody, jsURL)
-		mapEndpoints = extractEndpointsFromSourceMap(mapBody)
+		mapEndpoints = extractEndpointsFromSourceMap(mapBody, jsURL, c)
 		mapSubs = extractSubdomainsFromSourceMap(mapBody, c.Domain)
 	}
 
@@ -508,22 +522,33 @@ var secretValidationPriority = map[string]int{
 	"jwt":           6,
 }
 
+func secretPatternPriority(pattern string) int {
+	if prio, ok := secretValidationPriority[pattern]; ok {
+		return prio
+	}
+	return len(secretValidationPriority) + 100
+}
+
 // validateJSSecrets runs live validation against provider APIs for the top
 // secret findings. Findings are sorted in place (validation mutates them)
 // so confirmed statuses flow through to persistence and notifications.
 func validateJSSecrets(c *Ctx, client *http.Client, cfg jsAnalysisDefaults, secretFindings []secretFinding) {
-	if cfg.SkipValidation || len(secretFindings) == 0 {
+	if cfg.SkipValidation || len(secretFindings) == 0 || cfg.ValidateLimit <= 0 {
 		return
 	}
 	validateLimit := cfg.ValidateLimit
 	if validateLimit > len(secretFindings) {
 		validateLimit = len(secretFindings)
 	}
+	ctx := context.Background()
+	if c != nil && c.GoCtx != nil {
+		ctx = c.GoCtx
+	}
 	logger.ToolStart("Secret Validation")
 	slices.SortStableFunc(secretFindings, func(a, b secretFinding) int {
-		return cmp.Compare(secretValidationPriority[a.Pattern], secretValidationPriority[b.Pattern])
+		return cmp.Compare(secretPatternPriority(a.Pattern), secretPatternPriority(b.Pattern))
 	})
-	validateSecrets(c.GoCtx, client, secretFindings[:validateLimit])
+	validateSecrets(ctx, client, secretFindings[:validateLimit])
 }
 
 // writeJSOutputFiles deduplicates and writes endpoints, secrets, and

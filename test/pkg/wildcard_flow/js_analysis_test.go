@@ -1,8 +1,12 @@
 package wildcard_flow_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -174,5 +178,60 @@ echo '{"kind":"AWSAccessKey","severity":"low","data":{"key":"AKIA1234567890ABCDE
 	findings := wildcard_flow.RunJsluiceSecretsOnContent(c, context.Background(), []byte("var k='AKIA1234567890ABCDEF';"), "https://app.example.com/app.js")
 	if len(findings) == 0 {
 		t.Fatal("expected jsluice secret finding from content")
+	}
+}
+
+func TestExtractEndpointsFromSourceMap_ResolvesOriginAndScope(t *testing.T) {
+	mapJSON := `{"version":3,"sources":["https://other.org/api/v1/leak","/v1/users"],"sourcesContent":["const x = '/api/v2/orders';"]}`
+	c := &wildcard_flow.Ctx{RunConfig: wildcard_flow.RunConfig{Domain: "example.com"}}
+	eps := wildcard_flow.ExtractEndpointsFromSourceMapForTest([]byte(mapJSON), "https://app.example.com/static/app.js", c)
+
+	if slices.Contains(eps, "https://other.org/api/v1/leak") {
+		t.Errorf("expected off-scope source map URL excluded, got %v", eps)
+	}
+	if !slices.Contains(eps, "https://app.example.com/v1/users") || !slices.Contains(eps, "https://app.example.com/api/v2/orders") {
+		t.Errorf("expected endpoints resolved against app.example.com origin, got %v", eps)
+	}
+}
+
+func TestFetchJSFile_RejectsHTMLFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/spa.js" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<!DOCTYPE html><html><body>SPA</body></html>")
+			return
+		}
+		if r.URL.Path == "/sniff.js" {
+			_, _ = io.WriteString(w, "  <html lang=\"en\"><body>Fallback</body></html>")
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = io.WriteString(w, "console.log('ok');")
+	}))
+	defer srv.Close()
+
+	client := srv.Client()
+	ctx := context.Background()
+	if body := wildcard_flow.FetchJSFileForTest(nil, ctx, client, srv.URL+"/spa.js", 1024*1024); body != nil {
+		t.Errorf("expected text/html response rejected, got %q", string(body))
+	}
+	if body := wildcard_flow.FetchJSFileForTest(nil, ctx, client, srv.URL+"/sniff.js", 1024*1024); body != nil {
+		t.Errorf("expected <html body without content-type rejected, got %q", string(body))
+	}
+	if body := wildcard_flow.FetchJSFileForTest(nil, ctx, client, srv.URL+"/ok.js", 1024*1024); string(body) != "console.log('ok');" {
+		t.Errorf("expected valid JS body accepted, got %q", string(body))
+	}
+}
+
+func TestExtractInlineSourceMap_Beyond2MB(t *testing.T) {
+	mapJSON := `{"version":3,"sources":["src/app.ts"]}`
+	b64 := base64.StdEncoding.EncodeToString([]byte(mapJSON))
+	directive := []byte("//# sourceMappingURL=data:application/json;base64," + b64 + "\n")
+	padding := bytes.Repeat([]byte("a"), 2*1024*1024+1024)
+	jsBody := append(directive, padding...)
+
+	decoded := wildcard_flow.ExtractInlineSourceMap(jsBody, 1024*1024)
+	if string(decoded) != mapJSON {
+		t.Fatalf("expected inline source map extracted past 2MB tail window, got %q", string(decoded))
 	}
 }

@@ -56,7 +56,8 @@ func NewInfra(mode string, verbose bool, cfg *config.Config) Infra {
 	if cfg != nil {
 		tb.WithGeneral(&cfg.General)
 		tb.WithRateLimits(&cfg.RateLimits)
-		tb.WithAPIKeys(&cfg.APIKeys)
+		resolvedKeys := cfg.ResolvedAPIKeys()
+		tb.WithAPIKeys(&resolvedKeys)
 	}
 
 	// ── Notifier ─────────────────────────────────────────────

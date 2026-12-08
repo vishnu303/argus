@@ -732,6 +732,30 @@ var apiKeyEnvMap = map[string]string{
 	"zoomeye_email":  "ZOOMEYE_EMAIL",
 }
 
+// ResolvedAPIKeys returns a copy of APIKeys with empty fields populated from
+// environment variables (config values always win per field). Calling this instead
+// of mutating c.APIKeys prevents env-var secrets from being written on Save().
+func (c *Config) ResolvedAPIKeys() APIKeysConfig {
+	if c == nil {
+		return APIKeysConfig{}
+	}
+	resolved := c.APIKeys
+	resolved.GitHub = c.lookupFieldOrEnv(resolved.GitHub, "github")
+	resolved.Shodan = c.lookupFieldOrEnv(resolved.Shodan, "shodan")
+	resolved.SecurityTrails = c.lookupFieldOrEnv(resolved.SecurityTrails, "securitytrails")
+	resolved.VirusTotal = c.lookupFieldOrEnv(resolved.VirusTotal, "virustotal")
+	resolved.Chaos = c.lookupFieldOrEnv(resolved.Chaos, "chaos")
+	resolved.CensysID = c.lookupFieldOrEnv(resolved.CensysID, "censys_id")
+	resolved.CensysSecret = c.lookupFieldOrEnv(resolved.CensysSecret, "censys_secret")
+	resolved.Fofa = c.lookupFieldOrEnv(resolved.Fofa, "fofa")
+	resolved.FofaEmail = c.lookupFieldOrEnv(resolved.FofaEmail, "fofa_email")
+	resolved.Quake = c.lookupFieldOrEnv(resolved.Quake, "quake")
+	resolved.QuakeEmail = c.lookupFieldOrEnv(resolved.QuakeEmail, "quake_email")
+	resolved.ZoomEye = c.lookupFieldOrEnv(resolved.ZoomEye, "zoomeye")
+	resolved.ZoomEyeEmail = c.lookupFieldOrEnv(resolved.ZoomEyeEmail, "zoomeye_email")
+	return resolved
+}
+
 // GetAPIKey retrieves an API key from config or environment.
 // Config values win over environment variables per field; paired providers
 // (censys, fofa, quake, zoomeye) combine values resolved from either config or env.

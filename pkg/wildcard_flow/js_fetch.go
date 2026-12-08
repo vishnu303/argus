@@ -54,15 +54,45 @@ func fetchJSFile(c *Ctx, fetchCtx context.Context, client *http.Client, jsURL st
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK || !isAcceptableJSContentType(resp.Header.Get("Content-Type")) {
 		return nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
-	if err != nil || len(body) == 0 {
+	if err != nil || len(body) == 0 || looksLikeHTMLBody(body) {
 		return nil
 	}
 	return body
+}
+
+func isAcceptableJSContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if ct == "" {
+		return true
+	}
+	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml+xml") ||
+		strings.Contains(ct, "application/pdf") || strings.Contains(ct, "application/octet-stream") {
+		return false
+	}
+	for _, prefix := range []string{"image/", "video/", "audio/", "font/"} {
+		if strings.HasPrefix(ct, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeHTMLBody(body []byte) bool {
+	sample := body
+	if len(sample) > 64 {
+		sample = sample[:64]
+	}
+	trimmed := bytes.TrimLeft(sample, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false
+	}
+	return (len(trimmed) >= 14 && bytes.EqualFold(trimmed[:14], []byte("<!doctype html"))) ||
+		(len(trimmed) >= 5 && bytes.EqualFold(trimmed[:5], []byte("<html")))
 }
 
 // sourceMappingURLRe matches the source map directive comment
@@ -150,11 +180,7 @@ func extractInlineSourceMap(body []byte, maxBytes int64) []byte {
 	if len(body) == 0 {
 		return nil
 	}
-	tail := body
-	if len(tail) > 2*1024*1024 {
-		tail = tail[len(tail)-2*1024*1024:]
-	}
-	m := sourceMappingURLRe.FindSubmatch(tail)
+	m := sourceMappingURLRe.FindSubmatch(body)
 	if m == nil {
 		return nil
 	}

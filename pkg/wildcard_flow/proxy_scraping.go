@@ -15,6 +15,7 @@ package wildcard_flow
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -44,6 +45,8 @@ func stepProxyScraping(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
+	c.AutoProxyActive = true
+
 	// ── Resume check ────────────────────────────────────────
 	if skipped, cancelled := c.resumeOrSkip(stepName, "Proxy Scraping + Rotation (mubeng)"); skipped {
 		if !cancelled && c.AutoProxy && c.Proxy == "" && c.hasPendingStepsAfter(stepName) {
@@ -51,6 +54,9 @@ func stepProxyScraping(c *Ctx) flowkit.StepResult {
 		}
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
+
+	// Clear any stale proxy_pool.txt from an earlier unrelated scan of the same target.
+	removeFileIfExists(c.F.ProxyPool)
 
 	c.runProxyScrapingAndRotation()
 
@@ -161,10 +167,12 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 		return proxy_scraping.RunHarvest(sCtx, harvestCfg)
 	})
 	if harvestErr != nil && !harvestSkipped {
+		c.ProxyLastRefreshed = time.Now()
 		logger.ToolFail("Proxy Scraping", harvestErr.Error())
 		return
 	}
 	if result == nil || result.TotalValid == 0 {
+		c.ProxyLastRefreshed = time.Now()
 		logger.ToolSkip("Proxy Scraping", "no valid proxies found")
 		return
 	}
@@ -180,7 +188,14 @@ func (c *Ctx) runProxyScrapingAndRotation() {
 		result.TotalScraped, result.TotalValid, label,
 		result.Duration.Round(time.Second))
 
-	c.startRotatorWithPool(result.ProxyListFile, "", result.TotalValid, false)
+	poolFile := result.ProxyListFile
+	if poolFile == "" {
+		poolFile = c.F.ProxyPool
+	}
+	c.startRotatorWithPool(poolFile, "", result.TotalValid, false)
+	if harvestErr != nil || result.TotalValid == 0 || c.Rotator == nil {
+		c.ProxyLastRefreshed = time.Now()
+	}
 }
 
 func (c *Ctx) runHarvestWithSkip(label string, fn func(context.Context) (*proxy_scraping.HarvestResult, error)) (*proxy_scraping.HarvestResult, bool, error) {
@@ -207,15 +222,20 @@ func (c *Ctx) runHarvestWithSkip(label string, fn func(context.Context) (*proxy_
 }
 
 func (c *Ctx) startRotatorWithPool(poolFile, listenAddr string, validCount int, resumed bool) {
+	if c.AutoProxy {
+		c.AutoProxyActive = true
+	}
 	logger.ToolStart("mubeng")
 	rotatorCfg := c.proxyRotatorConfig(poolFile, listenAddr)
 	rotator, err := proxy_scraping.StartRotator(c.GoCtx, rotatorCfg)
 	if err != nil {
+		c.ProxyLastRefreshed = time.Now()
 		logger.ToolFail("mubeng", err.Error())
 		return
 	}
 
 	c.Rotator = rotator
+	c.AutoProxyActive = true
 	c.ProxyLastRefreshed = time.Now()
 	c.applyRotatorProxy(rotator.ProxyURL)
 
@@ -242,6 +262,9 @@ func (c *Ctx) applyRotatorProxy(proxyURL string) {
 }
 
 func (c *Ctx) restoreProxyRotatorOnResume() {
+	if c.AutoProxy && c.Proxy == "" {
+		c.AutoProxyActive = true
+	}
 	if !utils.FileExists(c.F.ProxyPool) {
 		logger.Info("  Proxy pool file not found on resume — re-scraping proxies...")
 		c.runProxyScrapingAndRotation()
@@ -255,44 +278,114 @@ func (c *Ctx) restoreProxyRotatorOnResume() {
 		return
 	}
 
+	info, statErr := os.Stat(c.F.ProxyPool)
+	interval := c.proxyRefreshInterval()
+	if statErr == nil && interval > 0 && time.Since(info.ModTime()) >= interval {
+		logger.Info("  Saved proxy pool is older than %s — revalidating before resume...", interval)
+		harvestCfg := c.proxyHarvestConfig()
+		res, skipped, err := c.runHarvestWithSkip("proxy pool revalidate", func(sCtx context.Context) (*proxy_scraping.HarvestResult, error) {
+			return proxy_scraping.RevalidateOrRefreshPool(sCtx, harvestCfg, c.F.ProxyPool, minHealthyProxies)
+		})
+		if (err == nil || skipped) && res != nil && res.TotalValid > 0 {
+			poolFile := res.ProxyListFile
+			if poolFile == "" {
+				poolFile = c.F.ProxyPool
+			}
+			if utils.FileExists(poolFile) {
+				c.ProxyTotalValid = res.TotalValid
+				c.startRotatorWithPool(poolFile, "", res.TotalValid, true)
+				return
+			}
+		}
+		if c.cancelled() {
+			return
+		}
+		logger.Warning("  Proxy revalidation did not yield a fresh pool — falling back to existing pool")
+		lines, _ = utils.CountFileLines(c.F.ProxyPool)
+		info, statErr = os.Stat(c.F.ProxyPool)
+	}
+
+	if lines == 0 || !utils.FileExists(c.F.ProxyPool) {
+		c.ProxyLastRefreshed = time.Now()
+		logger.Warning("  No valid proxy pool available — will retry refresh later")
+		return
+	}
+
 	c.startRotatorWithPool(c.F.ProxyPool, "", lines, true)
+	if c.Rotator != nil && statErr == nil {
+		c.ProxyLastRefreshed = info.ModTime()
+	}
+}
+
+const proxyFailureRetryCooldown = 5 * time.Minute
+
+func (c *Ctx) needsProxyRefresh(interval time.Duration) bool {
+	if c.Rotator == nil {
+		if !c.AutoProxyActive {
+			return false
+		}
+		cooldown := proxyFailureRetryCooldown
+		if interval > 0 && interval < cooldown {
+			cooldown = interval
+		}
+		if !c.ProxyLastRefreshed.IsZero() && time.Since(c.ProxyLastRefreshed) < cooldown {
+			return false
+		}
+		logger.Info("Attempting to recover rotating proxy after previous refresh failure...")
+		return true
+	}
+
+	alive := c.Rotator.IsAlive()
+	stale := interval > 0 && !c.ProxyLastRefreshed.IsZero() && time.Since(c.ProxyLastRefreshed) >= interval
+	if alive && !stale {
+		return false
+	}
+	if !alive {
+		logger.Warning("Rotating proxy stopped unexpectedly — revalidating proxy pool...")
+		c.stopRotator()
+	} else {
+		logger.Info("Proxy pool refresh interval (%s) reached — revalidating proxies...", interval)
+	}
+	return true
 }
 
 // ensureFreshProxy keeps the auto-proxy rotator healthy during long scans by
 // checking process liveness and revalidating/refreshing the proxy pool once
 // the configured refresh interval elapses.
 func (c *Ctx) ensureFreshProxy() {
-	if c == nil || !c.AutoProxy || c.Rotator == nil || c.cancelled() {
+	if c == nil || !c.AutoProxy || c.cancelled() {
+		return
+	}
+	if !c.needsProxyRefresh(c.proxyRefreshInterval()) {
 		return
 	}
 
-	alive := c.Rotator.IsAlive()
-	interval := c.proxyRefreshInterval()
-	stale := interval > 0 && !c.ProxyLastRefreshed.IsZero() && time.Since(c.ProxyLastRefreshed) >= interval
-	if alive && !stale {
-		return
-	}
-
-	if !alive {
-		logger.Warning("Rotating proxy stopped unexpectedly — revalidating proxy pool...")
-	} else {
-		logger.Info("Proxy pool refresh interval (%s) reached — revalidating proxies...", interval)
-	}
-
-	c.stopRotator()
 	harvestCfg := c.proxyHarvestConfig()
 	res, skipped, err := c.runHarvestWithSkip("proxy pool refresh", func(sCtx context.Context) (*proxy_scraping.HarvestResult, error) {
 		return proxy_scraping.RevalidateOrRefreshPool(sCtx, harvestCfg, c.F.ProxyPool, minHealthyProxies)
 	})
 	if err != nil && !skipped {
-		logger.Warning("Proxy refresh failed (%v) — continuing without proxy", err)
+		c.ProxyLastRefreshed = time.Now()
+		if c.Rotator != nil {
+			logger.Warning("Proxy refresh failed (%v) — keeping existing rotator", err)
+		} else {
+			logger.Warning("Proxy refresh failed (%v) — continuing without proxy until next retry window", err)
+		}
 		return
 	}
 	if res == nil || res.TotalValid == 0 {
-		logger.Warning("No healthy proxies survived refresh — continuing without proxy")
+		c.ProxyLastRefreshed = time.Now()
+		if c.Rotator != nil {
+			logger.Warning("No healthy proxies survived refresh — keeping existing rotator")
+		} else {
+			logger.Warning("No healthy proxies survived refresh — continuing without proxy until next retry window")
+		}
 		return
 	}
 
+	if c.Rotator != nil {
+		c.stopRotator()
+	}
 	c.ProxyTotalValid = res.TotalValid
 	c.startRotatorWithPool(res.ProxyListFile, "", res.TotalValid, false)
 }

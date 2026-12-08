@@ -3,6 +3,7 @@ package wildcard_flow_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/vishnu303/argus/pkg/database"
 	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/runner"
+	"github.com/vishnu303/argus/pkg/scan"
 	"github.com/vishnu303/argus/pkg/tools"
 	"github.com/vishnu303/argus/pkg/wildcard_flow"
 )
@@ -444,5 +446,313 @@ exit 1
 	}
 	if json.Unmarshal(rawFfuf, &parsed) != nil || len(parsed.Results) == 0 {
 		t.Errorf("expected consolidated ffuf_out.json with partial results, got %q", string(rawFfuf))
+	}
+}
+
+func TestStepWebCrawling_RemovesStaleKatanaJSONL(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.KatanaOut), 0755)
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte(""), 0644)
+	_ = os.WriteFile(files.KatanaOut+".jsonl", []byte(`{"stale":true}`+"\n"), 0644)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		F:         files,
+	}
+	wildcard_flow.StepWebCrawling(c)
+	if _, err := os.Stat(files.KatanaOut + ".jsonl"); !os.IsNotExist(err) {
+		t.Errorf("expected stale Katana JSONL file to be removed, stat err=%v", err)
+	}
+}
+
+func TestCollectDiscoveredBaseDirs_SkipsRootFilenames(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.KatanaOut), 0755)
+	_ = os.WriteFile(files.KatanaOut, []byte(
+		"https://app.example.com/index.php\n"+
+			"https://app.example.com/robots.txt\n"+
+			"https://app.example.com/api/\n"+
+			"https://app.example.com/v1/users\n",
+	), 0644)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com", Cfg: config.DefaultConfig()},
+		F:         files,
+	}
+	dirs := wildcard_flow.CollectDiscoveredBaseDirs(c)["app.example.com"]
+	if slices.Contains(dirs, "/index.php/FUZZ") || slices.Contains(dirs, "/robots.txt/FUZZ") {
+		t.Errorf("expected root filenames excluded from base dir fuzzing, got %v", dirs)
+	}
+	if !slices.Contains(dirs, "/api/FUZZ") || !slices.Contains(dirs, "/v1/FUZZ") {
+		t.Errorf("expected /api/FUZZ and /v1/FUZZ included, got %v", dirs)
+	}
+}
+
+type failingFfufRunner struct{}
+
+func (r *failingFfufRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	return "", errors.New("ffuf crashed")
+}
+
+func TestFuzzAllHostsWithFfuf_ReportsAllHostFailures(t *testing.T) {
+	paths.ResetForTest()
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	_ = paths.Init()
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(991, "example.com", "wildcard", tmpDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.FfufOut), 0755)
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte("https://app.example.com\n"), 0644)
+	wl := filepath.Join(tmpDir, "wl.txt")
+	_ = os.WriteFile(wl, []byte("admin\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com", WordlistPath: wl, Cfg: cfg},
+		GoCtx:     context.Background(),
+		StateMgr:  stateMgr,
+		State:     state,
+		F:         files,
+		Tb:        tools.New(&failingFfufRunner{}, &cfg.Tools),
+	}
+
+	if _, fErr := wildcard_flow.FuzzAllHostsWithFfufForTest(c, context.Background(), []string{"https://app.example.com"}); fErr == nil {
+		t.Error("expected FuzzAllHostsWithFfufForTest to return an error when all hosts fail")
+	}
+
+	wildcard_flow.StepDirFuzzing(c)
+	if state.IsStepCompleted("dir_fuzzing") || !state.IsStepFailed("dir_fuzzing") {
+		t.Error("expected dir_fuzzing to be marked failed (not complete) when ffuf fails across all hosts")
+	}
+}
+
+func TestIsHighValueURL_ExcludesStaticExtensions(t *testing.T) {
+	if wildcard_flow.IsHighValueURL("https://example.com/static/app.js?v=1") {
+		t.Error("expected .js static URL to be excluded from ROI metadata targets")
+	}
+	if !wildcard_flow.IsHighValueURL("https://example.com/api/admin?debug=1") {
+		t.Error("expected parameterized API endpoint to qualify as high value")
+	}
+}
+
+type x8MockRunner struct {
+	calls  int
+	skipCh chan struct{}
+	err    error
+}
+
+func (r *x8MockRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	if cmd == "x8" {
+		r.calls++
+		if r.skipCh != nil && r.calls == 1 {
+			for i, a := range args {
+				if a == "-o" && i+1 < len(args) {
+					_ = os.WriteFile(args[i+1], []byte(`[{"url":"https://app.example.com/api","found_params":[{"name":"debug"}]}]`), 0644)
+				}
+			}
+			r.skipCh <- struct{}{}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		if r.err != nil {
+			return "", r.err
+		}
+	}
+	return "", nil
+}
+
+func TestStepParamDiscovery_SkipsAndFailuresSkipBodyPass(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		useSkipCh bool
+		runErr    error
+	}{
+		{name: "error skips body discovery pass", runErr: errors.New("x8 failed")},
+		{name: "interactive skip skips body discovery pass", useSkipCh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths.ResetForTest()
+			tmpDir := t.TempDir()
+			t.Setenv("ARGUS_HOME", tmpDir)
+			_ = paths.Init()
+
+			stateMgr := scan.NewManager(paths.StateDir())
+			state, err := stateMgr.CreateState(880, "example.com", "wildcard", tmpDir, len(scan.WildcardSteps), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			files := wildcard_flow.NewFiles(tmpDir)
+			_ = os.MkdirAll(filepath.Dir(files.HttpxLiveHosts), 0755)
+			_ = os.WriteFile(files.HttpxLiveHosts, []byte("https://app.example.com\n"), 0644)
+			_ = os.WriteFile(files.FfufDiscoveredURLs, []byte("https://app.example.com/api\n"), 0644)
+			_ = os.WriteFile(files.KatanaOut+".jsonl", []byte(`{"request":{"method":"POST","endpoint":"https://app.example.com/api","body":"a=1","source":"katana-form"}}`+"\n"), 0644)
+
+			var skipCh chan struct{}
+			if tc.useSkipCh {
+				skipCh = make(chan struct{}, 1)
+			}
+			xr := &x8MockRunner{skipCh: skipCh, err: tc.runErr}
+			cfg := config.DefaultConfig()
+			bodyDisc := true
+			cfg.Tools.X8.BodyDiscovery = &bodyDisc
+			c := &wildcard_flow.Ctx{
+				RunConfig: wildcard_flow.RunConfig{Domain: "example.com", Cfg: cfg},
+				GoCtx:     context.Background(),
+				SkipChan:  skipCh,
+				StateMgr:  stateMgr,
+				State:     state,
+				F:         files,
+				Tb:        tools.New(xr, &cfg.Tools),
+			}
+
+			wildcard_flow.StepParamDiscovery(c)
+			if xr.calls != 1 {
+				t.Errorf("expected x8 called only once (no body pass after skip/error), got %d", xr.calls)
+			}
+		})
+	}
+}
+
+type ffufSkipRaceRunner struct {
+	skipCh chan struct{}
+	calls  atomic.Int32
+	doneCh chan struct{}
+}
+
+func (r *ffufSkipRaceRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	if cmd != "ffuf" {
+		return "", nil
+	}
+	callNum := r.calls.Add(1)
+	var outPath string
+	for i, a := range args {
+		if a == "-o" && i+1 < len(args) {
+			outPath = args[i+1]
+		}
+	}
+	payload := `{"results":[{"input":{"FUZZ":"admin"},"url":"https://app.example.com/admin","status":200,"length":42}]}`
+	if callNum == 1 {
+		if outPath != "" {
+			_ = os.WriteFile(outPath, []byte(payload), 0644)
+		}
+		if r.skipCh != nil {
+			r.skipCh <- struct{}{}
+		}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	// Simulate an abandoned worker exceeding runWithSkip's 3s grace timeout before appending.
+	time.Sleep(3100 * time.Millisecond)
+	if outPath != "" {
+		_ = os.WriteFile(outPath, []byte(payload), 0644)
+	}
+	return "", nil
+}
+
+func TestStepDirFuzzing_SkipRaceSafety(t *testing.T) {
+	paths.ResetForTest()
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	_ = paths.Init()
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(881, "example.com", "wildcard", tmpDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxLiveHosts), 0755)
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte("https://app.example.com\nhttps://api.example.com\n"), 0644)
+	wl := filepath.Join(tmpDir, "wl.txt")
+	_ = os.WriteFile(wl, []byte("admin\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	cfg.Tools.Ffuf.HostConcurrency = 2
+	skipCh := make(chan struct{}, 1)
+	fr := &ffufSkipRaceRunner{skipCh: skipCh}
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com", WordlistPath: wl, Cfg: cfg},
+		GoCtx:     context.Background(),
+		SkipChan:  skipCh,
+		StateMgr:  stateMgr,
+		State:     state,
+		F:         files,
+		Tb:        tools.New(fr, &cfg.Tools),
+	}
+
+	wildcard_flow.StepDirFuzzing(c)
+	// Wait slightly past the synthetic 3.1s worker completion so TempDir cleanup is clean.
+	time.Sleep(250 * time.Millisecond)
+
+	rawFfuf, err := os.ReadFile(files.FfufOut)
+	if err != nil {
+		t.Fatalf("ReadFile(FfufOut): %v", err)
+	}
+	var payload struct {
+		Results []wildcard_flow.LocalFfufResult `json:"results"`
+	}
+	if err := json.Unmarshal(rawFfuf, &payload); err != nil {
+		t.Errorf("expected valid consolidated ffuf JSON, got err=%v (%q)", err, string(rawFfuf))
+	}
+}
+
+func TestStaleIntermediateFilesClearedWhenEmpty(t *testing.T) {
+	paths.ResetForTest()
+	tmpDir := t.TempDir()
+	t.Setenv("ARGUS_HOME", tmpDir)
+	_ = paths.Init()
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(882, "example.com", "wildcard", tmpDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.KatanaOut), 0755)
+	_ = os.WriteFile(files.KatanaOut, []byte("https://stale.example.com/k\n"), 0644)
+	_ = os.WriteFile(files.GospiderOut, []byte("https://stale.example.com/g\n"), 0644)
+	_ = os.WriteFile(files.X8Out, []byte(`[{"url":"https://stale.example.com"}]`), 0644)
+	_ = os.WriteFile(files.X8URLsOut, []byte("https://stale.example.com/?x=1\n"), 0644)
+	_ = os.WriteFile(files.OpenRedirectCandidates, []byte("https://stale.example.com/?next=/a\n"), 0644)
+	_ = os.WriteFile(files.ROIMetadataTargets, []byte("https://stale.example.com/admin?x=1\n"), 0644)
+
+	cfg := config.DefaultConfig()
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com", SkipCrawl: true, SkipX8: true, Cfg: cfg},
+		GoCtx:     context.Background(),
+		StateMgr:  stateMgr,
+		State:     state,
+		F:         files,
+	}
+
+	wildcard_flow.StepWebCrawling(c)
+	wildcard_flow.StepParamDiscovery(c)
+	_ = os.WriteFile(files.AllURLsRaw, []byte("https://app.example.com/plain\n"), 0644)
+	wildcard_flow.CollectPreRedirectOpenRedirectCandidates(c)
+	_ = os.WriteFile(files.AllURLsLive, []byte("https://app.example.com/plain\n"), 0644)
+	wildcard_flow.CollectScopedROIMetadataTargetsFromFile(c, files.AllURLsLive, files.ROIMetadataTargets, 5, 50)
+
+	for _, truncated := range []string{files.KatanaOut, files.GospiderOut, files.X8Out, files.X8URLsOut} {
+		data, _ := os.ReadFile(truncated)
+		if len(strings.TrimSpace(string(data))) != 0 {
+			t.Errorf("expected stale file %s cleared on skip, got %q", truncated, string(data))
+		}
+	}
+	for _, removed := range []string{files.OpenRedirectCandidates, files.ROIMetadataTargets} {
+		if _, statErr := os.Stat(removed); !os.IsNotExist(statErr) {
+			t.Errorf("expected stale file %s removed when 0 candidates matched, stat err=%v", removed, statErr)
+		}
 	}
 }

@@ -304,17 +304,18 @@ func (r *DockerRunner) runOnce(ctx context.Context, command string, args []strin
 	if mountDir == "" {
 		mountDir, _ = os.Getwd()
 	}
+	if mountDir != "" {
+		if absMount, err := filepath.Abs(mountDir); err == nil {
+			mountDir = absMount
+		}
+	}
 	translatedArgs, extraMounts := translatePathsForDocker(args, mountDir)
 
 	// We do NOT use -t (tty) here because it messes up output capturing usually
 	dockerArgs := []string{"run", "--rm", "-i"}
 
 	// Mount the working directory
-	if options.Dir != "" {
-		dockerArgs = append(dockerArgs, "-v", fmt.Sprintf("%s:/data", options.Dir))
-	} else {
-		dockerArgs = append(dockerArgs, "-v", fmt.Sprintf("%s:/data", mountDir))
-	}
+	dockerArgs = append(dockerArgs, "-v", fmt.Sprintf("%s:/data", mountDir))
 	for _, m := range extraMounts {
 		dockerArgs = append(dockerArgs, "-v", m)
 	}
@@ -697,6 +698,9 @@ func translatePathsForDocker(args []string, hostDir string) ([]string, []string)
 		return args, nil
 	}
 	hostDirClean := filepath.Clean(hostDir)
+	if absHost, err := filepath.Abs(hostDirClean); err == nil {
+		hostDirClean = absHost
+	}
 	hostDirNormalized := strings.ReplaceAll(hostDirClean, "\\", "/")
 
 	translated := make([]string, len(args))
@@ -704,7 +708,16 @@ func translatePathsForDocker(args []string, hostDir string) ([]string, []string)
 	extMap := make(map[string]string)
 
 	for i, arg := range args {
-		argNormalized := strings.ReplaceAll(arg, "\\", "/")
+		prevArg := ""
+		if i > 0 {
+			prevArg = args[i-1]
+		}
+		candidate := resolveDockerArgPath(arg, prevArg)
+		if candidate == "" {
+			translated[i] = arg
+			continue
+		}
+		argNormalized := strings.ReplaceAll(candidate, "\\", "/")
 
 		if len(argNormalized) >= len(hostDirNormalized) {
 			argPrefix := argNormalized[:len(hostDirNormalized)]
@@ -717,24 +730,49 @@ func translatePathsForDocker(args []string, hostDir string) ([]string, []string)
 		}
 
 		// Mount external existing files/dirs outside mountDir (wordlists, resolvers, temp JS files) read-only.
-		if filepath.IsAbs(arg) {
-			clean := filepath.Clean(arg)
-			if containerPath, ok := extMap[clean]; ok {
-				translated[i] = containerPath
-				continue
-			}
-			if _, err := os.Stat(clean); err == nil {
-				containerPath := fmt.Sprintf("/ext/%d/%s", len(extMap), filepath.Base(clean))
-				extMap[clean] = containerPath
-				extraMounts = append(extraMounts, fmt.Sprintf("%s:%s:ro", clean, containerPath))
-				translated[i] = containerPath
-				continue
-			}
+		clean := filepath.Clean(candidate)
+		if containerPath, ok := extMap[clean]; ok {
+			translated[i] = containerPath
+			continue
+		}
+		info, err := os.Stat(clean)
+		if err == nil && (filepath.IsAbs(arg) || !info.IsDir()) {
+			containerPath := fmt.Sprintf("/ext/%d/%s", len(extMap), filepath.Base(clean))
+			extMap[clean] = containerPath
+			extraMounts = append(extraMounts, fmt.Sprintf("%s:%s:ro", clean, containerPath))
+			translated[i] = containerPath
+			continue
 		}
 
 		translated[i] = arg
 	}
 	return translated, extraMounts
+}
+
+var dockerPathFlags = map[string]bool{
+	"-l": true, "--list": true, "-list": true,
+	"-w": true, "--wordlist": true, "-wordlist": true,
+	"-r": true, "-rl": true, "--resolvers": true,
+	"-o": true, "--output": true, "-oJ": true, "-json": true,
+	"-pc": true, "-provider-config": true,
+	"-c": true, "-config": true,
+}
+
+func resolveDockerArgPath(arg, prevArg string) string {
+	if arg == "" || strings.HasPrefix(arg, "-") || strings.Contains(arg, "://") {
+		return ""
+	}
+	if filepath.IsAbs(arg) {
+		return filepath.Clean(arg)
+	}
+	if !strings.ContainsAny(arg, `/\`) && !dockerPathFlags[prevArg] {
+		return ""
+	}
+	abs, err := filepath.Abs(arg)
+	if err != nil {
+		return ""
+	}
+	return abs
 }
 
 func formatCmdStr(command string, args []string, options *RunOptions) string {

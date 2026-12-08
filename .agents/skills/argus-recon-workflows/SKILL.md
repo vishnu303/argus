@@ -41,7 +41,7 @@ Phase 5: Fingerprinting (Step 21)      ──► Output: WAF/Tech JSON
 ### Phase 0 — Proxy Scraping (`proxy_scraping.go`)
 - **Step 1: `proxy_scraping`** (mubeng, proxy-scraper-checker):
   - Automatically triggered if `--auto-proxy` is set and `--proxy` is not.
-  - Initializes the pool at Step 1 (and skips re-scraping on resume when no pending steps remain), then monitors `Rotator.IsAlive()` and periodically revalidates/refreshes stale proxies via `RevalidateOrRefreshPool` (controlled by `general.proxy_scraping.refresh_interval_min`, default `30` minutes) before subsequent steps.
+  - Initializes the pool at Step 1 (and skips re-scraping on resume when no pending steps remain), keeps `AutoProxyActive` enabled for mid-scan retries if initial scraping fails, and preserves any existing `proxy_pool.txt` until replacement validation succeeds via atomic writes (`RevalidateOrRefreshPool` controlled by `general.proxy_scraping.refresh_interval_min`, default `30` minutes).
   - `proxy-scraper-checker` scrapes 100+ public proxy feeds and validates each against `https://<target-domain>` (10-minute default timeout).
   - Valid proxies are sorted by speed and written to `proxy_pool.txt`.
   - `mubeng` starts as a background rotating proxy process on `127.0.0.1:<random-port>`.
@@ -53,7 +53,7 @@ Phase 5: Fingerprinting (Step 21)      ──► Output: WAF/Tech JSON
 - **Step 3: `active_enum`** (amass active run; skip with `--skip-amass`).
 - **Step 3: `amass_enum`** (active subdomain enumeration, passes configured `--resolvers` via `-rf`).
 - **Step 4: `github_recon`** (github-subdomains; requires `--github-token`).
-- **Step 5: `search_engine_recon`** (uncover search engine scraping for both `<domain>` and `ssl:"<domain>"`, extracting explicit URLs into `uncover_urls.txt`; skip with `--skip-uncover`).
+- **Step 5: `search_engine_recon`** (uncover search engine scraping for both `<domain>` and `ssl:"<domain>"`, extracting explicit URLs into `uncover_urls.txt`; resolves API keys from `config.yaml` or env vars via `ResolvedAPIKeys()` and skips gracefully when no Uncover credentials are configured; skip with `--skip-uncover`).
 
 ### Phase 2 — Validation (`validation.go`)
 - **Step 6: `dns_resolution`** (dnsx validation of gathered subdomains through configured `-r`/`-ns` resolvers; seeds root apex domain, persists resolved IPs via `UpdateSubdomainsIPBulk`, mines `CNAME`/`MX`/`NS`/`TXT` target hosts, and resolves bounded DNS permutations via `buildDNSPermutations`). The consolidated subdomain list is lowercased and deduplicated before merge so casing variants never survive as separate hosts.

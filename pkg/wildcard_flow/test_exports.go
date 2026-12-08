@@ -2,6 +2,8 @@ package wildcard_flow
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"sync"
 )
 
@@ -60,6 +62,73 @@ var MergeX8JSONFiles = mergeX8JSONFiles
 var ExtractUncoverURLs = extractUncoverURLs
 var ExtractUncoverNaabuTargets = extractUncoverNaabuTargets
 var StepDirFuzzing = stepDirFuzzing
+var MatchesTakeoverResponse = matchesTakeoverResponse
+var NewJSHTTPClientForTest = newJSHTTPClient
+var ExtractEndpointsFromSourceMapForTest = extractEndpointsFromSourceMap
+var FetchJSFileForTest = fetchJSFile
+var IsHighValueURL = isHighValueURL
+var CollectScopedROIMetadataTargetsFromFile = collectScopedROIMetadataTargetsFromFile
+var ExtractDnsxIPsAndEmbeddedSubs = extractDnsxIPsAndEmbeddedSubs
+var CollectScopedURLsFromFiles = collectScopedURLsFromFiles
+
+func ValidateJSSecretsForTest(c *Ctx, client *http.Client, skipValidation bool, validateLimit int, findings []SecretFinding) {
+	validateJSSecrets(c, client, jsAnalysisDefaults{
+		SkipValidation: skipValidation,
+		ValidateLimit:  validateLimit,
+	}, findings)
+}
+
+func (c *Ctx) URLInScope(u *url.URL) bool {
+	return c.urlInScope(u)
+}
+
+func (c *Ctx) TargetHostOrIPInScope(target string) bool {
+	return c.targetHostOrIPInScope(target)
+}
+
+func (c *Ctx) FilterUncoverFileToScope(src string) (string, func(), error) {
+	return c.filterUncoverFileToScope(src)
+}
+
+func (c *Ctx) FilterNaabuFileInPlace(filePath string) {
+	c.filterNaabuFileInPlace(filePath)
+}
+
+func (c *Ctx) EnsureFreshProxy() {
+	c.ensureFreshProxy()
+}
+
+func StepDNSConsolidation(c *Ctx) bool {
+	return stepDNSConsolidation(c).Cancelled
+}
+
+func StepDNSBruteforce(c *Ctx) bool {
+	return stepDNSBruteforce(c).Cancelled
+}
+
+func StepPortScanning(c *Ctx) bool {
+	return stepPortScanning(c).Cancelled
+}
+
+func StepHTTPProbing(c *Ctx) bool {
+	return stepHTTPProbing(c).Cancelled
+}
+
+func StepWebCrawling(c *Ctx) bool {
+	return stepWebCrawling(c).Cancelled
+}
+
+func StepVulnScanningInfra(c *Ctx) bool {
+	return stepVulnScanningInfra(c).Cancelled
+}
+
+func StepVulnScanningURLs(c *Ctx) bool {
+	return stepVulnScanningURLs(c).Cancelled
+}
+
+func StepFingerprinting(c *Ctx) bool {
+	return stepFingerprinting(c).Cancelled
+}
 
 type X8Result = x8Result
 type X8FoundParameter = x8FoundParameter
@@ -107,4 +176,34 @@ func (c *Ctx) HostInScope(host string) bool {
 
 func StepTakeoverDetection(c *Ctx) bool {
 	return stepTakeoverDetection(c).Cancelled
+}
+
+var ReprobeSubdomainsWithHttpx = reprobeSubdomainsWithHttpx
+
+func StepSearchEngineRecon(c *Ctx) bool {
+	return stepSearchEngineRecon(c).Cancelled
+}
+
+func StepActiveEnum(c *Ctx) bool {
+	return stepActiveEnum(c).Cancelled
+}
+
+func StepGitHubRecon(c *Ctx) bool {
+	return stepGitHubRecon(c).Cancelled
+}
+
+func StepParamDiscovery(c *Ctx) bool {
+	return stepParamDiscovery(c).Cancelled
+}
+
+func StepTLSAnalysis(c *Ctx) bool {
+	return stepTLSAnalysis(c).Cancelled
+}
+
+func StepProxyScraping(c *Ctx) bool {
+	return stepProxyScraping(c).Cancelled
+}
+
+func (c *Ctx) RestoreProxyRotatorOnResumeForTest() {
+	c.restoreProxyRotatorOnResume()
 }
