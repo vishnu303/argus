@@ -17,6 +17,7 @@ import (
 // ranked by ROI score, capped at perHostLimit per host and totalLimit
 // overall. Highest-scoring URLs win regardless of their position in the file.
 func collectScopedROIMetadataTargetsFromFile(c *Ctx, inputFile, outputFile string, perHostLimit, totalLimit int) int {
+	removeFileIfExists(outputFile)
 	file, err := os.Open(inputFile)
 	if err != nil {
 		return 0
@@ -78,8 +79,12 @@ func collectScopedROIMetadataTargetsFromFile(c *Ctx, inputFile, outputFile strin
 }
 
 // isHighValueURL returns true for parameterised URLs or those containing
-// known sensitive path markers (admin panels, APIs, auth endpoints, etc.).
+// known sensitive path markers (admin panels, APIs, auth endpoints, etc.),
+// excluding URLs whose path ends with a static asset extension.
 func isHighValueURL(raw string) bool {
+	if hasStaticExtension(raw) {
+		return false
+	}
 	lower := strings.ToLower(raw)
 	if strings.Contains(lower, "?") && strings.Contains(lower, "=") {
 		return true
@@ -211,64 +216,85 @@ func (h *urlHeap) Pop() any {
 
 // CollectScopedURLs filters all_urls_live.txt for DAST-suitable URLs using O(1) heap pipelines.
 func CollectScopedURLs(c *Ctx, inputFile, outputFile string, maxURLs int) int {
+	written, _ := collectScopedURLsFromFiles(c, []string{inputFile}, outputFile, maxURLs)
+	return written
+}
+
+// collectScopedURLsFromFiles streams multiple input URL files directly through
+// the bounded ROI heap without loading an unbounded merged dedup map in RAM.
+func collectScopedURLsFromFiles(c *Ctx, inputFiles []string, outputFile string, maxURLs int) (written, totalInputLines int) {
+	filterJunk := shouldFilterJunkDomains(c)
+	boostFn := buildDBURLBoostFn(c)
+
+	var pq urlHeap
+	var pathIndex map[string]*urlItem
+	var bestPerPath map[string]*urlItem
+	if maxURLs > 0 {
+		pq = make(urlHeap, 0, maxURLs)
+		heap.Init(&pq)
+		pathIndex = make(map[string]*urlItem)
+	} else {
+		bestPerPath = make(map[string]*urlItem)
+	}
+
+	for _, path := range inputFiles {
+		if path == "" {
+			continue
+		}
+		totalInputLines += streamURLFileIntoCollection(c, path, filterJunk, maxURLs, &pq, pathIndex, bestPerPath, boostFn)
+	}
+
+	if maxURLs > 0 {
+		if pq.Len() == 0 {
+			return 0, totalInputLines
+		}
+		return writeScopedURLResults(outputFile, drainURLHeap(&pq)), totalInputLines
+	}
+
+	if len(bestPerPath) == 0 {
+		return 0, totalInputLines
+	}
+	results := make([]*urlItem, 0, len(bestPerPath))
+	for _, item := range bestPerPath {
+		results = append(results, item)
+	}
+	return writeScopedURLResults(outputFile, results), totalInputLines
+}
+
+func streamURLFileIntoCollection(
+	c *Ctx,
+	inputFile string,
+	filterJunk bool,
+	maxURLs int,
+	pq *urlHeap,
+	pathIndex map[string]*urlItem,
+	bestPerPath map[string]*urlItem,
+	boostFn func(string) int,
+) int {
 	file, err := os.Open(inputFile)
 	if err != nil {
 		return 0
 	}
 	defer file.Close()
 
-	// Determine whether to filter 3rd-party domains.
-	// Default: filter ON. Config field SkipThirdParty defaults to true,
-	// meaning "yes, skip/filter junk domains". When set to false the
-	// filter is disabled — the negation below reads: "if NOT skipping
-	// third-party → don't filter".
-	filterJunk := shouldFilterJunkDomains(c)
-	boostFn := buildDBURLBoostFn(c)
-
+	lines := 0
 	scanner := utils.NewLargeScanner(file)
-
-	if maxURLs > 0 {
-		// Bounded pipeline space: use a min-heap of size N to keep memory O(1)
-		pq := make(urlHeap, 0, maxURLs)
-		heap.Init(&pq)
-		pathIndex := make(map[string]*urlItem)
-
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if scopedURLCandidate(c, line, filterJunk) == "" {
-				continue
-			}
-			trackBoundedScopedURL(&pq, pathIndex, line, maxURLs, boostFn)
-		}
-
-		if pq.Len() == 0 {
-			return 0
-		}
-
-		// Sort the bounded results in memory for execution
-		return writeScopedURLResults(outputFile, drainURLHeap(&pq))
-	}
-
-	// Unbounded pipeline space (still capped at O(Unique Paths) instead of O(All Crawls))
-	bestPerPath := make(map[string]*urlItem)
-
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		lines++
 		if scopedURLCandidate(c, line, filterJunk) == "" {
 			continue
 		}
-		trackUnboundedScopedURL(bestPerPath, line, boostFn)
+		if maxURLs > 0 {
+			trackBoundedScopedURL(pq, pathIndex, line, maxURLs, boostFn)
+		} else {
+			trackUnboundedScopedURL(bestPerPath, line, boostFn)
+		}
 	}
-
-	if len(bestPerPath) == 0 {
-		return 0
-	}
-
-	results := make([]*urlItem, 0, len(bestPerPath))
-	for _, item := range bestPerPath {
-		results = append(results, item)
-	}
-	return writeScopedURLResults(outputFile, results)
+	return lines
 }
 
 func buildDBURLBoostFn(c *Ctx) func(string) int {
@@ -507,11 +533,12 @@ func urlROIScore(rawURL string) int {
 	return score
 }
 
-// collectScopedParamURLs filters URLs for Dalfox XSS scanning.
-func collectScopedParamURLs(c *Ctx, inputFile, outputFile string) int {
+// collectScopedParamURLsFromFiles filters URLs from multiple source files for Dalfox XSS scanning.
+func collectScopedParamURLsFromFiles(c *Ctx, inputFiles []string, outputFile string) int {
 	maxURLs := 500
-	if c.Cfg != nil && c.Cfg.Tools.Dalfox.MaxURLs > 0 {
+	if c != nil && c.Cfg != nil && c.Cfg.Tools.Dalfox.MaxURLs > 0 {
 		maxURLs = c.Cfg.Tools.Dalfox.MaxURLs
 	}
-	return CollectScopedURLs(c, inputFile, outputFile, maxURLs)
+	written, _ := collectScopedURLsFromFiles(c, inputFiles, outputFile, maxURLs)
+	return written
 }

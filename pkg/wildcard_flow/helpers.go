@@ -84,6 +84,15 @@ func (c *Ctx) markStepCompleteSafe(stepName string) {
 // If the user presses 's', fn's context is cancelled and ErrToolSkipped
 // is returned. Parent cancellation propagates as ctx.Err().
 func runWithSkip(c *Ctx, toolName string, fn func(ctx context.Context) error) error {
+	_, err := runWithSkipTracked(c, toolName, fn)
+	return err
+}
+
+// runWithSkipTracked behaves like runWithSkip and also reports whether fn
+// finished before the grace window elapsed. Callers that perform destructive
+// in-place rewrites of tool output files can skip rewriting when settled is false
+// to avoid racing with an unresponsive child goroutine.
+func runWithSkipTracked(c *Ctx, toolName string, fn func(ctx context.Context) error) (bool, error) {
 	drainSkipSignal(c)
 
 	toolCtx, toolCancel := context.WithCancel(c.GoCtx)
@@ -96,23 +105,25 @@ func runWithSkip(c *Ctx, toolName string, fn func(ctx context.Context) error) er
 
 	select {
 	case err := <-done:
-		return err
+		return true, err
 	case <-c.SkipChan:
 		toolCancel()
 		logger.Skip("Skipped %s — continuing with next tool", toolName)
 		select {
 		case <-done:
+			return true, ErrToolSkipped
 		case <-time.After(3 * time.Second):
 			// Tool ignored cancellation or hung on I/O, proceed anyway
+			return false, ErrToolSkipped
 		}
-		return ErrToolSkipped
 	case <-c.GoCtx.Done():
 		toolCancel()
 		select {
 		case <-done:
+			return true, c.GoCtx.Err()
 		case <-time.After(3 * time.Second):
+			return false, c.GoCtx.Err()
 		}
-		return c.GoCtx.Err()
 	}
 }
 
@@ -179,8 +190,44 @@ func (c *Ctx) ipAllowed(ip string) bool {
 	return !c.ScopeFilter.IsIPExcluded(ip)
 }
 
+// targetHostOrIPInScope reports whether a hostname or bare IP target is inside
+// scan scope. Bare IPs cannot match domain suffixes, so in default domain mode
+// they are allowed unless blocked by IP exclusions or out-of-scope rules; when
+// explicit in-scope patterns are configured, bare IPs must satisfy them.
+func (c *Ctx) targetHostOrIPInScope(target string) bool {
+	if c == nil {
+		return true
+	}
+	norm := strings.Trim(strings.ToLower(strings.TrimSpace(strings.TrimSuffix(target, "."))), "[]")
+	if norm == "" {
+		return false
+	}
+	if net.ParseIP(norm) != nil {
+		if !c.ipAllowed(norm) {
+			return false
+		}
+		if c.ScopeFilter != nil {
+			if c.ScopeFilter.IsOutOfScope(norm) {
+				return false
+			}
+			if c.ScopeFilter.HasExplicitInScope() {
+				return c.ScopeFilter.IsInScope(norm)
+			}
+		}
+		return true
+	}
+	return c.hostInScope(norm)
+}
+
 func (c *Ctx) urlInScope(u *url.URL) bool {
-	if u == nil || u.Hostname() == "" || !c.hostInScope(u.Hostname()) {
+	if u == nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if u.Hostname() == "" || !c.hostInScope(u.Hostname()) {
 		return false
 	}
 	port := effectiveURLPort(u)
@@ -295,11 +342,11 @@ func (c *Ctx) filterUncoverFileToScope(src string) (string, func(), error) {
 		if !c.ipAllowed(rec.IP) || !c.portAllowed(rec.Port) {
 			return false
 		}
-		target := strings.TrimSpace(rec.Host)
-		if target == "" {
-			target = strings.TrimSpace(rec.IP)
+		if host := strings.TrimSpace(rec.Host); host != "" {
+			return c.hostInScope(host)
 		}
-		return target != "" && c.hostInScope(target)
+		ip := strings.TrimSpace(rec.IP)
+		return ip != "" && c.targetHostOrIPInScope(ip)
 	})
 }
 
@@ -405,7 +452,7 @@ func writeLiveTargetsAndOrigins(c *Ctx, outputFile string, order []string, best 
 			}
 		}
 	}
-	if c != nil && outputFile == c.F.HttpxLiveHosts && c.F.HttpxLiveOrigins != "" && len(origins) > 0 {
+	if c != nil && outputFile == c.F.HttpxLiveHosts && c.F.HttpxLiveOrigins != "" {
 		_ = utils.WriteLines(c.F.HttpxLiveOrigins, origins)
 	}
 	return len(order)
@@ -481,6 +528,27 @@ func dedupeHostURLsFile(filePath string) {
 		out = append(out, best[key])
 	}
 	writeStringLinesFile(filePath, out)
+}
+
+func syncHttpxLiveOrigins(liveHostsFile, liveOriginsFile string) {
+	if liveHostsFile == "" || liveOriginsFile == "" || !utils.FileExists(liveHostsFile) {
+		return
+	}
+	lines, err := utils.ReadNonEmptyLines(liveHostsFile)
+	if err != nil {
+		return
+	}
+	origins := make([]string, 0, len(lines))
+	seen := make(map[string]bool, len(lines))
+	for _, l := range lines {
+		if u, pErr := url.Parse(strings.TrimSpace(l)); pErr == nil {
+			if origin := canonicalOriginURL(u); origin != "" && !seen[origin] {
+				seen[origin] = true
+				origins = append(origins, origin)
+			}
+		}
+	}
+	_ = utils.WriteLines(liveOriginsFile, origins)
 }
 
 // extractUncoverHosts reads an uncover JSONL output file and writes unique
@@ -591,16 +659,17 @@ func extractUncoverURLs(uncoverJSON, outputFile, targetDomain string, c *Ctx) in
 	return len(urls)
 }
 
+type uncoverNaabuRecord struct {
+	Host string `json:"host"`
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
 // extractUncoverNaabuTargets returns valid in-scope IPs (for Naabu input) and explicit
 // host:port strings discovered by Uncover (to enrich NaabuOut).
 func extractUncoverNaabuTargets(uncoverJSON string, c *Ctx) ([]string, []string) {
 	if !utils.FileExists(uncoverJSON) {
 		return nil, nil
-	}
-	type uncoverRec struct {
-		Host string `json:"host"`
-		IP   string `json:"ip"`
-		Port int    `json:"port"`
 	}
 	f, err := os.Open(uncoverJSON)
 	if err != nil {
@@ -613,30 +682,51 @@ func extractUncoverNaabuTargets(uncoverJSON string, c *Ctx) ([]string, []string)
 	seenHP := make(map[string]bool)
 	sc := utils.NewLargeScanner(f)
 	for sc.Scan() {
-		var rec uncoverRec
+		var rec uncoverNaabuRecord
 		if json.Unmarshal([]byte(strings.TrimSpace(sc.Text())), &rec) != nil {
 			continue
 		}
-		ip := strings.TrimSpace(rec.IP)
-		if net.ParseIP(ip) != nil && (c == nil || c.ipAllowed(ip)) && !seenIP[ip] {
-			seenIP[ip] = true
-			ips = append(ips, ip)
-		}
-		if rec.Port >= 1 && rec.Port <= 65535 && (c == nil || (c.portAllowed(rec.Port) && c.ipAllowed(ip))) {
-			target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
-			if target == "" {
-				target = ip
-			}
-			if target != "" && (c == nil || c.hostInScope(target)) {
-				hp := net.JoinHostPort(target, strconv.Itoa(rec.Port))
-				if !seenHP[hp] {
-					seenHP[hp] = true
-					hostPorts = append(hostPorts, hp)
-				}
-			}
-		}
+		collectUncoverNaabuRecord(c, rec, seenIP, seenHP, &ips, &hostPorts)
 	}
 	return ips, hostPorts
+}
+
+func collectUncoverNaabuRecord(c *Ctx, rec uncoverNaabuRecord, seenIP, seenHP map[string]bool, ips, hostPorts *[]string) {
+	ip := strings.TrimSpace(rec.IP)
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
+	ipOK := net.ParseIP(ip) != nil && (c == nil || c.ipAllowed(ip))
+	if ipOK && !seenIP[ip] && uncoverIPInScope(c, host, ip) {
+		seenIP[ip] = true
+		*ips = append(*ips, ip)
+	}
+	if rec.Port < 1 || rec.Port > 65535 {
+		return
+	}
+	if c != nil && (!c.portAllowed(rec.Port) || !c.ipAllowed(ip)) {
+		return
+	}
+	target := host
+	if target == "" {
+		target = ip
+	}
+	if target == "" || (c != nil && !c.targetHostOrIPInScope(target)) {
+		return
+	}
+	hp := net.JoinHostPort(target, strconv.Itoa(rec.Port))
+	if !seenHP[hp] {
+		seenHP[hp] = true
+		*hostPorts = append(*hostPorts, hp)
+	}
+}
+
+func uncoverIPInScope(c *Ctx, host, ip string) bool {
+	if c == nil {
+		return true
+	}
+	if host != "" {
+		return c.hostInScope(host)
+	}
+	return c.targetHostOrIPInScope(ip)
 }
 
 func (c *Ctx) filterURLTextFileToScope(src string) (string, func(), error) {
@@ -688,7 +778,7 @@ func (c *Ctx) filterEndpointsFileToScope(src string) (string, func(), error) {
 }
 
 func (c *Ctx) filterNaabuFileInPlace(filePath string) {
-	if c == nil || c.ScopeFilter == nil || !utils.FileExists(filePath) {
+	if c == nil || (c.ScopeFilter == nil && c.Domain == "") || !utils.FileExists(filePath) {
 		return
 	}
 	_ = utils.FilterFileLines(filePath, func(line string) bool {
@@ -728,7 +818,7 @@ func (c *Ctx) filterNaabuFileInPlace(filePath string) {
 				ip = h
 			}
 		}
-		return c.ipAllowed(ip) && c.portAllowed(port) && c.hostInScope(host)
+		return c.ipAllowed(ip) && c.portAllowed(port) && c.targetHostOrIPInScope(host)
 	})
 }
 

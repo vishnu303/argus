@@ -74,3 +74,51 @@ func TestRunTechFingerprinting_ReusesHttpxOut(t *testing.T) {
 		t.Errorf("expected reused tech JSON in HttpxTechOut, got %q", string(techData))
 	}
 }
+
+func TestRunTechFingerprinting_FiltersOutOfScopeHttpxOut(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxOut), 0755)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxTechOut), 0755)
+
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte("https://app.example.com\n"), 0644)
+	_ = os.WriteFile(files.HttpxOut, []byte(
+		`{"url":"https://app.example.com","tech":["Nginx"]}`+"\n"+
+			`{"url":"https://evil.org","tech":["Apache"]}`+"\n",
+	), 0644)
+
+	fr := &techFingerprintRunner{}
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		F:         files,
+		Tb:        tools.New(fr),
+	}
+	wildcard_flow.RunTechFingerprinting(c)
+
+	techData, _ := os.ReadFile(files.HttpxTechOut)
+	if strings.Contains(string(techData), "evil.org") {
+		t.Errorf("expected off-scope httpx line filtered from HttpxTechOut, got %q", string(techData))
+	}
+}
+
+func TestStepFingerprinting_SkipsEmptyLiveHosts(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxLiveHosts), 0755)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxTechOut), 0755)
+	_ = os.WriteFile(files.HttpxLiveHosts, []byte(""), 0644)
+
+	fr := &techFingerprintRunner{}
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{Domain: "example.com"},
+		GoCtx:     context.Background(),
+		F:         files,
+		Tb:        tools.New(fr),
+	}
+	wildcard_flow.StepFingerprinting(c)
+
+	if fr.calls.Load() != 0 {
+		t.Errorf("expected 0 tool calls on 0-line HttpxLiveHosts, got %d", fr.calls.Load())
+	}
+}

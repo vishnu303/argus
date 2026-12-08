@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -497,5 +498,85 @@ func TestExtractUncoverTargets(t *testing.T) {
 	ips, hostPorts := wildcard_flow.ExtractUncoverNaabuTargets(uncoverFile, c)
 	if !slices.Contains(ips, "10.0.0.5") || !slices.Contains(hostPorts, "new.example.com:8443") {
 		t.Errorf("unexpected uncover naabu targets: ips=%v hostPorts=%v", ips, hostPorts)
+	}
+}
+
+func TestBareIPScopeFilteringAndURLSchemes(t *testing.T) {
+	tmpDir := t.TempDir()
+	files := wildcard_flow.NewFiles(tmpDir)
+	_ = os.MkdirAll(filepath.Dir(files.HttpxLiveHosts), 0755)
+
+	scFilter, err := scope.New(&config.ScopeConfig{
+		ExcludeIPs: []string{"127.0.0.0/8"},
+	})
+	if err != nil {
+		t.Fatalf("scope.New: %v", err)
+	}
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain: "example.com",
+			Cfg:    config.DefaultConfig(),
+		},
+		ScopeFilter: scFilter,
+		F:           files,
+	}
+
+	// 1. urlInScope rejects non-HTTP/HTTPS schemes even when AllowedPorts is empty.
+	ftpURL, _ := url.Parse("ftp://example.com/archive.tar.gz")
+	if c.URLInScope(ftpURL) {
+		t.Error("expected ftp:// URL to be rejected by URLInScope")
+	}
+	httpURL, _ := url.Parse("https://sub.example.com/api")
+	if !c.URLInScope(httpURL) {
+		t.Error("expected https://sub.example.com URL to pass URLInScope")
+	}
+
+	// 2. Uncover filtering retains allowed bare IPs while dropping excluded IPs and out-of-scope hosts.
+	uncoverFile := filepath.Join(tmpDir, "uncover_bare.json")
+	uncoverLines := []string{
+		`{"ip":"203.0.113.5","port":8443}`,
+		`{"ip":"127.0.0.1","port":8080}`,
+		`{"host":"evil.com","ip":"203.0.113.9","port":443}`,
+	}
+	_ = os.WriteFile(uncoverFile, []byte(strings.Join(uncoverLines, "\n")+"\n"), 0644)
+
+	scopedUncover, cleanupUncover, fErr := c.FilterUncoverFileToScope(uncoverFile)
+	if fErr != nil {
+		t.Fatalf("FilterUncoverFileToScope: %v", fErr)
+	}
+	defer cleanupUncover()
+	gotUncover, _ := os.ReadFile(scopedUncover)
+	if !strings.Contains(string(gotUncover), "203.0.113.5") ||
+		strings.Contains(string(gotUncover), "127.0.0.1") ||
+		strings.Contains(string(gotUncover), "evil.com") {
+		t.Errorf("unexpected scoped uncover lines: %q", string(gotUncover))
+	}
+
+	ips, hostPorts := wildcard_flow.ExtractUncoverNaabuTargets(uncoverFile, c)
+	if !slices.Contains(ips, "203.0.113.5") || slices.Contains(ips, "127.0.0.1") || slices.Contains(ips, "203.0.113.9") {
+		t.Errorf("unexpected uncover naabu IPs: %v", ips)
+	}
+	if !slices.Contains(hostPorts, "203.0.113.5:8443") || slices.Contains(hostPorts, "evil.com:443") {
+		t.Errorf("unexpected uncover naabu host:ports: %v", hostPorts)
+	}
+
+	// 3. Naabu in-place filter keeps allowed bare IP:port and drops excluded IPs/other domains.
+	_ = os.WriteFile(files.NaabuOut, []byte("203.0.113.5:8443\n127.0.0.1:80\nevil.com:443\n"), 0644)
+	c.FilterNaabuFileInPlace(files.NaabuOut)
+	naabuBytes, _ := os.ReadFile(files.NaabuOut)
+	if strings.TrimSpace(string(naabuBytes)) != "203.0.113.5:8443" {
+		t.Errorf("expected only allowed bare IP:port in naabu_out, got %q", string(naabuBytes))
+	}
+
+	// 4. Stale HttpxLiveOrigins is cleared when reprobe produces zero live targets.
+	_ = os.WriteFile(files.HttpxLiveOrigins, []byte("https://stale.example.com\n"), 0644)
+	_ = os.WriteFile(files.HttpxOut, []byte(""), 0644)
+	if got := wildcard_flow.CollectLiveHostTargetsFromHttpx(c, files.HttpxOut, files.HttpxLiveHosts); got != 0 {
+		t.Fatalf("expected 0 live hosts, got %d", got)
+	}
+	origBytes, _ := os.ReadFile(files.HttpxLiveOrigins)
+	if len(strings.TrimSpace(string(origBytes))) != 0 {
+		t.Errorf("expected stale HttpxLiveOrigins cleared, got %q", string(origBytes))
 	}
 }

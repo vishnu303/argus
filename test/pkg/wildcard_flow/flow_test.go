@@ -1,10 +1,13 @@
 package wildcard_flow_test
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/vishnu303/argus/pkg/config"
 	"github.com/vishnu303/argus/pkg/database"
 	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/scan"
@@ -182,5 +185,83 @@ func TestHasPendingStepsAfter(t *testing.T) {
 	c := &wildcard_flow.Ctx{State: state}
 	if c.HasPendingStepsAfter("proxy_scraping") {
 		t.Error("expected HasPendingStepsAfter('proxy_scraping') to be false when all steps are completed")
+	}
+}
+
+func TestRun_InvalidScopeLeavesNoOrphanScan(t *testing.T) {
+	_, resDir := setupTestEnv(t)
+
+	cfg := config.DefaultConfig()
+	cfg.Scope.InScope = []string{"[unclosed"}
+	err := wildcard_flow.Run(wildcard_flow.RunConfig{
+		Domain:    "example.com",
+		ResultDir: resDir,
+		Cfg:       cfg,
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid scope regex, got nil")
+	}
+	scans, dbErr := database.GetRecentScans(10)
+	if dbErr != nil {
+		t.Fatalf("GetRecentScans: %v", dbErr)
+	}
+	if len(scans) != 0 {
+		t.Errorf("expected 0 orphan scan rows created when scope fails to compile, got %d", len(scans))
+	}
+}
+
+func TestResumeTypeMismatchRejection(t *testing.T) {
+	_, resDir := setupTestEnv(t)
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	_, err := stateMgr.CreateState(43, "example.com", "company", resDir, len(scan.CompanySteps), nil)
+	if err != nil {
+		t.Fatalf("failed to create company state: %v", err)
+	}
+
+	err = wildcard_flow.Run(wildcard_flow.RunConfig{
+		Domain:       "example.com",
+		ResultDir:    resDir,
+		ResumeScanID: 43,
+	})
+	if err == nil || !strings.Contains(err.Error(), "scan type mismatch") {
+		t.Fatalf("expected scan type mismatch error when resuming company scan via wildcard flow, got %v", err)
+	}
+}
+
+func TestStepProxyScraping_AutoProxyRemainsActiveOnFailure(t *testing.T) {
+	_, resDir := setupTestEnv(t)
+
+	// Point PATH to an empty directory so `mubeng` is not found and RunHarvest fails cleanly.
+	t.Setenv("PATH", t.TempDir())
+
+	stateMgr := scan.NewManager(paths.StateDir())
+	state, err := stateMgr.CreateState(44, "example.com", "wildcard", resDir, len(scan.WildcardSteps), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := wildcard_flow.NewFiles(resDir)
+	_ = os.MkdirAll(filepath.Dir(files.ProxyPool), 0755)
+	_ = os.WriteFile(files.ProxyPool, []byte("http://1.2.3.4:8080\n"), 0644)
+
+	c := &wildcard_flow.Ctx{
+		RunConfig: wildcard_flow.RunConfig{
+			Domain:    "example.com",
+			ResultDir: resDir,
+			AutoProxy: true,
+			Cfg:       config.DefaultConfig(),
+		},
+		GoCtx:    context.Background(),
+		StateMgr: stateMgr,
+		State:    state,
+		F:        files,
+	}
+
+	wildcard_flow.StepProxyScraping(c)
+	if !c.AutoProxyActive {
+		t.Error("expected AutoProxyActive=true even when initial proxy scraping fails, so mid-scan refresh can retry")
+	}
+	if data, statErr := os.ReadFile(files.ProxyPool); statErr == nil && len(strings.TrimSpace(string(data))) > 0 {
+		t.Errorf("expected stale proxy_pool.txt cleared on fresh non-resumed run, got %q", string(data))
 	}
 }

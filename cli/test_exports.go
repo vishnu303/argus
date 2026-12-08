@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/vishnu303/argus/pkg/config"
+	"github.com/vishnu303/argus/pkg/scan"
+	wf "github.com/vishnu303/argus/pkg/wildcard_flow"
 )
 
 // ParseWildcardHeadersForTest parses -H/--header flags on wildcardCmd and resets wildcard flags.
@@ -53,3 +55,8 @@ func WriteCorruptConfigForTest(path, raw string) error {
 
 // ConfigPathFlagVar returns the active --config flag value.
 func ConfigPathFlagVar() string { return config.GetDefaultConfigPath() }
+
+// BuildResumeWildcardConfigForTest exposes buildResumeWildcardConfig for regression tests.
+func BuildResumeWildcardConfigForTest(scanID int64, state *scan.State, rawCfg []byte) wf.RunConfig {
+	return buildResumeWildcardConfig(scanID, state, parseResumeOpts(rawCfg))
+}

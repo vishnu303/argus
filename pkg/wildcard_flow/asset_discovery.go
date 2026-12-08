@@ -12,12 +12,14 @@ package wildcard_flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/vishnu303/argus/pkg/flowkit"
 	"github.com/vishnu303/argus/pkg/ingest"
 	"github.com/vishnu303/argus/pkg/logger"
+	"github.com/vishnu303/argus/pkg/tools"
 	"github.com/vishnu303/argus/utils"
 )
 
@@ -39,7 +41,7 @@ func stepPassiveEnum(c *Ctx) flowkit.StepResult {
 	var subfinderOK, assetfinderOK, sublist3rOK bool
 	var resultMu sync.Mutex
 
-	err := runWithSkip(c, "passive enum", func(sCtx context.Context) error {
+	passiveSettled, err := runWithSkipTracked(c, "passive enum", func(sCtx context.Context) error {
 		var wg sync.WaitGroup
 		wg.Add(3)
 
@@ -100,21 +102,26 @@ func stepPassiveEnum(c *Ctx) flowkit.StepResult {
 		passiveSkipped = true
 	}
 
-	if c.ScanID > 0 {
-		subfinderCount, _ := ingest.ParseSubdomainsFile(c.ScanID, c.F.SubfinderOut, "subfinder")
-		assetfinderCount, _ := ingest.ParseSubdomainsFile(c.ScanID, c.F.AssetfinderOut, "assetfinder")
-		sublist3rCount, _ := ingest.ParseSubdomainsFile(c.ScanID, c.F.Sublist3rOut, "sublist3r")
-		totalPassive := subfinderCount + assetfinderCount + sublist3rCount
-		label := ""
-		if passiveSkipped {
-			label = " (partial)"
+	var subfinderCount, assetfinderCount, sublist3rCount int
+	if !passiveSettled {
+		logger.Warning("Passive enumeration exceeded skip grace window — deferring partial ingestion to avoid file races")
+	} else {
+		if c.ScanID > 0 {
+			subfinderCount, _ = ingest.ParseSubdomainsFile(c.ScanID, c.F.SubfinderOut, "subfinder")
+			assetfinderCount, _ = ingest.ParseSubdomainsFile(c.ScanID, c.F.AssetfinderOut, "assetfinder")
+			sublist3rCount, _ = ingest.ParseSubdomainsFile(c.ScanID, c.F.Sublist3rOut, "sublist3r")
+			totalPassive := subfinderCount + assetfinderCount + sublist3rCount
+			label := ""
+			if passiveSkipped {
+				label = " (partial)"
+			}
+			logger.Result(totalPassive, "subdomains from passive sources%s", label)
 		}
-		logger.Result(totalPassive, "subdomains from passive sources%s", label)
-	}
 
-	subfinderCount, _ := utils.CountFileLines(c.F.SubfinderOut)
-	assetfinderCount, _ := utils.CountFileLines(c.F.AssetfinderOut)
-	sublist3rCount, _ := utils.CountFileLines(c.F.Sublist3rOut)
+		subfinderCount, _ = utils.CountFileLines(c.F.SubfinderOut)
+		assetfinderCount, _ = utils.CountFileLines(c.F.AssetfinderOut)
+		sublist3rCount, _ = utils.CountFileLines(c.F.Sublist3rOut)
+	}
 
 	resultMu.Lock()
 	anyOK := subfinderOK || assetfinderOK || sublist3rOK
@@ -139,14 +146,14 @@ func stepActiveEnum(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.AmassOut)
+
 	if c.SkipAmass {
 		logger.Skip("Skipping Amass (--skip-amass)")
 		logger.FileDebug("amass skipped via --skip-amass flag")
 		c.markStepCompleteSafe("active_enum")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
-
-	writeEmptyFile(c.F.AmassOut)
 	logger.ToolStart("Amass")
 	logger.FileDebug("amass input: domain=%s out=%s", c.Domain, c.F.AmassOut)
 
@@ -156,7 +163,7 @@ func stepActiveEnum(c *Ctx) flowkit.StepResult {
 	}); err != nil {
 		if err == ErrToolSkipped {
 			amassSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			logger.ToolFail("Amass", err.Error())
 			c.markStepFailedSafe("active_enum", err)
 		}
@@ -188,6 +195,8 @@ func stepGitHubRecon(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.GithubSubsOut)
+
 	if c.GitHubToken == "" {
 		logger.Skip("Skipping GitHub Recon (set api_keys.github or --github-token)")
 		logger.Warning("Set api_keys.github in config.yaml or pass --github-token flag for GitHub recon")
@@ -195,8 +204,6 @@ func stepGitHubRecon(c *Ctx) flowkit.StepResult {
 		c.markStepCompleteIfNoFailure("github_recon")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
-
-	writeEmptyFile(c.F.GithubSubsOut)
 	logger.ToolStart("github-subdomains")
 	logger.FileDebug("github-subdomains input: domain=%s token_len=%d out=%s", c.Domain, len(c.GitHubToken), c.F.GithubSubsOut)
 
@@ -206,7 +213,7 @@ func stepGitHubRecon(c *Ctx) flowkit.StepResult {
 	}); err != nil {
 		if err == ErrToolSkipped {
 			githubSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			c.markStepFailedSafe("github_recon", err)
 			logger.ToolFail("github-subdomains", err.Error())
 		}
@@ -238,63 +245,92 @@ func stepSearchEngineRecon(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.UncoverOut)
+	writeEmptyFile(c.F.UncoverHostsOut)
+	writeEmptyFile(c.F.UncoverURLsOut)
+	removeFileIfExists(c.F.UncoverOut + ".ssl.tmp")
+
 	if c.SkipUncover {
 		logger.Skip("Skipping Uncover (--skip-uncover)")
 		c.markStepCompleteSafe("search_engine_recon")
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	writeEmptyFile(c.F.UncoverOut)
-	writeEmptyFile(c.F.UncoverHostsOut)
-	writeEmptyFile(c.F.UncoverURLsOut)
-	logger.ToolStart("Uncover")
+	if !c.Tb.HasUncoverKeys() {
+		logger.Skip("Skipping Uncover (no uncover API keys configured)")
+		logger.FileDebug("search_engine_recon skipped: no uncover API keys configured")
+		c.markStepCompleteIfNoFailure("search_engine_recon")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
 
-	var uncoverSkipped bool
-	uncoverErr := runWithSkip(c, "uncover", func(sCtx context.Context) error {
+	logger.ToolStart("Uncover")
+	uncoverErr, uncoverSkipped := runUncoverQueries(c)
+	if uncoverErr == nil && !uncoverSkipped && !c.cancelled() {
+		logger.ToolDone("Uncover")
+	}
+
+	ingestUncoverResults(c, uncoverSkipped)
+
+	// Extract hostnames and explicit URLs so DNS consolidation & URL consolidation can merge them.
+	extractUncoverHosts(c.F.UncoverOut, c.F.UncoverHostsOut, c.Domain, c)
+	extractUncoverURLs(c.F.UncoverOut, c.F.UncoverURLsOut, c.Domain, c)
+
+	c.markStepCompleteIfNoFailure("search_engine_recon")
+	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+func runUncoverQueries(c *Ctx) (uncoverErr error, uncoverSkipped bool) {
+	uncoverErr = runWithSkip(c, "uncover", func(sCtx context.Context) error {
 		return c.Tb.RunUncover(sCtx, c.Domain, c.F.UncoverOut)
 	})
 	if uncoverErr != nil {
-		if uncoverErr == ErrToolSkipped {
+		if uncoverErr == ErrToolSkipped || errors.Is(uncoverErr, tools.ErrNoUncoverKeys) {
+			if errors.Is(uncoverErr, tools.ErrNoUncoverKeys) {
+				logger.Skip("Skipping Uncover (no uncover API keys configured)")
+			}
 			uncoverSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			c.markStepFailedSafe("search_engine_recon", uncoverErr)
 			logger.ToolFail("Uncover", uncoverErr.Error())
 		}
-	} else if !c.cancelled() && c.Domain != "" {
+		return uncoverErr, uncoverSkipped
+	}
+	if !c.cancelled() && c.Domain != "" {
 		// Also query TLS certificate subjects (`ssl:"domain"`) to surface IPs/hosts
 		// covered by target certs that passive hostname queries miss.
 		sslOut := c.F.UncoverOut + ".ssl.tmp"
-		_ = runWithSkip(c, "uncover (ssl certs)", func(sCtx context.Context) error {
+		sslErr := runWithSkip(c, "uncover (ssl certs)", func(sCtx context.Context) error {
 			return c.Tb.RunUncoverQuery(sCtx, fmt.Sprintf(`ssl:"%s"`, c.Domain), sslOut)
 		})
+		if sslErr == ErrToolSkipped {
+			uncoverSkipped = true
+		} else if sslErr != nil && !c.cancelled() {
+			logger.Warning("Uncover SSL certificate query failed (%v) — keeping hostname query results", sslErr)
+			logger.FileDebug("uncover ssl query failed: %v", sslErr)
+		}
 		if utils.FileExists(sslOut) {
 			_ = utils.MergeAndDeduplicate([]string{c.F.UncoverOut, sslOut}, c.F.UncoverOut)
 			_ = utils.FilterFileLines(c.F.UncoverOut, func(l string) bool { return l != "" })
 		}
 		removeFileIfExists(sslOut)
 	}
+	return uncoverErr, uncoverSkipped
+}
 
-	if c.ScanID > 0 {
-		scopedUncover, cleanupUncover, fErr := c.filterUncoverFileToScope(c.F.UncoverOut)
-		if fErr != nil {
-			scopedUncover = c.F.UncoverOut
-			cleanupUncover = func() {}
-		}
-		subs, ports, _ := ingest.ParseUncoverOutput(c.ScanID, scopedUncover, c.Domain)
-		cleanupUncover()
-		label := ""
-		if uncoverSkipped {
-			label = " (partial)"
-		}
-		logger.Result(subs, "hosts via search engine dorking (%d open ports discovered)%s", ports, label)
+func ingestUncoverResults(c *Ctx, uncoverSkipped bool) {
+	if c.ScanID <= 0 {
+		return
 	}
-
-	// Extract hostnames and explicit URLs so DNS consolidation & URL consolidation can merge them.
-	if n := extractUncoverHosts(c.F.UncoverOut, c.F.UncoverHostsOut, c.Domain, c); n > 0 {
-		logger.ToolDone("Uncover")
+	scopedUncover, cleanupUncover, fErr := c.filterUncoverFileToScope(c.F.UncoverOut)
+	if fErr != nil {
+		scopedUncover = c.F.UncoverOut
+		cleanupUncover = func() {}
 	}
-	extractUncoverURLs(c.F.UncoverOut, c.F.UncoverURLsOut, c.Domain, c)
-
-	c.markStepCompleteIfNoFailure("search_engine_recon")
-	return flowkit.StepResult{Cancelled: c.cancelled()}
+	subs, ports, _ := ingest.ParseUncoverOutput(c.ScanID, scopedUncover, c.Domain)
+	cleanupUncover()
+	label := ""
+	if uncoverSkipped {
+		label = " (partial)"
+	}
+	logger.Result(subs, "hosts via search engine dorking (%d open ports discovered)%s", ports, label)
 }

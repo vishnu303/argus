@@ -14,7 +14,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"io"
 	"net"
 	neturl "net/url"
 	"os"
@@ -43,6 +42,7 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 	writeEmptyFile(c.F.DnsxOut)
+	writeEmptyFile(c.F.DnsxPermOut)
 
 	passiveSources := existingFiles(
 		c.F.SubfinderOut,
@@ -117,25 +117,33 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 		}
 	}
 
+	runInitialDNSxPass(c, subCount)
+
+	c.markStepCompleteIfNoFailure("dns_resolution")
+	return flowkit.StepResult{Cancelled: c.cancelled()}
+}
+
+func runInitialDNSxPass(c *Ctx, subCount int) {
 	logger.ToolStart("dnsx")
 	logger.FileDebug("dnsx input: %s (%d lines) out=%s", c.F.ConsolidatedSubs, subCount, c.F.DnsxOut)
 
 	var dnsxSkipped bool
-	if err := runWithSkip(c, "dnsx", func(sCtx context.Context) error {
+	dnsxErr := runWithSkip(c, "dnsx", func(sCtx context.Context) error {
 		return c.Tb.RunDnsx(sCtx, c.F.ConsolidatedSubs, c.F.DnsxOut, c.ResolversPath)
-	}); err != nil {
-		if err == ErrToolSkipped {
+	})
+	if dnsxErr != nil {
+		if dnsxErr == ErrToolSkipped {
 			dnsxSkipped = true
-		} else {
-			c.markStepFailedSafe("dns_resolution", err)
-			logger.ToolFail("dnsx", err.Error())
+		} else if !c.cancelled() {
+			c.markStepFailedSafe("dns_resolution", dnsxErr)
+			logger.ToolFail("dnsx", dnsxErr.Error())
 		}
 	}
 
 	if utils.FileExists(c.F.DnsxOut) {
 		c.purgeExcludedDNSxIPs()
 		processDnsxPostDiscovery(c)
-		if !c.cancelled() {
+		if !dnsxSkipped && dnsxErr == nil && !c.cancelled() {
 			runDNSPermutations(c)
 		}
 		uniqueHosts, _ := utils.CountUniqueDNSxHosts(c.F.DnsxOut)
@@ -147,9 +155,6 @@ func stepDNSConsolidation(c *Ctx) flowkit.StepResult {
 		logger.Result(uniqueHosts, "hosts resolved (%d DNS records)%s", resolvedCount, label)
 		logger.FileDebug("dnsx output: %d hosts (%d resolved records) -> %s", uniqueHosts, resolvedCount, c.F.DnsxOut)
 	}
-
-	c.markStepCompleteIfNoFailure("dns_resolution")
-	return flowkit.StepResult{Cancelled: c.cancelled()}
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -163,6 +168,9 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.ShufflednsOut)
+	writeEmptyFile(c.F.ShufflednsDnsxOut)
+
 	if c.SkipShuffleDNS {
 		logger.Skip("Skipping ShuffleDNS (--skip-shuffledns)")
 		logger.FileDebug("shuffledns skipped via --skip-shuffledns flag")
@@ -175,7 +183,6 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	writeEmptyFile(c.F.ShufflednsOut)
 	logger.ToolStart("ShuffleDNS")
 	logger.FileDebug("shuffledns input: domain=%s wordlist=%s resolvers=%s out=%s",
 		c.Domain, c.DNSWordlistPath, c.ResolversPath, c.F.ShufflednsOut)
@@ -187,29 +194,29 @@ func stepDNSBruteforce(c *Ctx) flowkit.StepResult {
 	if err != nil {
 		if err == ErrToolSkipped {
 			shufflednsSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			c.markStepFailedSafe("dns_bruteforce", err)
 			logger.ToolFail("ShuffleDNS", err.Error())
 		}
 	}
 
-	if (err == nil || shufflednsSkipped) && !c.cancelled() {
+	newCount := 0
+	if err == nil && !shufflednsSkipped && !c.cancelled() {
 		runSubzoneBruteforce(c)
 	}
-
-	newCount := 0
-	if (err == nil || shufflednsSkipped) && utils.FileExists(c.F.ShufflednsOut) {
-		newCount = mergeBruteforcedIntoConsolidated(c)
-	}
-
-	if c.ScanID > 0 && utils.FileExists(c.F.ShufflednsOut) {
-		count, _ := ingest.ParseSubdomainsFile(c.ScanID, c.F.ShufflednsOut, "shuffledns")
-		label := ""
-		if shufflednsSkipped {
-			label = " (partial)"
+	if (err == nil || shufflednsSkipped) && !c.cancelled() {
+		if utils.FileExists(c.F.ShufflednsOut) {
+			newCount = mergeBruteforcedIntoConsolidated(c)
 		}
-		logger.Result(count, "subdomains via DNS brute-force (%d new)%s", newCount, label)
-		logger.FileDebug("shuffledns output: %d subdomains -> %s", count, c.F.ShufflednsOut)
+		if c.ScanID > 0 && utils.FileExists(c.F.ShufflednsOut) {
+			count, _ := ingest.ParseSubdomainsFile(c.ScanID, c.F.ShufflednsOut, "shuffledns")
+			label := ""
+			if shufflednsSkipped {
+				label = " (partial)"
+			}
+			logger.Result(count, "subdomains via DNS brute-force (%d new)%s", newCount, label)
+			logger.FileDebug("shuffledns output: %d subdomains -> %s", count, c.F.ShufflednsOut)
+		}
 	}
 
 	c.markStepCompleteIfNoFailure("dns_bruteforce")
@@ -280,6 +287,7 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 	}
 	writeEmptyFile(c.F.HttpxOut)
 	writeEmptyFile(c.F.HttpxLiveHosts)
+	writeEmptyFile(c.F.HttpxLiveOrigins)
 
 	if err := prepareHttpxInput(c); err != nil {
 		c.markStepFailedSafe("http_probing", err)
@@ -287,17 +295,22 @@ func stepHTTPProbing(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: c.cancelled()}
 	}
 
-	logger.ToolStart("httpx")
 	hostInputCount, _ := utils.CountFileLines(c.F.HttpxInput)
 	logger.FileDebug("httpx input: %s (%d hosts) out=%s", c.F.HttpxInput, hostInputCount, c.F.HttpxOut)
+	if hostInputCount == 0 {
+		logger.ToolSkip("httpx", "no targets")
+		c.markStepCompleteIfNoFailure("http_probing")
+		return flowkit.StepResult{Cancelled: c.cancelled()}
+	}
 
+	logger.ToolStart("httpx")
 	var httpxSkipped bool
 	if err := runWithSkip(c, "httpx", func(sCtx context.Context) error {
 		return c.Tb.RunHttpx(sCtx, c.F.HttpxInput, c.F.HttpxOut)
 	}); err != nil {
 		if err == ErrToolSkipped {
 			httpxSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			c.markStepFailedSafe("http_probing", err)
 			logger.ToolFail("httpx", err.Error())
 		}
@@ -340,6 +353,8 @@ func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 		return flowkit.StepResult{Cancelled: cancelled}
 	}
 
+	writeEmptyFile(c.F.TlsxOut)
+
 	if c.SkipTlsx {
 		logger.Skip("Skipping tlsx (--skip-tlsx)")
 	} else {
@@ -366,9 +381,13 @@ func stepTLSAnalysis(c *Ctx) flowkit.StepResult {
 func runTLSAnalysisTool(c *Ctx) {
 	writeEmptyFile(c.F.TlsxOut)
 	tlsxTarget := prepareTlsxInput(c)
-	logger.ToolStart("tlsx")
 	inputCount, _ := utils.CountFileLines(tlsxTarget)
 	logger.FileDebug("tlsx input: %s (%d hosts) out=%s", tlsxTarget, inputCount, c.F.TlsxOut)
+	if inputCount == 0 {
+		logger.ToolSkip("tlsx", "no targets")
+		return
+	}
+	logger.ToolStart("tlsx")
 
 	var tlsxSkipped bool
 	if err := runWithSkip(c, "tlsx", func(sCtx context.Context) error {
@@ -376,7 +395,7 @@ func runTLSAnalysisTool(c *Ctx) {
 	}); err != nil {
 		if err == ErrToolSkipped {
 			tlsxSkipped = true
-		} else {
+		} else if !c.cancelled() {
 			c.markStepFailedSafe("tls_analysis", err)
 			logger.ToolFail("tlsx", err.Error())
 		}
@@ -515,16 +534,10 @@ func reprobeSubdomainsWithHttpx(c *Ctx, newSubs []string, inputPath, httpxOutPat
 			logger.Result(liveCount, "live hosts from %s subdomains%s", label, skipLabel)
 			_ = utils.MergeAndDeduplicate([]string{c.F.HttpxLiveHosts, httpxLivePath}, c.F.HttpxLiveHosts)
 			dedupeHostURLsFile(c.F.HttpxLiveHosts)
+			syncHttpxLiveOrigins(c.F.HttpxLiveHosts, c.F.HttpxLiveOrigins)
 		}
 
-		if fIn, err := os.Open(httpxOutPath); err == nil {
-			fOut, openErr := os.OpenFile(c.F.HttpxOut, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-			if openErr == nil {
-				_, _ = io.Copy(fOut, fIn)
-				fOut.Close()
-			}
-			fIn.Close()
-		}
+		appendFileLines(httpxOutPath, c.F.HttpxOut)
 		c.refreshPassiveWAFMap()
 	}
 
@@ -648,23 +661,27 @@ func stepPortScanning(c *Ctx) flowkit.StepResult {
 		}
 		c.markStepCompleteIfNoFailure("port_scanning")
 	} else {
-		logger.ToolStart("Naabu")
 		naabuInput, ipToHosts, inputCount := prepareNaabuInput(c)
 		logger.FileDebug("naabu input: %s (%d targets) out=%s", naabuInput, inputCount, c.F.NaabuOut)
 
 		var naabuSkipped bool
-		if err := runWithSkip(c, "naabu", func(sCtx context.Context) error {
-			return c.Tb.RunNaabuList(sCtx, naabuInput, c.F.NaabuOut)
-		}); err != nil {
-			if err == ErrToolSkipped {
-				naabuSkipped = true
-			} else {
-				c.markStepFailedSafe("port_scanning", err)
-				logger.Error("Naabu failed: %v", err)
+		if inputCount == 0 {
+			logger.ToolSkip("Naabu", "no targets")
+		} else {
+			logger.ToolStart("Naabu")
+			if err := runWithSkip(c, "naabu", func(sCtx context.Context) error {
+				return c.Tb.RunNaabuList(sCtx, naabuInput, c.F.NaabuOut)
+			}); err != nil {
+				if err == ErrToolSkipped {
+					naabuSkipped = true
+				} else if !c.cancelled() {
+					c.markStepFailedSafe("port_scanning", err)
+					logger.Error("Naabu failed: %v", err)
+				}
 			}
-		}
-		if utils.FileExists(c.F.NaabuOut) {
-			expandNaabuIPsToHosts(c.F.NaabuOut, ipToHosts)
+			if utils.FileExists(c.F.NaabuOut) {
+				expandNaabuIPsToHosts(c.F.NaabuOut, ipToHosts)
+			}
 		}
 		mergeUncoverPortsIntoNaabu(c)
 		if utils.FileExists(c.F.NaabuOut) {
@@ -1004,7 +1021,14 @@ func syncDBSubdomainsToConsolidated(c *Ctx) {
 // purgeExcludedDNSxIPs removes hosts from DnsxOut and ConsolidatedSubs when
 // all of their resolved A/AAAA IPs fall inside Scope.ExcludeIPs.
 func (c *Ctx) purgeExcludedDNSxIPs() {
-	if c == nil || c.ScopeFilter == nil || !utils.FileExists(c.F.DnsxOut) {
+	if c == nil {
+		return
+	}
+	c.purgeExcludedDNSxIPsFile(c.F.DnsxOut, true)
+}
+
+func (c *Ctx) purgeExcludedDNSxIPsFile(dnsxPath string, syncConsolidated bool) {
+	if c == nil || c.ScopeFilter == nil || dnsxPath == "" || !utils.FileExists(dnsxPath) {
 		return
 	}
 	type dnsxIPRec struct {
@@ -1015,7 +1039,7 @@ func (c *Ctx) purgeExcludedDNSxIPs() {
 	excludedHosts := make(map[string]bool)
 	allowedHosts := make(map[string]bool)
 
-	_ = utils.FilterFileLines(c.F.DnsxOut, func(line string) bool {
+	_ = utils.FilterFileLines(dnsxPath, func(line string) bool {
 		var rec dnsxIPRec
 		if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &rec); err != nil || rec.Host == "" {
 			return false
@@ -1044,7 +1068,7 @@ func (c *Ctx) purgeExcludedDNSxIPs() {
 	for h := range allowedHosts {
 		delete(excludedHosts, h)
 	}
-	if len(excludedHosts) > 0 && utils.FileExists(c.F.ConsolidatedSubs) {
+	if syncConsolidated && len(excludedHosts) > 0 && utils.FileExists(c.F.ConsolidatedSubs) {
 		_ = utils.FilterFileLines(c.F.ConsolidatedSubs, func(line string) bool {
 			h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(line), "."))
 			return !excludedHosts[h]
@@ -1134,10 +1158,8 @@ func extractDnsxIPsAndEmbeddedSubs(c *Ctx, dnsxPath string) (map[string]string, 
 		}
 		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.Host), "."))
 		if h != "" && c.hostInScope(h) {
-			if len(rec.A) > 0 && c.ipAllowed(rec.A[0]) {
-				domainIPs[h] = strings.TrimSpace(rec.A[0])
-			} else if len(rec.AAAA) > 0 && c.ipAllowed(rec.AAAA[0]) {
-				domainIPs[h] = strings.TrimSpace(rec.AAAA[0])
+			if ip := firstAllowedDNSxIP(c, rec.A, rec.AAAA); ip != "" {
+				domainIPs[h] = ip
 			}
 		}
 		for _, v := range append(append(append([]string(nil), rec.CNAME...), rec.MX...), rec.NS...) {
@@ -1150,6 +1172,22 @@ func extractDnsxIPsAndEmbeddedSubs(c *Ctx, dnsxPath string) (map[string]string, 
 		}
 	}
 	return domainIPs, extra
+}
+
+func firstAllowedDNSxIP(c *Ctx, ipsA, ipsAAAA []string) string {
+	for _, raw := range ipsA {
+		ip := strings.TrimSpace(raw)
+		if ip != "" && c.ipAllowed(ip) {
+			return ip
+		}
+	}
+	for _, raw := range ipsAAAA {
+		ip := strings.TrimSpace(raw)
+		if ip != "" && c.ipAllowed(ip) {
+			return ip
+		}
+	}
+	return ""
 }
 
 var dnsPermModifiers = []string{
@@ -1274,10 +1312,7 @@ func appendDnsxSubsetAndSync(c *Ctx, subsetDnsxPath, source string) {
 		return
 	}
 	// Filter IP exclusions cleanly against subset file before merging into DnsxOut.
-	origDnsx := c.F.DnsxOut
-	c.F.DnsxOut = subsetDnsxPath
-	c.purgeExcludedDNSxIPs()
-	c.F.DnsxOut = origDnsx
+	c.purgeExcludedDNSxIPsFile(subsetDnsxPath, false)
 
 	domainIPs, _ := extractDnsxIPsAndEmbeddedSubs(c, subsetDnsxPath)
 	if len(domainIPs) == 0 {

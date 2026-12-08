@@ -278,6 +278,7 @@ type Ctx struct {
 
 	// Proxy rotation
 	Rotator            *proxy_scraping.Rotator // mubeng background process (nil if not using auto-proxy)
+	AutoProxyActive    bool                    // true once auto-proxy rotation started (enables recovery after transient failures)
 	ProxyTotalScraped  int                     // total proxies found during fetch phase
 	ProxyTotalValid    int                     // proxies that passed target domain validation
 	ProxyLastRefreshed time.Time               // timestamp of last proxy harvest/revalidation
@@ -349,12 +350,31 @@ func Run(cfg RunConfig) error {
 
 	orchestrate.HandleSignals(goCtx, cancel)
 
+	// Compile scope before touching DB/state so malformed scope config never
+	// creates an orphaned scan record.
+	var compiledScope *scope.Scope
+	if cfg.Cfg != nil {
+		var sErr error
+		compiledScope, sErr = scope.New(&cfg.Cfg.Scope)
+		if sErr != nil {
+			return fmt.Errorf("failed to compile scope rules: %w (fix the scope patterns in config.yaml)", sErr)
+		}
+	}
+
 	// ── Database record & scan state ─────────────────────────
 	configJSON := marshalRunConfig(cfg)
 
 	stateMgr := scan.NewManager(paths.StateDir())
 	scanID, scanState, err := initScanRecord(&cfg, stateMgr, configJSON)
 	if err != nil {
+		return err
+	}
+
+	// ── Ensure output subdirectories exist ───────────────────
+	if err := ensureResultSubdirs(cfg.ResultDir); err != nil {
+		if scanID > 0 {
+			_ = database.UpdateScanStatus(scanID, database.StatusFailed)
+		}
 		return err
 	}
 
@@ -391,14 +411,6 @@ func Run(cfg RunConfig) error {
 	infra.ToolBox.WithCustomAuth(cfg.CustomCookie, authHeaders)
 	infra.ToolBox.WithResultDir(cfg.ResultDir)
 
-	// ── Ensure output subdirectories exist ───────────────────
-	if err := os.MkdirAll(filepath.Join(cfg.ResultDir, "intermediate_files"), 0755); err != nil {
-		return fmt.Errorf("cannot create intermediate_files dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Join(cfg.ResultDir, "final_files"), 0755); err != nil {
-		return fmt.Errorf("cannot create final_files dir: %w", err)
-	}
-
 	// ── Build shared Ctx ─────────────────────────────────────
 	c := &Ctx{
 		RunConfig:          cfg,
@@ -434,20 +446,10 @@ func Run(cfg RunConfig) error {
 	logger.Info("Press 's' at any time to skip the current tool")
 	logger.Info("Mode: %s", cfg.Mode)
 
-	// Wire scope from config. A configured scope that fails to compile must
-	// abort the scan: continuing with ScopeFilter == nil would run fully
-	// permissive and silently scan targets the user explicitly excluded.
-	// Permissive mode is only valid when no scope rules were configured.
-	if cfg.Cfg != nil {
-		sc, err := scope.New(&cfg.Cfg.Scope)
-		if err != nil {
-			if scanID > 0 {
-				_ = database.UpdateScanStatus(scanID, database.StatusFailed)
-			}
-			return fmt.Errorf("failed to compile scope rules: %w (fix the scope patterns in config.yaml)", err)
-		}
-		c.ScopeFilter = sc
-		if summary := sc.Summary(); summary != "All domains in scope" {
+	// Wire pre-compiled scope into Ctx.
+	if compiledScope != nil {
+		c.ScopeFilter = compiledScope
+		if summary := compiledScope.Summary(); summary != "All domains in scope" {
 			logger.Info("Scope: %s", summary)
 		}
 	}
@@ -458,6 +460,16 @@ func Run(cfg RunConfig) error {
 	}
 
 	finalizeScan(c, database.StatusCompleted)
+	return nil
+}
+
+func ensureResultSubdirs(resultDir string) error {
+	if err := os.MkdirAll(filepath.Join(resultDir, "intermediate_files"), 0755); err != nil {
+		return fmt.Errorf("cannot create intermediate_files dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(resultDir, "final_files"), 0755); err != nil {
+		return fmt.Errorf("cannot create final_files dir: %w", err)
+	}
 	return nil
 }
 
@@ -584,6 +596,13 @@ func resumeScanRecord(cfg *RunConfig, stateMgr *scan.Manager) (int64, *scan.Stat
 	scanState, err := stateMgr.LoadState(scanID)
 	if err != nil {
 		return 0, nil, fmt.Errorf("cannot resume scan #%d: %w", scanID, err)
+	}
+
+	if scanState.Type != "" && scanState.Type != "wildcard" {
+		return 0, nil, fmt.Errorf("scan type mismatch for resumed scan #%d: state type is %q, expected \"wildcard\"", scanID, scanState.Type)
+	}
+	if scanState.TotalSteps <= 0 {
+		return 0, nil, fmt.Errorf("cannot resume scan #%d: invalid state (total_steps=%d)", scanID, scanState.TotalSteps)
 	}
 
 	// Validate target match (case- and trailing-dot-insensitive)

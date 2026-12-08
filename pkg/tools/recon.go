@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -338,11 +339,15 @@ func (t *ToolBox) RunUncover(ctx context.Context, domain string, outputFile stri
 	return t.RunUncoverQuery(ctx, domain, outputFile)
 }
 
+// ErrNoUncoverKeys indicates that no complete Uncover search-engine credentials
+// are configured in config.yaml or environment variables.
+var ErrNoUncoverKeys = errors.New("no uncover API keys configured — set shodan/censys/fofa/quake/zoomeye keys in config.yaml or env")
+
 // RunUncoverQuery runs uncover with an arbitrary search expression (e.g., domain or ssl:"domain").
 func (t *ToolBox) RunUncoverQuery(ctx context.Context, query string, outputFile string) error {
-	engines := t.uncoverEngines()
+	engines := t.UncoverEngines()
 	if len(engines) == 0 {
-		return fmt.Errorf("no uncover API keys configured — set shodan/censys/fofa/quake/zoomeye keys in config.yaml")
+		return ErrNoUncoverKeys
 	}
 
 	args := []string{
@@ -401,10 +406,10 @@ func (t *ToolBox) censysCredentials() (string, string, bool) {
 	return "", "", false
 }
 
-// uncoverEngines returns only the engines for which API keys are configured.
-// If no keys are set, returns an empty slice so RunUncover can skip gracefully.
-func (t *ToolBox) uncoverEngines() []string {
-	if t.APIKeys == nil {
+// UncoverEngines returns only the Uncover engines for which complete API
+// credentials are available. Returns nil when no keys are configured.
+func (t *ToolBox) UncoverEngines() []string {
+	if t == nil || t.APIKeys == nil {
 		return nil
 	}
 	var engines []string
@@ -427,6 +432,11 @@ func (t *ToolBox) uncoverEngines() []string {
 		engines = append(engines, "zoomeye")
 	}
 	return engines
+}
+
+// HasUncoverKeys reports whether at least one Uncover engine has usable credentials.
+func (t *ToolBox) HasUncoverKeys() bool {
+	return len(t.UncoverEngines()) > 0
 }
 
 // --- Fingerprinting & WAF ---

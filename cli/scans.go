@@ -287,6 +287,13 @@ func (o resumeOpts) boolVal(key string) bool {
 	return v
 }
 
+func (o resumeOpts) boolDefaultVal(key string, def bool) bool {
+	if v, ok := o[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
 func (o resumeOpts) strVal(key string) string {
 	v, _ := o[key].(string)
 	return v
@@ -311,7 +318,7 @@ func (o resumeOpts) hasHeaders(key string) bool {
 	return ok && len(slice) > 0
 }
 
-func resumeWildcardScan(scanID int64, state *scan.State, opts resumeOpts) {
+func buildResumeWildcardConfig(scanID int64, state *scan.State, opts resumeOpts) wf.RunConfig {
 	// Auth material is persisted as presence flags only (never values),
 	// so authenticated resumes need the flags supplied again.
 	hasCLIAuth := resumeCookie != "" || len(resumeHeaders) > 0 || resumeToken != ""
@@ -339,7 +346,7 @@ func resumeWildcardScan(scanID int64, state *scan.State, opts resumeOpts) {
 		}
 	}
 
-	if err := wf.Run(wf.RunConfig{
+	return wf.RunConfig{
 		Domain:          state.Target,
 		ResultDir:       state.ResultDir,
 		Mode:            Mode,
@@ -362,13 +369,17 @@ func resumeWildcardScan(scanID int64, state *scan.State, opts resumeOpts) {
 		ResolversPath:   opts.strVal("resolvers"),
 		GitHubToken:     token,
 		ResumeScanID:    scanID,
-		GenerateReport:  true,
+		GenerateReport:  opts.boolDefaultVal("generate_report", true),
 		SaveLog:         opts.boolVal("save_log"),
 		CustomCookie:    resumeCookie,
 		CustomHeaders:   resumeHeaders,
 		CustomToken:     resumeToken,
 		AutoProxy:       effAutoProxy,
-	}); err != nil {
+	}
+}
+
+func resumeWildcardScan(scanID int64, state *scan.State, opts resumeOpts) {
+	if err := wf.Run(buildResumeWildcardConfig(scanID, state, opts)); err != nil {
 		logger.Error("Resume failed: %v", err)
 	}
 }

@@ -313,3 +313,26 @@ func TestResolveWordlists_PreservesMissingCustomPath(t *testing.T) {
 		t.Errorf("expected empty subdomains wordlist resolved via SecLists %q, got %q", subFile, loaded.General.Wordlists.Subdomains)
 	}
 }
+
+func TestResolvedAPIKeys_PopulatesEnvWithoutMutatingConfig(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.APIKeys.Shodan = "cfg_shodan"
+	t.Setenv("SHODAN_API_KEY", "env_shodan")
+	t.Setenv("FOFA_KEY", "env_fofa_key")
+	t.Setenv("FOFA_EMAIL", "fofa@example.com")
+	t.Setenv("VT_API_KEY", "env_vt_key")
+
+	resolved := cfg.ResolvedAPIKeys()
+	if resolved.Shodan != "cfg_shodan" {
+		t.Errorf("expected config Shodan key to win over env, got %q", resolved.Shodan)
+	}
+	if resolved.Fofa != "env_fofa_key" || resolved.FofaEmail != "fofa@example.com" {
+		t.Errorf("expected env FOFA credentials populated, got key=%q email=%q", resolved.Fofa, resolved.FofaEmail)
+	}
+	if resolved.VirusTotal != "env_vt_key" {
+		t.Errorf("expected env VT key populated, got %q", resolved.VirusTotal)
+	}
+	if cfg.APIKeys.Fofa != "" || cfg.APIKeys.FofaEmail != "" || cfg.APIKeys.VirusTotal != "" {
+		t.Errorf("ResolvedAPIKeys must not mutate cfg.APIKeys in place, got %+v", cfg.APIKeys)
+	}
+}

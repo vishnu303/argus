@@ -2,6 +2,7 @@ package wildcard_flow_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vishnu303/argus/pkg/config"
 	"github.com/vishnu303/argus/pkg/database"
 	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/runner"
@@ -183,5 +185,133 @@ func TestValidateTakeoverCandidate_NXDOMAINWithClaimableCNAME(t *testing.T) {
 
 	if !wildcard_flow.ValidateTakeoverCandidate(context.Background(), resolver, "dangling.example.com", "") {
 		t.Error("expected dangling NXDOMAIN + claimable CNAME (.azurewebsites.net) to validate as takeover")
+	}
+}
+
+type takeoverErrRunner struct {
+	finding string
+	err     error
+}
+
+func (r *takeoverErrRunner) Run(ctx context.Context, cmd string, args []string, opts ...runner.Option) (string, error) {
+	if cmd == "nuclei" {
+		for i, a := range args {
+			if a == "-o" && i+1 < len(args) {
+				_ = os.WriteFile(args[i+1], []byte(r.finding), 0644)
+			}
+		}
+		return "", r.err
+	}
+	return "", nil
+}
+
+func TestStepTakeover_TimeoutValidatesPartialResultsAndHardFailureClearsRaw(t *testing.T) {
+	encodeDNSName := func(name string) []byte {
+		var b []byte
+		for _, part := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+			if part == "" {
+				continue
+			}
+			b = append(b, byte(len(part)))
+			b = append(b, part...)
+		}
+		return append(b, 0)
+	}
+
+	// Local mock UDP DNS answering TypeCNAME -> deadapp.azurewebsites.net and
+	// TypeA/AAAA -> NXDOMAIN so ValidateTakeoversFile succeeds deterministically.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rErr := pc.ReadFrom(buf)
+			if rErr != nil || n < 12 {
+				return
+			}
+			qEnd := 12
+			for qEnd < n && buf[qEnd] != 0 {
+				qEnd += int(buf[qEnd]) + 1
+			}
+			qEnd += 5
+			if qEnd > n {
+				continue
+			}
+			resp := make([]byte, 0, 128)
+			qType := uint16(buf[qEnd-4])<<8 | uint16(buf[qEnd-3])
+			if qType == 5 {
+				cnameWire := encodeDNSName("deadapp.azurewebsites.net")
+				resp = append(resp, buf[0], buf[1], 0x81, 0x80)
+				resp = append(resp, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c)
+				resp = append(resp, byte(len(cnameWire)>>8), byte(len(cnameWire)))
+				resp = append(resp, cnameWire...)
+			} else {
+				resp = append(resp, buf[0], buf[1], 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	rawFinding := `{"template-id":"subdomain-takeover","host":"dangling.example.com","type":"http"}` + "\n"
+
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantFailed  bool
+		wantRawLeft bool
+	}{
+		{name: "deadline exceeded preserves partial validation without failing step", err: context.DeadlineExceeded, wantFailed: false, wantRawLeft: true},
+		{name: "hard error fails step and clears unvalidated SubjackOut", err: errors.New("nuclei crashed"), wantFailed: true, wantRawLeft: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths.ResetForTest()
+			tempDir := t.TempDir()
+			t.Setenv("ARGUS_HOME", tempDir)
+			_ = paths.Init()
+
+			resolversPath := filepath.Join(tempDir, "resolvers.txt")
+			_ = os.WriteFile(resolversPath, []byte(pc.LocalAddr().String()+"\n"), 0644)
+
+			stateMgr := scan.NewManager(paths.StateDir())
+			state, sErr := stateMgr.CreateState(91, "example.com", "wildcard", tempDir, len(scan.WildcardSteps), nil)
+			if sErr != nil {
+				t.Fatal(sErr)
+			}
+
+			files := wildcard_flow.NewFiles(tempDir)
+			_ = os.MkdirAll(filepath.Dir(files.DnsxOut), 0755)
+			_ = os.WriteFile(files.DnsxOut, []byte(`{"host":"dangling.example.com","cname":["deadapp.azurewebsites.net"]}`+"\n"), 0644)
+
+			cfg := config.DefaultConfig()
+			c := &wildcard_flow.Ctx{
+				RunConfig: wildcard_flow.RunConfig{
+					Domain:        "example.com",
+					ResolversPath: resolversPath,
+					Cfg:           cfg,
+				},
+				GoCtx:    context.Background(),
+				Tb:       tools.New(&takeoverErrRunner{finding: rawFinding, err: tc.err}, &cfg.Tools),
+				StateMgr: stateMgr,
+				State:    state,
+				F:        files,
+			}
+
+			wildcard_flow.StepTakeoverDetection(c)
+
+			if state.IsStepFailed("takeover_detection") != tc.wantFailed {
+				t.Errorf("IsStepFailed=%v, want %v", state.IsStepFailed("takeover_detection"), tc.wantFailed)
+			}
+			data, _ := os.ReadFile(files.SubjackOut)
+			hasFinding := strings.Contains(string(data), "subdomain-takeover")
+			if hasFinding != tc.wantRawLeft {
+				t.Errorf("SubjackOut hasFinding=%v, want %v (content=%q)", hasFinding, tc.wantRawLeft, string(data))
+			}
+		})
 	}
 }

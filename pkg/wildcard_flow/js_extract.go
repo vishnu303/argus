@@ -195,13 +195,7 @@ func runJsluiceSecretsOnContent(c *Ctx, fetchCtx context.Context, body []byte, s
 		if json.Unmarshal(sc.Bytes(), &entry) != nil || entry.Kind == "" {
 			continue
 		}
-		var val string
-		for _, rawVal := range entry.Data {
-			if s, ok := rawVal.(string); ok && s != "" {
-				val = s
-				break
-			}
-		}
+		val := extractJsluiceSecretValue(entry.Data)
 		if val == "" {
 			continue
 		}
@@ -323,7 +317,7 @@ func regexExtractEndpoints(content, sourceURL string, c *Ctx) []string {
 
 // extractEndpointsFromSourceMap pulls API paths from source map sources array
 // and embedded sourcesContent original source files.
-func extractEndpointsFromSourceMap(mapBody []byte) []string {
+func extractEndpointsFromSourceMap(mapBody []byte, sourceURL string, c *Ctx) []string {
 	var sm struct {
 		Sources        []string `json:"sources"`
 		SourcesContent []string `json:"sourcesContent"`
@@ -341,7 +335,20 @@ func extractEndpointsFromSourceMap(mapBody []byte) []string {
 			endpoints = append(endpoints, ep)
 		}
 	}
-	for _, s := range sm.Sources {
+	extractSourceMapPathEndpoints(sm.Sources, sourceURL, c, addEp)
+	for _, srcContent := range sm.SourcesContent {
+		if srcContent == "" {
+			continue
+		}
+		for _, ep := range regexExtractEndpoints(srcContent, sourceURL, c) {
+			addEp(ep)
+		}
+	}
+	return endpoints
+}
+
+func extractSourceMapPathEndpoints(sources []string, sourceURL string, c *Ctx, addEp func(string)) {
+	for _, s := range sources {
 		if strings.HasPrefix(s, "webpack://") || strings.HasPrefix(s, "ng://") ||
 			strings.HasPrefix(s, "vite://") || strings.HasPrefix(s, "file://") ||
 			strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
@@ -351,18 +358,56 @@ func extractEndpointsFromSourceMap(mapBody []byte) []string {
 		if strings.Contains(lower, "/api/") || strings.Contains(lower, "/v1/") ||
 			strings.Contains(lower, "/v2/") || strings.Contains(lower, "endpoint") ||
 			strings.Contains(lower, "route") || strings.Contains(lower, "handler") {
-			addEp(s)
+			if resolved := normalizeSourceMapEndpoint(s, sourceURL, c); resolved != "" {
+				addEp(resolved)
+			}
 		}
 	}
-	for _, srcContent := range sm.SourcesContent {
-		if srcContent == "" {
-			continue
+}
+
+func normalizeSourceMapEndpoint(candidate, sourceURL string, c *Ctx) string {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(candidate), "http://") || strings.HasPrefix(strings.ToLower(candidate), "https://") {
+		if parsed, err := url.Parse(candidate); err == nil && (c == nil || c.urlInScope(parsed)) {
+			return candidate
 		}
-		for _, ep := range regexExtractEndpoints(srcContent, "", nil) {
-			addEp(ep)
+		return ""
+	}
+	if strings.HasPrefix(candidate, "/") && sourceURL != "" {
+		if base, err := url.Parse(sourceURL); err == nil && base.Host != "" {
+			if c != nil && !c.urlInScope(base) {
+				return ""
+			}
+			return base.Scheme + "://" + base.Host + candidate
 		}
 	}
-	return endpoints
+	return candidate
+}
+
+func extractJsluiceSecretValue(data map[string]any) string {
+	if len(data) == 0 {
+		return ""
+	}
+	preferred := []string{"secret", "match", "value", "key", "token", "password"}
+	for _, k := range preferred {
+		if s, ok := data[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if s, ok := data[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func extractSubdomainsFromSourceMap(mapBody []byte, domain string) []string {

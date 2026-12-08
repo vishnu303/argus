@@ -107,10 +107,10 @@ func RunHarvest(ctx context.Context, cfg HarvestConfig) (*HarvestResult, error) 
 		return nil, fmt.Errorf("cannot create proxy scraping work dir: %w", err)
 	}
 
-	// Clean up stale files from previous runs to prevent reusing old results
+	// Clean up temporary working files from previous runs; keep any existing
+	// validated proxy_pool.txt intact until replacement validation succeeds.
 	_ = os.Remove(filepath.Join(workDir, "raw_proxies.txt"))
 	_ = os.Remove(filepath.Join(workDir, "live_proxies.txt"))
-	_ = os.Remove(filepath.Join(cfg.OutputDir, "proxy_pool.txt"))
 
 	// 3. Apply timeout
 	timeoutMin := cfg.TimeoutMin
@@ -196,7 +196,19 @@ func RevalidateOrRefreshPool(ctx context.Context, cfg HarvestConfig, existingPoo
 		return nil, ctx.Err()
 	}
 
-	return RunHarvest(ctx, cfg)
+	fallbackRes, fallbackErr := RunHarvest(ctx, cfg)
+	if (fallbackErr != nil || fallbackRes == nil || fallbackRes.TotalValid == 0) && len(valid) > 0 && ctx.Err() == nil {
+		if poolFile := writeValidatedPool(cfg.OutputDir, valid); poolFile != "" {
+			return &HarvestResult{
+				ProxyListFile: poolFile,
+				TotalScraped:  len(existing),
+				TotalValid:    len(valid),
+				AllValid:      valid,
+				Duration:      time.Since(start),
+			}, nil
+		}
+	}
+	return fallbackRes, fallbackErr
 }
 
 func runMubengPoolCheck(ctx, checkCtx context.Context, mubengPath, workDir, inputPath, outputPath string, cfg HarvestConfig) ([]string, error) {
@@ -247,9 +259,35 @@ func writeValidatedPool(outputDir string, valid []string) string {
 	if len(valid) == 0 {
 		return ""
 	}
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		logger.FileDebug("cannot create proxy pool dir: %v", err)
+		return ""
+	}
 	candidate := filepath.Join(outputDir, "proxy_pool.txt")
-	if err := os.WriteFile(candidate, []byte(strings.Join(valid, "\n")+"\n"), 0644); err != nil {
-		logger.FileDebug("cannot write proxy pool file: %v", err)
+	tmpFile, err := os.CreateTemp(outputDir, "proxy_pool_*.tmp")
+	if err != nil {
+		logger.FileDebug("cannot create temp proxy pool file: %v", err)
+		return ""
+	}
+	tmpPath := tmpFile.Name()
+	content := strings.Join(valid, "\n") + "\n"
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		logger.FileDebug("cannot write temp proxy pool file: %v", err)
+		return ""
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		logger.FileDebug("cannot close temp proxy pool file: %v", err)
+		return ""
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		logger.FileDebug("cannot chmod temp proxy pool file: %v", err)
+	}
+	if err := os.Rename(tmpPath, candidate); err != nil {
+		_ = os.Remove(tmpPath)
+		logger.FileDebug("cannot finalize proxy pool file: %v", err)
 		return ""
 	}
 	return candidate
