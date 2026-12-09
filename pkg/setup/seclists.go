@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,27 +47,41 @@ var secListsSentinelFiles = []string{
 
 const secListsRevFile = ".argus-seclists-rev"
 
+// secListsURLSuffix records which archive URL produced a revision stamp, so the up-to-date
+// probe compares against that same URL instead of always the first one. Stamps written
+// before this existed carry no suffix and default to index 0, so they keep matching.
+const secListsURLSuffix = "#url="
+
 // installSecListsSection installs or updates SecLists wordlists in ~/.argus/seclists.
 // It skips installation if valid SecLists wordlists are already available (unless --update is set),
 // and in --update mode skips re-downloading 1GB+ if the upstream revision stamp already matches.
 func installSecListsSection(ctx *SetupContext) (installed, skipped, failed int) {
-	progress.Section("[6/6] Wordlists (SecLists)", "")
+	ctx.SectionHeader("Wordlists (SecLists)", "")
 
 	argusHome := paths.ArgusHome()
 	localPath := filepath.Join(argusHome, "seclists")
 
-	if !ctx.IsForceUpdate() {
-		if basePath := config.ResolveSecListsBase(); basePath != "" {
-			if basePath != localPath || hasCompleteSecLists(basePath) {
-				progress.ItemOK(fmt.Sprintf("Already installed at %s", basePath))
-				return 0, 1, 0
-			}
-		}
+	// Staging dirs are always leftovers from a crashed run. A backup dir may hold the only
+	// complete copy when a swap was interrupted, so reclaim it only once the live install checks out.
+	removeOrphanedDirs(argusHome, []string{".seclists-stage-*"}, nil)
+	if n := removeOrphanedDirs(argusHome, []string{"seclists.old-*"}, func() bool { return hasCompleteSecLists(localPath) }); n > 0 {
+		logSetupEvent(ctx, "seclists (cleanup)", fmt.Sprintf("reclaimed %d orphaned backup directory(ies)", n), nil)
+	}
+
+	basePath := config.ResolveSecListsBase()
+
+	// Accept a complete copy found anywhere when not updating, and always accept a
+	// complete copy that argus does not manage (e.g. Kali's /usr/share/wordlists/seclists).
+	// Without the second half, --update re-downloaded ~1GB next to an untouched system copy.
+	if basePath != "" && hasCompleteSecLists(basePath) && (!ctx.IsForceUpdate() || basePath != localPath) {
+		progress.ItemOK(fmt.Sprintf("Already installed at %s", basePath))
+		return 0, 1, 0
 	}
 
 	if ctx.IsForceUpdate() && !ctx.IsForceReinstall() && isSecListsUpToDate(setupCtx(ctx), localPath) {
 		revLabel := strings.TrimPrefix(readSecListsRev(localPath), "git:")
 		revLabel = strings.TrimPrefix(revLabel, "etag:")
+		revLabel, _, _ = strings.Cut(revLabel, secListsURLSuffix)
 		progress.ItemOK(fmt.Sprintf("SecLists (%s — up-to-date)", shortRev(revLabel)))
 		return 0, 1, 0
 	}
@@ -164,18 +179,28 @@ func isSecListsUpToDate(ctx context.Context, localPath string) bool {
 		return resolveRemoteGitHEAD(ctx, secListsRepoURL) == expectedSHA
 	}
 	if expectedTag, ok := strings.CutPrefix(localRev, "etag:"); ok && expectedTag != "" {
-		return fetchFirstArchiveETag(ctx) == expectedTag
+		idx := 0
+		if value, suffix, found := strings.Cut(expectedTag, secListsURLSuffix); found {
+			expectedTag = value
+			if n, convErr := strconv.Atoi(suffix); convErr == nil && n >= 0 && n < len(secListsArchiveURLs) {
+				idx = n
+			}
+		}
+		return fetchArchiveETag(ctx, idx) == expectedTag
 	}
 	return false
 }
 
-func fetchFirstArchiveETag(ctx context.Context) string {
-	if len(secListsArchiveURLs) == 0 {
-		return ""
+// fetchArchiveETag probes the archive URL that produced a stamp. Comparing a stamp taken
+// from the second URL against the first one's validator can never match, which would force
+// a full re-download on every update.
+func fetchArchiveETag(ctx context.Context, idx int) string {
+	if idx < 0 || idx >= len(secListsArchiveURLs) {
+		idx = 0
 	}
 	headCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, secListsArchiveURLs[0], nil)
+	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, secListsArchiveURLs[idx], nil)
 	if err != nil {
 		return ""
 	}
@@ -211,7 +236,7 @@ func writeSecListsRev(dir, rev string) {
 
 func installSecListsFromArchive(parentCtx context.Context, ctx *SetupContext, stageDir string) (string, error) {
 	var lastErr error
-	for _, archiveURL := range secListsArchiveURLs {
+	for idx, archiveURL := range secListsArchiveURLs {
 		for attempt := 1; attempt <= secListsArchiveRetries; attempt++ {
 			if err := parentCtx.Err(); err != nil {
 				return "", err
@@ -224,6 +249,9 @@ func installSecListsFromArchive(parentCtx context.Context, ctx *SetupContext, st
 			revStamp, err := downloadAndExtractSecListsArchive(parentCtx, archiveURL, stageDir)
 			logSetupEvent(ctx, "seclists (archive)", "URL: "+archiveURL, err)
 			if err == nil {
+				if revStamp != "" {
+					revStamp = fmt.Sprintf("%s%s%d", revStamp, secListsURLSuffix, idx)
+				}
 				return revStamp, nil
 			}
 			lastErr = err

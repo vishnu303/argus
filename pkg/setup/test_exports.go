@@ -28,6 +28,18 @@ var AtomicCopyExecutable = atomicCopyExecutable
 var WarnShadowedBinaries = warnShadowedBinaries
 var FetchLatestGoModuleVersions = fetchLatestGoModuleVersions
 var SecListsRevFileName = secListsRevFile
+var ResolveNucleiPath = resolveNucleiPath
+var RunTemplatesIfWanted = runTemplatesIfWanted
+var GoInstallTimeout = goInstallTimeout
+var DefaultCommandTimeout = defaultCommandTimeout
+var RunSysCmd = runSysCmd
+var IsDpkgStatusInstalled = isDpkgStatusInstalled
+var ResolvePythonForPip = resolvePythonForPip
+var EnsurePythonToolShim = ensurePythonToolShim
+var IsSecListsUpToDate = isSecListsUpToDate
+var RemoveOrphanedDirs = removeOrphanedDirs
+var NeedsGoRuntime = (*SetupContext).needsGoRuntime
+var NeedsPrerequisites = (*SetupContext).needsPrerequisites
 
 // SetX8URLsForTest overrides GitHub release endpoints for x8 tests and returns a restore callback.
 func SetX8URLsForTest(apiURL, releaseBaseURL string) func() {

@@ -1,10 +1,13 @@
 package setup_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishnu303/argus/pkg/paths"
 	"github.com/vishnu303/argus/pkg/setup"
@@ -145,5 +148,71 @@ func TestWarnShadowedBinaries(t *testing.T) {
 	}
 	if !strings.Contains(string(logBytes), "[path-shadow]") || !strings.Contains(string(logBytes), shadowBin) {
 		t.Errorf("expected path-shadow warning mentioning %s, got:\n%s", shadowBin, string(logBytes))
+	}
+}
+
+func TestIsDpkgStatusInstalled(t *testing.T) {
+	cases := []struct {
+		status string
+		want   bool
+	}{
+		{" install ok installed", true},
+		{"install ok installed", true},
+		{"deinstall ok config-files", false}, // rc state: removed, config files remain
+		{"install ok half-installed", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := setup.IsDpkgStatusInstalled(tc.status); got != tc.want {
+			t.Errorf("IsDpkgStatusInstalled(%q) = %v, want %v", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestRunSysCmd_RespectsCancelledContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sleep")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err := setup.RunSysCmd(ctx, &setup.SetupContext{Context: ctx}, "sleep", "30")
+	if err == nil {
+		t.Fatal("expected an error from a cancelled context")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("runSysCmd took %s; sudo/apt must abort promptly on cancellation", elapsed)
+	}
+}
+
+func TestAppendLinesToFile_IgnoresCommentedLine(t *testing.T) {
+	rc := filepath.Join(t.TempDir(), ".bashrc")
+	line := `export PATH="$HOME/.local/bin:$PATH"`
+	if err := os.WriteFile(rc, []byte("# "+line+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	added, err := setup.AppendLinesToFile(rc, []string{line}, "# Argus PATH configuration")
+	if err != nil {
+		t.Fatalf("AppendLinesToFile error: %v", err)
+	}
+	if !added {
+		t.Fatal("a commented-out line must not suppress the real append")
+	}
+	content, err := os.ReadFile(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(content), line) != 2 {
+		t.Fatalf("expected both the commented and the live line, got:\n%s", content)
+	}
+
+	added, err = setup.AppendLinesToFile(rc, []string{line}, "# Argus PATH configuration")
+	if err != nil {
+		t.Fatalf("second AppendLinesToFile error: %v", err)
+	}
+	if added {
+		t.Fatal("expected no append once the live line is present")
 	}
 }

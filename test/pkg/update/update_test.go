@@ -1,9 +1,12 @@
 package update_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/vishnu303/argus/pkg/update"
@@ -106,7 +109,7 @@ func TestCheckForUpdates(t *testing.T) {
 	*update.APIBaseURL = server.URL
 	defer func() { *update.APIBaseURL = oldBase }()
 
-	info, err := update.CheckForUpdates("1.0.0")
+	info, err := update.CheckForUpdates(context.Background(), "1.0.0")
 	if err != nil {
 		t.Fatalf("CheckForUpdates error: %v", err)
 	}
@@ -119,5 +122,103 @@ func TestCheckForUpdates(t *testing.T) {
 	}
 	if !info.IsNewer {
 		t.Error("expected IsNewer to be true")
+	}
+}
+
+func TestCheckForUpdates_CancelledContext(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	oldBase := *update.APIBaseURL
+	*update.APIBaseURL = server.URL
+	defer func() { *update.APIBaseURL = oldBase }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := update.CheckForUpdates(ctx, "1.0.0"); err == nil {
+		t.Fatal("expected an error from a cancelled context")
+	}
+	if hits != 0 {
+		t.Fatalf("a cancelled context must not reach the network, got %d request(s)", hits)
+	}
+}
+
+func TestCheckForUpdates_RateLimit403(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		http.Error(w, "rate limited", http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	oldBase := *update.APIBaseURL
+	*update.APIBaseURL = server.URL
+	defer func() { *update.APIBaseURL = oldBase }()
+
+	_, err := update.CheckForUpdates(context.Background(), "1.0.0")
+	if err == nil {
+		t.Fatal("expected an error for a rate-limited response")
+	}
+	if !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("error should name the rate limit rather than the bare status, got: %v", err)
+	}
+}
+
+func TestCheckForUpdates_RetryRebuildsRequest(t *testing.T) {
+	var agents []string
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		agents = append(agents, r.Header.Get("User-Agent"))
+		if attempts == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"tag_name":"v2.0.0","html_url":"https://example.invalid"}`))
+	}))
+	defer server.Close()
+
+	oldBase := *update.APIBaseURL
+	*update.APIBaseURL = server.URL
+	defer func() { *update.APIBaseURL = oldBase }()
+
+	info, err := update.CheckForUpdates(context.Background(), "1.0.0")
+	if err != nil {
+		t.Fatalf("CheckForUpdates error: %v", err)
+	}
+	if info.LatestVersion != "v2.0.0" {
+		t.Errorf("expected v2.0.0 after retry, got %q", info.LatestVersion)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected exactly 2 attempts, got %d", attempts)
+	}
+	for i, ua := range agents {
+		if ua != "argus-updater/1.0.0" {
+			t.Errorf("attempt %d: the request must be rebuilt with its headers, User-Agent = %q", i+1, ua)
+		}
+	}
+}
+
+func TestCheckForUpdates_NoReleasesIsNotANetworkError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	oldBase := *update.APIBaseURL
+	*update.APIBaseURL = server.URL
+	defer func() { *update.APIBaseURL = oldBase }()
+
+	// /releases/latest 404s until the first release is published. Reporting that as a
+	// connectivity failure sends users chasing a network problem that does not exist.
+	_, err := update.CheckForUpdates(context.Background(), "1.0.0")
+	if !errors.Is(err, update.ErrNoReleases) {
+		t.Fatalf("a 404 must surface as ErrNoReleases, got: %v", err)
 	}
 }

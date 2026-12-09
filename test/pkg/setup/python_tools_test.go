@@ -127,3 +127,63 @@ exit 0
 		t.Errorf("expected pip3 update to pass --upgrade and --no-cache-dir, got %q", string(logged))
 	}
 }
+
+func TestResolvePythonForPip_ParsesVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+	dir := t.TempDir()
+	pip := filepath.Join(dir, "pip")
+	if err := os.WriteFile(pip, []byte("#!/bin/sh\necho 'pip 24.0 from /usr/lib/python3.11/site-packages/pip (python 3.11)'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The resolved interpreter must exist, otherwise the fallback is used.
+	if err := os.WriteFile(filepath.Join(dir, "python3.11"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	sc := &setup.SetupContext{Context: context.Background()}
+	if got := setup.ResolvePythonForPip(sc, pip); got != "python3.11" {
+		t.Fatalf("ResolvePythonForPip = %q, want python3.11", got)
+	}
+
+	bad := filepath.Join(dir, "badpip")
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\necho 'nonsense'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := setup.ResolvePythonForPip(sc, bad); got != "python3" {
+		t.Fatalf("ResolvePythonForPip on unparseable output = %q, want python3", got)
+	}
+	if got := setup.ResolvePythonForPip(sc, ""); got != "python3" {
+		t.Fatalf("ResolvePythonForPip with no pip = %q, want python3", got)
+	}
+}
+
+func TestEnsurePythonToolShim_UsesResolvedInterpreter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+	homeDir := t.TempDir()
+	binDir := filepath.Join(homeDir, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// A stub interpreter that reports every module as importable.
+	if err := os.WriteFile(filepath.Join(binDir, "python3.12"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PATH", binDir)
+
+	if err := setup.EnsurePythonToolShim("python3.12", "faketool", "faketool"); err != nil {
+		t.Fatalf("EnsurePythonToolShim error: %v", err)
+	}
+	shim, err := os.ReadFile(filepath.Join(binDir, "faketool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(shim), "python3.12 -m faketool") {
+		t.Fatalf("the shim must invoke the interpreter pip belongs to, got:\n%s", shim)
+	}
+}

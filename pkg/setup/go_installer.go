@@ -129,8 +129,8 @@ func downloadLatestGo(ctx context.Context) string {
 		progress.ItemOK(fmt.Sprintf("Latest Go version: %s", version))
 		return version
 	}
-	progress.ItemInfo("Failed to check go.dev/VERSION (using go1.26.0 as fallback)")
-	return "go1.26.0"
+	progress.ItemInfo(fmt.Sprintf("Failed to check go.dev/VERSION (using go1.%d.0 as fallback)", minGoVersion))
+	return fmt.Sprintf("go1.%d.0", minGoVersion)
 }
 
 // downloadTarball downloads the Go binary and its sha256 checksum from go.dev, verifies it,
@@ -155,7 +155,7 @@ func downloadTarball(ctx context.Context, version, destPath string) error {
 	if checksumResp.StatusCode != http.StatusOK {
 		return fmt.Errorf("bad status code from go.dev for checksum: %s", checksumResp.Status)
 	}
-	checksumBytes, err := io.ReadAll(checksumResp.Body)
+	checksumBytes, err := io.ReadAll(io.LimitReader(checksumResp.Body, 1024))
 	if err != nil {
 		return fmt.Errorf("failed to read Go checksum body: %w", err)
 	}
@@ -176,15 +176,18 @@ func downloadTarball(ctx context.Context, version, destPath string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 
 	_, err = io.Copy(out, resp.Body)
 	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(destPath)
 		return fmt.Errorf("failed to save Go archive: %w", err)
 	}
 
-	// Explicitly check the Close() error on success path
+	// Close exactly once and check the error. A deferred Close here would double-close
+	// and mask the flush error that matters when the disk is full.
 	if err := out.Close(); err != nil {
+		_ = os.Remove(destPath)
 		return fmt.Errorf("failed to close Go archive: %w", err)
 	}
 
@@ -206,7 +209,7 @@ func downloadTarball(ctx context.Context, version, destPath string) error {
 
 // installGoBinary extracts the tarball into a temporary staging directory under ~/.local
 // and atomically swaps it into ~/.local/go so failures preserve any working installation.
-func installGoBinary(ctx *SetupContext, tarPath string) error {
+func installGoBinary(goCtx context.Context, ctx *SetupContext, tarPath string) error {
 	progress.ItemPending("Extracting Go tarball to ~/.local...")
 
 	home, err := os.UserHomeDir()
@@ -219,13 +222,21 @@ func installGoBinary(ctx *SetupContext, tarPath string) error {
 		return fmt.Errorf("failed to create ~/.local directory: %w", err)
 	}
 
+	// Staging dirs are always leftovers from a crashed run. A .go-old-* backup may hold the
+	// only working Go if a previous swap was interrupted, so reclaim it only when ~/.local/go is intact.
+	removeOrphanedDirs(localDir, []string{".go-stage-*"}, nil)
+	removeOrphanedDirs(localDir, []string{".go-old-*"}, func() bool {
+		_, statErr := os.Stat(filepath.Join(localDir, "go", "bin", "go"))
+		return statErr == nil
+	})
+
 	stageParent, err := os.MkdirTemp(localDir, ".go-stage-*")
 	if err != nil {
 		return fmt.Errorf("failed to create Go staging directory: %w", err)
 	}
 	defer os.RemoveAll(stageParent)
 
-	if err := runSysCmd(ctx, "tar", "-C", stageParent, "-xzf", tarPath); err != nil {
+	if err := runSysCmd(goCtx, ctx, "tar", "-C", stageParent, "-xzf", tarPath); err != nil {
 		return fmt.Errorf("tar extract failed: %w", err)
 	}
 
@@ -357,7 +368,7 @@ func ensureGoInstalledWithCtx(goCtx context.Context, ctx *SetupContext) (bool, e
 		return false, fmt.Errorf("download Go tarball failed: %w", err)
 	}
 
-	if err := installGoBinary(ctx, tarPath); err != nil {
+	if err := installGoBinary(goCtx, ctx, tarPath); err != nil {
 		return false, fmt.Errorf("install Go binary failed: %w", err)
 	}
 
@@ -391,6 +402,9 @@ func maybePlanGoUpgrade(goCtx context.Context, ctx *SetupContext, currentVer str
 	if !isUserManagedGo() {
 		if latestVer != currentVer {
 			progress.ItemInfo(fmt.Sprintf("Go %s ready (latest on go.dev: %s; managed outside ~/.local/go)", currentVer, latestVer))
+		} else if ctx.IsForceReinstall() {
+			// --force would otherwise report "Go is ready" and hide that nothing was rebuilt.
+			progress.ItemInfo(fmt.Sprintf("Go %s is managed outside ~/.local/go — not reinstalled by --force", currentVer))
 		} else {
 			progress.ItemOK(fmt.Sprintf("Go is ready (version: %s)", currentVer))
 		}

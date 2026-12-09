@@ -1,7 +1,9 @@
 package update
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -16,6 +18,23 @@ const githubRepo = "vishnu303/argus"
 
 var apiBaseURL = "https://api.github.com"
 
+// ErrNoReleases reports that the repository has no published releases, so there is nothing
+// to compare the running version against. This is not a connectivity failure, and must not
+// be reported as one.
+var ErrNoReleases = errors.New("no releases published for this repository")
+
+// sleepWithContext waits for d, returning false if ctx is cancelled first.
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // ReleaseInfo holds details about the latest available release.
 type ReleaseInfo struct {
 	LatestVersion string
@@ -23,46 +42,57 @@ type ReleaseInfo struct {
 	IsNewer       bool
 }
 
+// isRetryableStatus reports whether a GitHub API response is worth a second attempt.
+// 403 is included because GitHub signals an exhausted unauthenticated rate limit with
+// 403 rather than 429, and abuse detection blocks are also transient.
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusForbidden ||
+		(code >= 500 && code <= 599)
+}
+
+// fetchLatestRelease performs the request, retrying once on rate limits or server errors.
+// The request is rebuilt per attempt so a cancelled ctx is honoured immediately rather
+// than blocking for the full client timeout on both attempts.
+func fetchLatestRelease(ctx context.Context, url, currentVersion string) (*http.Response, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github.v3+json")
+		req.Header.Set("User-Agent", fmt.Sprintf("argus-updater/%s", currentVersion))
+
+		resp, err := client.Do(req)
+		switch {
+		case err != nil:
+			lastErr = err
+		case !isRetryableStatus(resp.StatusCode) || attempt == 1:
+			return resp, nil
+		default:
+			_ = resp.Body.Close()
+			lastErr = nil
+		}
+
+		if attempt == 0 && !sleepWithContext(ctx, 2*time.Second) {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
 // CheckForUpdates queries the GitHub Releases API to see if a newer version is available.
 //
 // Gap Notice: This function is check-only. It performs version check only
 // and does NOT download, apply, or roll back releases. The self-update apply logic is
 // deferred as a known gap until a security-reviewed installation path is provided.
-func CheckForUpdates(currentVersion string) (*ReleaseInfo, error) {
-	// Set connection timeout to 10s
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
+func CheckForUpdates(ctx context.Context, currentVersion string) (*ReleaseInfo, error) {
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", apiBaseURL, githubRepo)
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-	// Set User-Agent containing the current version
-	req.Header.Set("User-Agent", fmt.Sprintf("argus-updater/%s", currentVersion))
 
-	var resp *http.Response
-	// Retry once on rate limits or server errors with a backoff
-	for attempt := 0; attempt < 2; attempt++ {
-		resp, err = client.Do(req)
-		if err == nil {
-			if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
-				if attempt == 0 {
-					resp.Body.Close()
-					time.Sleep(2 * time.Second)
-					continue
-				}
-			}
-			break
-		}
-		if attempt == 0 {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		break
-	}
+	resp, err := fetchLatestRelease(ctx, url, currentVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -70,12 +100,19 @@ func CheckForUpdates(currentVersion string) (*ReleaseInfo, error) {
 
 	// Log if rate limit is near exhaustion
 	if remainingHeader := resp.Header.Get("X-RateLimit-Remaining"); remainingHeader != "" {
-		if remaining, err := strconv.Atoi(remainingHeader); err == nil && remaining <= 3 {
+		if remaining, convErr := strconv.Atoi(remainingHeader); convErr == nil && remaining <= 3 {
 			logger.FileDebug("update: GitHub API rate limit near zero: %d remaining", remaining)
 		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0" {
+			return nil, fmt.Errorf("GitHub API rate limit exceeded — try again later")
+		}
+		// /releases/latest 404s until the first release is published.
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, ErrNoReleases
+		}
 		return nil, fmt.Errorf("GitHub API returned status: %s", resp.Status)
 	}
 

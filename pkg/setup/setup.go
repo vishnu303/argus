@@ -31,6 +31,24 @@ type SetupContext struct {
 	Logger       *SetupLogger
 	InitialPATH  string // host PATH before setup prepends ~/.local/bin and ~/go/bin
 	wantedFilter map[string]bool
+
+	sectionTotal int // number of sections that will run, so headers print a correct [i/n]
+	sectionDone  int // sections whose header has already been printed
+}
+
+// SectionHeader prints a section header with a computed [i/n] index. Under a --tool
+// filter fewer sections run, so a hardcoded index would be wrong.
+func (c *SetupContext) SectionHeader(title, detail string) {
+	if c == nil {
+		progress.Section(title, detail)
+		return
+	}
+	c.sectionDone++
+	total := c.sectionTotal
+	if total <= 0 {
+		total = c.sectionDone
+	}
+	progress.Section(fmt.Sprintf("[%d/%d] %s", c.sectionDone, total, title), detail)
 }
 
 // setupCtx returns c.Context if available, falling back to context.Background().
@@ -173,7 +191,9 @@ func (c *SetupContext) needsPrerequisites() bool {
 	if c.needsGoRuntime() {
 		return true
 	}
-	return c.WantsAny("python", "python_tools", "cloud_enum", "sublist3r", "rust", "x8")
+	// enabledSections routes "templates" through the Go section, so it needs the
+	// PATH setup that installPrerequisites performs even though it needs no Go toolchain.
+	return c.WantsAny("python", "python_tools", "cloud_enum", "sublist3r", "rust", "x8", "templates", "nuclei-templates")
 }
 
 // RunCommand executes a command with the default timeout, streaming/logging via SetupLogger.
@@ -260,47 +280,54 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		progress.ItemInfo(fmt.Sprintf("Log file: %s", logger.Path()))
 	}
 
-	setupCtx := &SetupContext{
+	sctx := &SetupContext{
 		Context:     ctx,
 		Config:      cfg,
 		Logger:      logger,
 		InitialPATH: os.Getenv("PATH"),
 	}
 
-	if setupCtx.needsPrerequisites() {
-		installPrerequisites(ctx, setupCtx)
+	sections := sctx.enabledSections()
+	runPrereqs := sctx.needsPrerequisites()
+	sctx.sectionTotal = len(sections)
+	if runPrereqs {
+		sctx.sectionTotal++
+	}
+
+	if runPrereqs {
+		installPrerequisites(ctx, sctx)
 	}
 
 	ensureSystemGoOnPath()
-	if setupCtx.needsGoRuntime() {
+	if sctx.needsGoRuntime() {
 		if ok, _ := checkGoVersion(); !ok {
-			progress.ItemFail("Go runtime validation failed", "Please install Go 1.26+ manually")
-			return fmt.Errorf("Go runtime validation failed: Go version >= 1.26 is required")
+			progress.ItemFail("Go runtime validation failed", fmt.Sprintf("Please install Go 1.%d+ manually", minGoVersion))
+			return fmt.Errorf("Go runtime validation failed: Go version >= 1.%d is required", minGoVersion)
 		}
 	}
 
 	var totalInstalled, totalSkipped, totalFailed int32
-	for _, sec := range setupCtx.enabledSections() {
-		if setupCtx.Context != nil && setupCtx.Context.Err() != nil {
+	for _, sec := range sections {
+		if sctx.Context != nil && sctx.Context.Err() != nil {
 			break
 		}
-		i, s, f := sec(setupCtx)
+		i, s, f := sec(sctx)
 		totalInstalled += int32(i)
 		totalSkipped += int32(s)
 		totalFailed += int32(f)
 	}
 
-	if setupCtx.IsForceUpdate() {
-		warnShadowedBinaries(setupCtx)
+	if sctx.IsForceUpdate() {
+		warnShadowedBinaries(sctx)
 	}
 
-	if setupCtx.Logger != nil {
-		setupCtx.Logger.Write("=== Setup Complete ===")
-		setupCtx.Logger.Write("Duration: %s", time.Since(start).Round(time.Second))
-		setupCtx.Logger.Write("Installed/Updated: %d, Up-to-date/Skipped: %d, Failed: %d", totalInstalled, totalSkipped, totalFailed)
+	if sctx.Logger != nil {
+		sctx.Logger.Write("=== Setup Complete ===")
+		sctx.Logger.Write("Duration: %s", time.Since(start).Round(time.Second))
+		sctx.Logger.Write("Installed/Updated: %d, Up-to-date/Skipped: %d, Failed: %d", totalInstalled, totalSkipped, totalFailed)
 	}
 
-	if setupCtx.IsForceUpdate() {
+	if sctx.IsForceUpdate() {
 		progress.UpdateSummary(totalInstalled, totalSkipped, totalFailed, time.Since(start))
 	} else {
 		progress.Summary(totalInstalled, totalSkipped, totalFailed, time.Since(start))
@@ -339,6 +366,33 @@ func (c *SetupContext) enabledSections() []func(*SetupContext) (int, int, int) {
 		sections = append(sections, installSecListsSection)
 	}
 	return sections
+}
+
+// removeOrphanedDirs deletes leftover staging/backup directories under parent that match
+// the given glob patterns, returning how many were removed. A nil guard means the pattern is
+// always safe to reclaim; otherwise guard must confirm the live installation is intact. A kill
+// between the two renames of an atomic swap can leave the only working copy inside a backup
+// directory, so those are never deleted unconditionally.
+func removeOrphanedDirs(parent string, patterns []string, guard func() bool) int {
+	if guard != nil && !guard() {
+		return 0
+	}
+	removed := 0
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(filepath.Join(parent, pattern))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if info, statErr := os.Stat(m); statErr != nil || !info.IsDir() {
+				continue
+			}
+			if os.RemoveAll(m) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
 }
 
 // resolveGOPATH returns the resolved GOPATH directory path, or an error if the user home directory cannot be found.

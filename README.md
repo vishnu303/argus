@@ -106,7 +106,7 @@ argus delete list                        # Catalog and list all scans flagged as
 
 # Tooling Checks & Provisioning
 argus setup                              # Install missing external third-party dependencies
-argus setup --update                     # Update outdated tools, Nuclei templates, and wordlists (version-checked)
+argus setup --update                     # Update outdated tools, Nuclei templates, and wordlists (version-checked; never downgrades x8 on a failed lookup, and reuses an existing system SecLists copy instead of re-downloading)
 argus setup --update --force             # Force rebuild/reinstall all dependencies regardless of version
 argus setup --update --tool nuclei,x8    # Update only specific tools or sections (go, python, x8, massdns, seclists, templates)
 argus setup --update --skip-seclists     # Update tools while skipping SecLists check/download

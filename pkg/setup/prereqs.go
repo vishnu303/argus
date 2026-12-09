@@ -7,11 +7,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/vishnu303/argus/pkg/progress"
 	"github.com/vishnu303/argus/pkg/tools"
@@ -69,11 +72,14 @@ func containsWord(s, word string) bool {
 
 // installPrerequisites checks and installs system-level packages.
 func installPrerequisites(goCtx context.Context, ctx *SetupContext) {
-	progress.Section("[1/6] Prerequisites", "")
+	ctx.SectionHeader("Prerequisites", "")
 
 	if runtime.GOOS != "linux" {
 		progress.ItemInfo("Auto-install only supported on Linux (Debian/Ubuntu, Arch/CachyOS).")
 		progress.ItemInfo("Please ensure: go, pip3, git, make, gcc, libpcap")
+		// Still export ~/.local/bin and ~/go/bin: later sections install x8 and the
+		// Python shims into ~/.local/bin and must be visible to LookPath in this run.
+		ensurePathSetup()
 		return
 	}
 
@@ -135,15 +141,15 @@ func installPrerequisites(goCtx context.Context, ctx *SetupContext) {
 	switch distro {
 	case distroDebian:
 		progress.ItemInfo(fmt.Sprintf("Installing %d packages via apt...", len(toInstall)))
-		_ = runSysCmd(ctx, "sudo", "apt", "update", "-qq")
-		if err := runSysCmd(ctx, "sudo", append([]string{"apt", "install", "-y", "-qq"}, toInstall...)...); err != nil {
+		_ = runSysCmd(goCtx, ctx, "sudo", "apt", "update", "-qq")
+		if err := runSysCmd(goCtx, ctx, "sudo", append([]string{"apt", "install", "-y", "-qq"}, toInstall...)...); err != nil {
 			progress.ItemFail("apt install", err.Error())
 		} else {
 			progress.ItemOK(fmt.Sprintf("%d packages installed", len(toInstall)))
 		}
 	case distroArch:
 		progress.ItemInfo(fmt.Sprintf("Installing %d packages via pacman...", len(toInstall)))
-		if err := runSysCmd(ctx, "sudo", append([]string{"pacman", "-S", "--noconfirm", "--needed"}, toInstall...)...); err != nil {
+		if err := runSysCmd(goCtx, ctx, "sudo", append([]string{"pacman", "-S", "--noconfirm", "--needed"}, toInstall...)...); err != nil {
 			progress.ItemFail("pacman install", err.Error())
 		} else {
 			progress.ItemOK(fmt.Sprintf("%d packages installed", len(toInstall)))
@@ -164,7 +170,7 @@ func isPrereqInstalled(binary, dpkgPkg, pacmanQPkg string, distro distroFamily) 
 	switch distro {
 	case distroDebian:
 		if dpkgPkg != "" {
-			return exec.Command("dpkg", "-l", dpkgPkg).Run() == nil
+			return dpkgPackageInstalled(dpkgPkg)
 		}
 	case distroArch:
 		if pacmanQPkg != "" {
@@ -174,12 +180,38 @@ func isPrereqInstalled(binary, dpkgPkg, pacmanQPkg string, distro distroFamily) 
 	return false
 }
 
+// dpkgPackageInstalled reports whether a package is fully installed. A bare
+// `dpkg -l` exit-code check is not enough: it succeeds for rc-state packages
+// (removed, config-files remain), which would hide a missing libssl-dev/libpcap-dev.
+func dpkgPackageInstalled(pkg string) bool {
+	out, err := exec.Command("dpkg", "-s", pkg).Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Status:"); ok {
+			return isDpkgStatusInstalled(rest)
+		}
+	}
+	return false
+}
+
+// isDpkgStatusInstalled reports whether the value of a dpkg "Status:" field
+// (e.g. "install ok installed") describes a fully installed package.
+func isDpkgStatusInstalled(status string) bool {
+	fields := strings.Fields(status)
+	return len(fields) > 0 && fields[len(fields)-1] == "installed"
+}
+
 // runSysCmd runs a system command, redirecting to SetupLogger and terminal live.
-func runSysCmd(ctx *SetupContext, name string, args ...string) error {
+// It mirrors runCommandInDirWithContext by taking the parent context explicitly.
+func runSysCmd(parentCtx context.Context, ctx *SetupContext, name string, args ...string) error {
 	if ctx.Logger != nil {
 		ctx.Logger.Write("Running system command: %s %s", name, strings.Join(args, " "))
 	}
-	cmd := exec.Command(name, args...)
+	// Deliberately no deadline: sudo blocks interactively on the password prompt and a
+	// timeout would kill it. Cancellation via the parent context must still work.
+	cmd := exec.CommandContext(parentCtx, name, args...)
 	cmd.Stdin = os.Stdin
 
 	var stdout, stderr bytes.Buffer
@@ -192,6 +224,10 @@ func runSysCmd(ctx *SetupContext, name string, args ...string) error {
 	}
 
 	setPGID(cmd) // Ensure process group is set so children are killed together
+	cmd.Cancel = func() error {
+		return killProcessGroup(cmd)
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	err := cmd.Run()
 	if ctx.Logger != nil {
@@ -278,9 +314,20 @@ func appendLinesToFile(filePath string, lines []string, comment string) (bool, e
 	}
 
 	fileContent := string(content)
+	// Match whole, uncommented lines. A substring check let a user's commented-out
+	// `# export PATH="$HOME/.local/bin:$PATH"` suppress the real append forever.
+	present := make(map[string]bool)
+	for _, existing := range strings.Split(fileContent, "\n") {
+		trimmed := strings.TrimSpace(existing)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		present[trimmed] = true
+	}
+
 	var toAdd []string
 	for _, line := range lines {
-		if !strings.Contains(fileContent, line) {
+		if !present[strings.TrimSpace(line)] {
 			toAdd = append(toAdd, line)
 		}
 	}
@@ -318,7 +365,8 @@ func warnShadowedBinaries(ctx *SetupContext) {
 		return
 	}
 	pathDirs := filepath.SplitList(ctx.InitialPATH)
-	for name, managedPath := range candidates {
+	for _, name := range slices.Sorted(maps.Keys(candidates)) {
+		managedPath := candidates[name]
 		if _, sErr := os.Stat(managedPath); sErr != nil {
 			continue
 		}

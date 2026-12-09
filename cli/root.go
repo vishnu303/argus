@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -188,11 +189,14 @@ var versionCmd = &cobra.Command{
 		})
 
 		logger.Info("Checking for updates...")
-		info, err := update.CheckForUpdates(Version)
+		info, err := update.CheckForUpdates(cmd.Context(), Version)
 		if err != nil {
-			if Verbose {
+			switch {
+			case errors.Is(err, update.ErrNoReleases):
+				logger.Info("(No releases published yet — nothing to compare against)")
+			case Verbose:
 				logger.Warning("Update check failed: %v", err)
-			} else {
+			default:
 				logger.Info("(Could not connect to GitHub to check for updates)")
 			}
 			return

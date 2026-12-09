@@ -33,7 +33,7 @@ var (
 
 // installX8Section checks and installs or updates x8 cleanly without overwriting working binaries on failure.
 func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
-	progress.Section("[4/6] Rust Tools (x8)", "parameter discovery tool")
+	ctx.SectionHeader("Rust Tools (x8)", "parameter discovery tool")
 
 	if !ctx.IsForceUpdate() {
 		if _, err := exec.LookPath("x8"); err == nil {
@@ -44,7 +44,15 @@ func installX8Section(ctx *SetupContext) (installed, skipped, failed int) {
 
 	targetTag, online := resolveLatestX8Tag(ctx)
 	if ctx.IsForceUpdate() && !ctx.IsForceReinstall() {
-		if _, err := exec.LookPath("x8"); err == nil && online {
+		if _, err := exec.LookPath("x8"); err == nil {
+			if !online {
+				// resolveLatestX8Tag falls back to a hardcoded pin on any API failure,
+				// including a 403 rate limit. Installing that pin could silently
+				// downgrade a newer binary, so keep what is already there.
+				progress.ItemInfo("Could not reach the x8 releases API — keeping the installed x8")
+				logSetupEvent(ctx, "x8", "release lookup failed; kept installed binary instead of installing the pinned "+x8Version, nil)
+				return 0, 1, 0
+			}
 			if cur := installedX8Version(setupCtx(ctx)); cur != "" && normalizeSemverCore(cur) == normalizeSemverCore(targetTag) {
 				progress.ItemOK(fmt.Sprintf("x8 (%s — up-to-date)", targetTag))
 				return 0, 1, 0

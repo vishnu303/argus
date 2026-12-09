@@ -62,6 +62,43 @@ func TestInstallX8Section_SkipsWhenMatchesLatest(t *testing.T) {
 	}
 }
 
+func TestInstallX8Section_APIFailureDoesNotDowngrade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script stub requires WSL/Linux")
+	}
+
+	homeDir := t.TempDir()
+	binDir := filepath.Join(homeDir, ".local", "bin")
+	_ = os.MkdirAll(binDir, 0755)
+	dst := filepath.Join(binDir, "x8")
+	_ = os.WriteFile(dst, []byte("#!/bin/sh\necho 'x8 9.9.9'\n"), 0755)
+
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PATH", binDir)
+
+	// GitHub answers 403 once the unauthenticated rate limit is exhausted; the old code
+	// treated that as "offline" and installed the hardcoded pin over the newer binary.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	restore := setup.SetX8URLsForTest(srv.URL, srv.URL)
+	defer restore()
+
+	installed, skipped, failed := setup.InstallX8Section(&setup.SetupContext{
+		Context: context.Background(),
+		Config:  setup.RunConfig{ForceUpdate: true},
+	})
+	if installed != 0 || skipped != 1 || failed != 0 {
+		t.Fatalf("InstallX8Section on API failure = (%d, %d, %d), want (0, 1, 0)", installed, skipped, failed)
+	}
+	existing, err := os.ReadFile(dst)
+	if err != nil || !bytes.Contains(existing, []byte("9.9.9")) {
+		t.Fatalf("expected the installed x8 to be kept when the releases API fails, got %q (err=%v)", string(existing), err)
+	}
+}
+
 func TestInstallX8Section_AtomicUpgradeAndFailurePreservesExisting(t *testing.T) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Skip("precompiled x8 release download path is linux/amd64")

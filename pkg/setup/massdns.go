@@ -20,7 +20,7 @@ var massdnsRepoURL = "https://github.com/blechschmidt/massdns.git"
 
 // installMassDNSSection clones, compiles, and atomically installs MassDNS from source.
 func installMassDNSSection(ctx *SetupContext) (installed, skipped, failed int) {
-	progress.Section("[5/6] DNS Engines (MassDNS)", "")
+	ctx.SectionHeader("DNS Engines (MassDNS)", "")
 
 	_, binFound := exec.LookPath("massdns")
 	if !ctx.IsForceUpdate() && binFound == nil {
@@ -30,6 +30,11 @@ func installMassDNSSection(ctx *SetupContext) (installed, skipped, failed int) {
 
 	remoteSHA := ""
 	if ctx.IsForceUpdate() && !ctx.IsForceReinstall() && binFound == nil {
+		if readToolRevStamp("massdns") == "" {
+			// No stamp means this binary came from the system package manager, so there is
+			// nothing to compare against and it will be rebuilt from source every --update.
+			progress.ItemInfo("massdns was not built by argus — rebuilding from source to bring it under argus management")
+		}
 		if sha := resolveRemoteGitHEAD(setupCtx(ctx), massdnsRepoURL); sha != "" {
 			remoteSHA = sha
 			if cur := readToolRevStamp("massdns"); cur != "" && cur == remoteSHA {

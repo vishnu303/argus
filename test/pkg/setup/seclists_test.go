@@ -565,3 +565,95 @@ func TestInstallSecListsSection_UpdateSkipsWhenETagMatches(t *testing.T) {
 		t.Errorf("expected exactly 1 GET and >=1 HEAD request, got gets=%d heads=%d", gets.Load(), heads.Load())
 	}
 }
+
+func TestInstallSecListsSection_UpdateSkipsSystemCopy(t *testing.T) {
+	argusHome, _ := newTestSecListsEnv(t)
+
+	// A complete SecLists outside ~/.argus, the way Kali and Arch ship it.
+	external := filepath.Join(os.Getenv("HOME"), "SecLists")
+	for _, rel := range []string{
+		filepath.Join("Discovery", "DNS", "subdomains-top1million-5000.txt"),
+		filepath.Join("Discovery", "Web-Content", "common.txt"),
+		filepath.Join("Discovery", "Web-Content", "burp-parameter-names.txt"),
+	} {
+		full := filepath.Join(external, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("entry\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "should not be reached", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	restore := setup.SetSecListsConfigForTest(srv.URL+"/repo.git", []string{srv.URL + "/archive.tar.gz"}, time.Minute, 5*time.Second, 10*time.Millisecond)
+	defer restore()
+
+	installed, skipped, failed := setup.InstallSecListsSection(&setup.SetupContext{
+		Context: context.Background(),
+		Config:  setup.RunConfig{ForceUpdate: true},
+	})
+	if installed != 0 || skipped != 1 || failed != 0 {
+		t.Fatalf("InstallSecListsSection = (%d, %d, %d), want (0, 1, 0)", installed, skipped, failed)
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Fatalf("an externally managed SecLists must not trigger a ~1GB download, got %d request(s)", n)
+	}
+	if _, err := os.Stat(filepath.Join(argusHome, "seclists")); !os.IsNotExist(err) {
+		t.Fatalf("~/.argus/seclists should not have been created, stat err: %v", err)
+	}
+}
+
+func TestInstallSecListsSection_UpToDateWhenStampCameFromSecondURL(t *testing.T) {
+	argusHome, _ := newTestSecListsEnv(t)
+	localPath := filepath.Join(argusHome, "seclists")
+
+	archive := buildTestSecListsTarGz(t, "SecLists-main", true)
+	var firstHits, secondHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/first.tar.gz" {
+			atomic.AddInt32(&firstHits, 1)
+			http.Error(w, "gone", http.StatusNotFound)
+			return
+		}
+		atomic.AddInt32(&secondHits, 1)
+		w.Header().Set("ETag", `"second-url-validator"`)
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	restore := setup.SetSecListsConfigForTest(srv.URL+"/repo.git",
+		[]string{srv.URL + "/first.tar.gz", srv.URL + "/second.tar.gz"},
+		time.Minute, 5*time.Second, 10*time.Millisecond)
+	defer restore()
+
+	if _, _, failed := setup.InstallSecListsSection(&setup.SetupContext{Context: context.Background()}); failed != 0 {
+		t.Fatalf("install reported %d failures", failed)
+	}
+
+	stamp, err := os.ReadFile(filepath.Join(localPath, setup.SecListsRevFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stamp), "#url=1") {
+		t.Fatalf("the stamp must record which archive URL succeeded, got %q", stamp)
+	}
+
+	headsBefore := atomic.LoadInt32(&secondHits)
+	if !setup.IsSecListsUpToDate(context.Background(), localPath) {
+		t.Fatal("a copy downloaded from the second URL must be reported up-to-date")
+	}
+	if atomic.LoadInt32(&firstHits) != 1 {
+		t.Fatalf("expected exactly 1 request to the 404ing first URL, got %d", firstHits)
+	}
+	if atomic.LoadInt32(&secondHits) <= headsBefore {
+		t.Fatal("the up-to-date probe must re-check the URL the stamp came from, not always the first")
+	}
+}

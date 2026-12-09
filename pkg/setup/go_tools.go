@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,9 +36,11 @@ func installGoToolsSection(ctx *SetupContext) (int, int, int) {
 	toInstall, upToDateItems, skippedCount := planGoToolActions(ctx)
 	printGoSectionHeader(ctx, len(toInstall), skippedCount, upToDateItems)
 
+	nucleiInstalled := slices.ContainsFunc(toInstall, func(t goToolInstall) bool { return t.name == "nuclei" })
+
 	if len(toInstall) == 0 {
 		progress.ItemInfo("Nothing to do")
-		tmplsFailed := runTemplatesIfWanted(ctx)
+		tmplsFailed := runTemplatesIfWanted(ctx, nucleiInstalled)
 		return 0, skippedCount, tmplsFailed
 	}
 
@@ -45,20 +48,25 @@ func installGoToolsSection(ctx *SetupContext) (int, int, int) {
 	runGoToolWorkerPool(ctx, tracker, toInstall)
 	tracker.StopSpinner()
 
-	tmplsFailed := runTemplatesIfWanted(ctx)
+	tmplsFailed := runTemplatesIfWanted(ctx, nucleiInstalled)
 	i, _, f := tracker.Stats()
 	return i, skippedCount, f + tmplsFailed
 }
 
-func runTemplatesIfWanted(ctx *SetupContext) int {
+func runTemplatesIfWanted(ctx *SetupContext, nucleiInstalled bool) int {
 	if setupCtx(ctx).Err() != nil {
 		return 0
 	}
 	if ctx != nil && !ctx.WantsAny("go", "go_tools", "nuclei", "templates", "nuclei-templates") {
 		return 0
 	}
-	ok := maybeUpdateNucleiTemplates(ctx)
-	if !ok && ctx != nil && ctx.hasToolFilter() && ctx.WantsAny("templates", "nuclei-templates") && !ctx.WantsAny("nuclei", "go", "go_tools") {
+	// A plain setup on a complete tree must not spend minutes re-fetching templates
+	// right after printing "Nothing to do".
+	if !nucleiInstalled && ctx != nil && !ctx.IsForceUpdate() {
+		progress.ItemInfo("nuclei templates not refreshed (use --update)")
+		return 0
+	}
+	if !maybeUpdateNucleiTemplates(ctx) {
 		return 1
 	}
 	return 0
@@ -75,7 +83,7 @@ func printGoSectionHeader(ctx *SetupContext, installCount, skippedCount int, upT
 	if skippedCount == 0 {
 		detail = fmt.Sprintf("%d %s", installCount, verb)
 	}
-	progress.Section("[2/6] Go Tools", detail)
+	ctx.SectionHeader("Go Tools", detail)
 	for _, msg := range upToDate {
 		progress.ItemOK(msg)
 	}
@@ -257,7 +265,10 @@ func runGoToolWorkerPool(ctx *SetupContext, tracker *progress.Tracker, toInstall
 			defer wg.Done()
 			for t := range jobs {
 				if setupCtx(ctx).Err() != nil {
-					return
+					// Record the job and keep draining so the producer never blocks
+					// and tracker.Stats() still accounts for every planned install.
+					tracker.Fail(t.name, "cancelled")
+					continue
 				}
 				tracker.Start(t.name)
 				if err := installGoTool(ctx, t.name, t.url); err != nil {
@@ -274,32 +285,52 @@ func runGoToolWorkerPool(ctx *SetupContext, tracker *progress.Tracker, toInstall
 
 	for _, t := range toInstall {
 		if setupCtx(ctx).Err() != nil {
-			break
+			tracker.Fail(t.name, "cancelled")
+			continue
 		}
 		select {
 		case jobs <- t:
 		case <-setupCtx(ctx).Done():
+			tracker.Fail(t.name, "cancelled")
 		}
 	}
 	close(jobs)
 	wg.Wait()
 }
 
-// installGoTool runs `go install -v <url>` without timeout.
+// goInstallTimeout bounds a single `go install`. It is deliberately far above
+// defaultCommandTimeout because a cold module cache build of nuclei can exceed 10 minutes.
+const goInstallTimeout = 30 * time.Minute
+
+// installGoTool runs `go install -v <url>` with the extended goInstallTimeout budget.
 func installGoTool(ctx *SetupContext, name, url string) error {
-	return ctx.RunCommand(name, "go", "install", "-v", url)
+	return ctx.RunCommandWithTimeout(goInstallTimeout, name, "go", "install", "-v", url)
+}
+
+// resolveNucleiPath locates the nuclei binary, falling back to $GOPATH/bin when that
+// directory is not on PATH — the situation right after a fresh install.
+func resolveNucleiPath() string {
+	if p, err := exec.LookPath("nuclei"); err == nil {
+		return p
+	}
+	gopath, err := resolveGOPATH()
+	if err != nil {
+		return ""
+	}
+	name := "nuclei"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	candidate := filepath.Join(gopath, "bin", name)
+	if _, errStat := os.Stat(candidate); errStat == nil {
+		return candidate
+	}
+	return ""
 }
 
 func maybeUpdateNucleiTemplates(ctx *SetupContext) bool {
-	nucleiFound := false
-	for _, t := range tools.GoInstallableTools() {
-		if t.Name == "nuclei" {
-			if ok, _ := t.CheckStatus(); ok {
-				nucleiFound = true
-			}
-		}
-	}
-	if !nucleiFound {
+	if resolveNucleiPath() == "" {
+		progress.ItemInfo("nuclei not found — skipping template update")
 		return true
 	}
 	progress.ItemPending("Updating nuclei templates...")
@@ -313,16 +344,7 @@ func maybeUpdateNucleiTemplates(ctx *SetupContext) bool {
 
 // downloadNucleiTemplates runs nuclei -update-templates to populate the templates directory.
 func downloadNucleiTemplates(ctx *SetupContext) error {
-	nucleiPath := ""
-	if p, errLook := exec.LookPath("nuclei"); errLook == nil {
-		nucleiPath = p
-	} else if gopath, err := resolveGOPATH(); err == nil {
-		candidate := filepath.Join(gopath, "bin", "nuclei")
-		if _, errStat := os.Stat(candidate); errStat == nil {
-			nucleiPath = candidate
-		}
-	}
-
+	nucleiPath := resolveNucleiPath()
 	if nucleiPath == "" {
 		return fmt.Errorf("nuclei binary not found")
 	}

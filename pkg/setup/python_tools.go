@@ -2,18 +2,48 @@
 package setup
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/vishnu303/argus/pkg/progress"
 )
 
 // moduleRegex validates Python module identifiers to prevent command injection or malformed paths.
 var moduleRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// pipPythonRe extracts the interpreter version from `pip --version` output, e.g.
+// "pip 24.0 from /usr/lib/python3/dist-packages/pip (python 3.11)".
+var pipPythonRe = regexp.MustCompile(`\(python (\d+\.\d+)`)
+
+// resolvePythonForPip returns the interpreter the resolved pip actually belongs to.
+// resolvePip may return `pip` while `python3` points at a different interpreter; hardcoding
+// python3 for the import check and the shim then marks a successful install as failed.
+func resolvePythonForPip(ctx *SetupContext, pip string) string {
+	if pip == "" {
+		return "python3"
+	}
+	vCtx, cancel := context.WithTimeout(setupCtx(ctx), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(vCtx, pip, "--version").CombinedOutput()
+	if err != nil {
+		return "python3"
+	}
+	m := pipPythonRe.FindSubmatch(out)
+	if len(m) != 2 {
+		return "python3"
+	}
+	candidate := "python" + string(m[1])
+	if _, lookErr := exec.LookPath(candidate); lookErr != nil {
+		return "python3"
+	}
+	return candidate
+}
 
 func isValidPythonModule(module string) bool {
 	return moduleRegex.MatchString(module)
@@ -37,10 +67,11 @@ var sublist3rPinArgs = []string{"install", "--break-system-packages", "requests"
 func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	pip := resolvePip()
 	if pip == "" {
-		progress.Section("[3/6] Python Tools", "")
+		ctx.SectionHeader("Python Tools", "")
 		progress.ItemInfo("pip not found — skipping")
 		return 0, 0, 0
 	}
+	interp := resolvePythonForPip(ctx, pip)
 
 	type pyTool struct{ name, pkg, cmd, module string }
 	var toInstall []pyTool
@@ -55,8 +86,8 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 			invalidCount++
 			continue
 		}
-		if !ctx.IsForceUpdate() && pythonToolInstalled(t.name, t.cmdName, t.module) {
-			_ = ensurePythonToolShim(t.name, t.module)
+		if !ctx.IsForceUpdate() && pythonToolInstalled(interp, t.name, t.cmdName, t.module) {
+			_ = ensurePythonToolShim(interp, t.name, t.module)
 			skippedCount++
 			continue
 		}
@@ -72,7 +103,7 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 	if skippedCount == 0 {
 		detail = fmt.Sprintf("%d %s", totalToInstall, verb)
 	}
-	progress.Section("[3/6] Python Tools", detail)
+	ctx.SectionHeader("Python Tools", detail)
 
 	if totalToInstall == 0 {
 		if invalidCount == 0 {
@@ -109,7 +140,7 @@ func installPythonToolsSection(ctx *SetupContext) (int, int, int) {
 			}
 		}
 
-		if err := ensurePythonToolShim(t.name, t.module); err != nil {
+		if err := ensurePythonToolShim(interp, t.name, t.module); err != nil {
 			tracker.Fail(t.name, err.Error())
 		} else {
 			tracker.Complete(t.name)
@@ -157,7 +188,7 @@ func resolvePip() string {
 }
 
 // pythonToolInstalled checks if a tool or Python module is already installed on the system.
-func pythonToolInstalled(name, cmdName, module string) bool {
+func pythonToolInstalled(interp, name, cmdName, module string) bool {
 	if _, err := exec.LookPath(name); err == nil {
 		return true
 	}
@@ -166,22 +197,22 @@ func pythonToolInstalled(name, cmdName, module string) bool {
 			return true
 		}
 	}
-	if module != "" && isValidPythonModule(module) && pythonModuleInstalled(module) {
+	if module != "" && isValidPythonModule(module) && pythonModuleInstalled(interp, module) {
 		return true
 	}
 	return false
 }
 
-// pythonModuleInstalled checks if a python module is importable.
-func pythonModuleInstalled(module string) bool {
+// pythonModuleInstalled checks if a python module is importable by the given interpreter.
+func pythonModuleInstalled(interp, module string) bool {
 	if module == "" || !isValidPythonModule(module) {
 		return false
 	}
-	return exec.Command("python3", "-c", "import "+module).Run() == nil
+	return exec.Command(interp, "-c", "import "+module).Run() == nil
 }
 
 // ensurePythonToolShim ensures a wrapper bash script is created in ~/.local/bin to invoke python modules easily.
-func ensurePythonToolShim(name, module string) error {
+func ensurePythonToolShim(interp, name, module string) error {
 	if name == "" || module == "" {
 		return nil
 	}
@@ -191,7 +222,7 @@ func ensurePythonToolShim(name, module string) error {
 	if _, err := exec.LookPath(name); err == nil {
 		return nil
 	}
-	if !pythonModuleInstalled(module) {
+	if !pythonModuleInstalled(interp, module) {
 		return fmt.Errorf("%s module is not importable after install", module)
 	}
 
@@ -205,6 +236,6 @@ func ensurePythonToolShim(name, module string) error {
 	}
 
 	shimPath := filepath.Join(binDir, name)
-	shim := fmt.Sprintf("#!/usr/bin/env bash\npython3 -m %s \"$@\"\n", module)
+	shim := fmt.Sprintf("#!/usr/bin/env bash\n%s -m %s \"$@\"\n", interp, module)
 	return os.WriteFile(shimPath, []byte(shim), 0755)
 }
