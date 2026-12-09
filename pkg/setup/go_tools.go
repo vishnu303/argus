@@ -21,7 +21,7 @@ import (
 	"github.com/vishnu303/argus/pkg/tools"
 )
 
-const maxConcurrentGoInstalls = 2
+const maxConcurrentGoInstalls = 1
 
 type goToolInstall struct {
 	name    string
@@ -30,8 +30,8 @@ type goToolInstall struct {
 	nextVer string
 }
 
-// installGoToolsSection checks and installs/updates Go-based tools with bounded concurrency
-// and version-aware skipping in update mode (unless --force is set).
+// installGoToolsSection checks and installs/updates Go-based tools sequentially
+// (maxConcurrentGoInstalls = 1) with version-aware skipping in update mode (unless --force is set).
 func installGoToolsSection(ctx *SetupContext) (int, int, int) {
 	toInstall, upToDateItems, skippedCount := planGoToolActions(ctx)
 	printGoSectionHeader(ctx, len(toInstall), skippedCount, upToDateItems)

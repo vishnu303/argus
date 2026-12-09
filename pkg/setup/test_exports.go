@@ -31,6 +31,7 @@ var SecListsRevFileName = secListsRevFile
 var ResolveNucleiPath = resolveNucleiPath
 var RunTemplatesIfWanted = runTemplatesIfWanted
 var GoInstallTimeout = goInstallTimeout
+var MaxConcurrentGoInstalls = maxConcurrentGoInstalls
 var DefaultCommandTimeout = defaultCommandTimeout
 var RunSysCmd = runSysCmd
 var IsDpkgStatusInstalled = isDpkgStatusInstalled

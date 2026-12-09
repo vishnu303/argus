@@ -291,3 +291,43 @@ func TestRunTemplatesIfWanted_FailsWithoutToolFilter(t *testing.T) {
 		t.Fatalf("RunTemplatesIfWanted without --update = %d, want 0", got)
 	}
 }
+
+func TestInstallGoToolsSection_SequentialExecution(t *testing.T) {
+	if setup.MaxConcurrentGoInstalls != 1 {
+		t.Fatalf("MaxConcurrentGoInstalls = %d, want 1", setup.MaxConcurrentGoInstalls)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stub requires POSIX sh")
+	}
+
+	binDir := t.TempDir()
+	activeDir := t.TempDir()
+	fakeGo := filepath.Join(binDir, "go")
+	script := `#!/bin/sh
+PATH=/usr/bin:/bin
+if ! mkdir "$ACTIVE_DIR/lock" 2>/dev/null; then
+	echo "concurrent go install detected" >&2
+	exit 1
+fi
+sleep 0.05
+rmdir "$ACTIVE_DIR/lock"
+`
+	if err := os.WriteFile(fakeGo, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ACTIVE_DIR", activeDir)
+	t.Setenv("PATH", binDir)
+	t.Setenv("GOPATH", t.TempDir())
+
+	installed, skipped, failed := setup.InstallGoToolsSection(&setup.SetupContext{
+		Context: context.Background(),
+		Config: setup.RunConfig{
+			Verbose: true,
+			Tools:   []string{"httpx,tlsx"},
+		},
+	})
+	if installed != 2 || skipped != 0 || failed != 0 {
+		t.Fatalf("InstallGoToolsSection sequential = (%d, %d, %d), want (2, 0, 0)", installed, skipped, failed)
+	}
+}
